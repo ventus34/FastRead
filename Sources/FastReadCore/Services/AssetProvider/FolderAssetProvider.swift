@@ -1,13 +1,19 @@
 import Foundation
 
 public final class FolderAssetProvider: AssetProvider, @unchecked Sendable {
+    public struct ScannedImage: Sendable {
+        public let entry: AssetEntry
+        public let url: URL
+        public let modificationTimestamp: TimeInterval
+    }
+
     public let rootURL: URL
     public let entries: [AssetEntry]
 
     private let fileURLs: [URL]
     private let indexByID: [String: Int]
 
-    public init(folderURL: URL) throws {
+    public static func scanImages(in folderURL: URL) throws -> [ScannedImage] {
         let canonicalRoot = folderURL.standardizedFileURL.resolvingSymlinksInPath()
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: canonicalRoot.path, isDirectory: &isDir), isDir.boolValue else {
@@ -18,14 +24,19 @@ public final class FolderAssetProvider: AssetProvider, @unchecked Sendable {
         let fm = FileManager.default
         let enumerator = fm.enumerator(
             at: canonicalRoot,
-            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey],
             options: [.skipsHiddenFiles, .skipsPackageDescendants]
         )
 
-        var discovered: [(entry: AssetEntry, url: URL)] = []
+        var discovered: [ScannedImage] = []
 
         while let itemURL = enumerator?.nextObject() as? URL {
-            let values = try itemURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+            let values = try itemURL.resourceValues(forKeys: [
+                .isRegularFileKey,
+                .isSymbolicLinkKey,
+                .fileSizeKey,
+                .contentModificationDateKey
+            ])
             if values.isSymbolicLink == true {
                 let resolvedTarget = itemURL.resolvingSymlinksInPath()
                 if resolvedTarget.path != canonicalRoot.path && !resolvedTarget.path.hasPrefix(rootPrefix) {
@@ -46,10 +57,24 @@ public final class FolderAssetProvider: AssetProvider, @unchecked Sendable {
             }
 
             let size = UInt64(max(0, values.fileSize ?? 0))
-            discovered.append((AssetEntry(relativePath: relative, byteSize: size), resolvedFile))
+            let mtime = values.contentModificationDate?.timeIntervalSince1970 ?? 0
+            discovered.append(
+                ScannedImage(
+                    entry: AssetEntry(relativePath: relative, byteSize: size),
+                    url: resolvedFile,
+                    modificationTimestamp: mtime
+                )
+            )
         }
 
         discovered.sort { NaturalSort.compare($0.entry.relativePath, $1.entry.relativePath) == .orderedAscending }
+        return discovered
+    }
+
+    public init(folderURL: URL) throws {
+        let canonicalRoot = folderURL.standardizedFileURL.resolvingSymlinksInPath()
+        let discovered = try Self.scanImages(in: canonicalRoot)
+
         guard !discovered.isEmpty else {
             throw DocumentError.corruptedDocument("No supported images found in folder '\(canonicalRoot.lastPathComponent)'")
         }

@@ -11,6 +11,9 @@ struct ImageReaderCanvasView: View {
     @State private var cropRects: [Int: CGRect] = [:]
     @State private var panOffset: CGSize = .zero
     @State private var liveMagnification: CGFloat = 1.0
+    @State private var visiblePageIndices: Set<Int> = []
+    @State private var isProgrammaticScrolling = false
+    @State private var programmaticScrollResetTask: Task<Void, Never>?
 
     var body: some View {
         GeometryReader { geo in
@@ -37,8 +40,10 @@ struct ImageReaderCanvasView: View {
                 }
         )
         .onChange(of: session.currentSpreadIndex) { _, _ in
-            panOffset = .zero
-            preloadVisiblePages()
+            if session.layout != .continuous {
+                panOffset = .zero
+                preloadVisiblePages()
+            }
         }
         .onChange(of: session.cropWhiteMargins) { _, _ in
             preloadVisiblePages()
@@ -95,16 +100,47 @@ struct ImageReaderCanvasView: View {
                         )
                         .id(pageIdx)
                         .onAppear {
+                            visiblePageIndices.insert(pageIdx)
                             loadImageIfNeeded(for: pageIdx)
-                            session.currentPageIndex = pageIdx
+                            pruneCache(around: pageIdx)
+                            if !isProgrammaticScrolling, let topVisible = visiblePageIndices.min() {
+                                session.updateVisiblePageFromScroll(topVisible)
+                            }
+                        }
+                        .onDisappear {
+                            visiblePageIndices.remove(pageIdx)
+                            pruneCache(around: session.currentPageIndex)
+                            if !isProgrammaticScrolling, let topVisible = visiblePageIndices.min() {
+                                session.updateVisiblePageFromScroll(topVisible)
+                            }
                         }
                     }
                 }
                 .padding(.vertical, 12)
             }
             .onAppear {
-                proxy.scrollTo(session.currentPageIndex, anchor: .top)
+                scrollContinuous(proxy: proxy, to: session.currentPageIndex)
             }
+            .onChange(of: session.navigationRequestID) { _, _ in
+                scrollContinuous(proxy: proxy, to: session.currentPageIndex)
+            }
+            .onDisappear {
+                visiblePageIndices.removeAll()
+                programmaticScrollResetTask?.cancel()
+            }
+        }
+    }
+
+    private func scrollContinuous(proxy: ScrollViewProxy, to pageIndex: Int) {
+        programmaticScrollResetTask?.cancel()
+        isProgrammaticScrolling = true
+        loadImageIfNeeded(for: pageIndex)
+        pruneCache(around: pageIndex)
+        proxy.scrollTo(pageIndex, anchor: .top)
+        programmaticScrollResetTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(160))
+            guard !Task.isCancelled else { return }
+            isProgrammaticScrolling = false
         }
     }
 
@@ -201,16 +237,31 @@ struct ImageReaderCanvasView: View {
         return nsImage
     }
 
+    private func keepRange(around center: Int) -> Set<Int> {
+        guard session.totalPages > 0 else { return [] }
+        let lo = max(0, center - 3)
+        let hi = min(session.totalPages - 1, center + 3)
+        var keep = Set(lo...hi)
+        keep.formUnion(visiblePageIndices)
+        return keep
+    }
+
+    private func pruneCache(around center: Int) {
+        let keep = keepRange(around: center)
+        if loadedImages.count > keep.count {
+            loadedImages = loadedImages.filter { keep.contains($0.key) }
+        }
+        if cropRects.count > keep.count {
+            cropRects = cropRects.filter { keep.contains($0.key) }
+        }
+    }
+
     private func preloadVisiblePages() {
         let indices = session.currentSpread?.logicalIndices ?? [session.currentPageIndex]
         for idx in indices {
             loadImageIfNeeded(for: idx)
         }
-        // Keep memory bounded in view state
-        if loadedImages.count > 16 {
-            let keep = Set((max(0, session.currentPageIndex - 4)...min(session.totalPages - 1, session.currentPageIndex + 4)))
-            loadedImages = loadedImages.filter { keep.contains($0.key) }
-        }
+        pruneCache(around: session.currentPageIndex)
     }
 
     private func loadImageIfNeeded(for pageIndex: Int) {
@@ -227,11 +278,14 @@ struct ImageReaderCanvasView: View {
                     cgImage = nil
                 }
                 guard let cgImage else { return }
+                let keep = keepRange(around: session.currentPageIndex)
+                guard keep.contains(pageIndex) else { return }
                 let nsImg = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
                 loadedImages[pageIndex] = nsImg
                 if session.cropWhiteMargins && cropRects[pageIndex] == nil {
                     cropRects[pageIndex] = ImageDecoder.detectWhiteMarginCropRect(for: cgImage)
                 }
+                pruneCache(around: session.currentPageIndex)
             } catch {
                 session.errorBannerMessage = error.localizedDescription
             }

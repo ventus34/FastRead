@@ -4,20 +4,62 @@ import ImageIO
 import UniformTypeIdentifiers
 
 public enum ExportService {
-    /// Verifies that the export destination will never overwrite the open source file or anything inside a source folder.
+    /// Verifies that the export destination will never overwrite the open source file or anything inside a source folder,
+    /// using filesystem resource identity (handling case-insensitive APFS, symlinks, and non-existent new target paths).
     public static func validateDestination(_ destinationURL: URL, sourceDocumentURL: URL?) throws {
         guard let sourceDocumentURL else { return }
-        let dest = destinationURL.standardizedFileURL.resolvingSymlinksInPath()
+        let fm = FileManager.default
+        let standardizedDest = destinationURL.standardizedFileURL
         let src = sourceDocumentURL.standardizedFileURL.resolvingSymlinksInPath()
 
-        if dest.path == src.path {
-            throw DocumentError.exportDestinationConflictsWithSource(dest.path)
+        var isSrcDirObj: ObjCBool = false
+        let srcExists = fm.fileExists(atPath: src.path, isDirectory: &isSrcDirObj)
+        let isSrcDir = srcExists && isSrcDirObj.boolValue
+        let srcResourceID = try? src.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier as? NSObject
+
+        // 1. Check filesystem inode identity across destination and all its existing ancestors.
+        var cursor = standardizedDest
+        var trailingComponents: [String] = []
+        var canonicalDest = standardizedDest.resolvingSymlinksInPath()
+        var foundExistingAncestor = false
+
+        while true {
+            if fm.fileExists(atPath: cursor.path) {
+                if !foundExistingAncestor {
+                    foundExistingAncestor = true
+                    var resolvedAncestor = cursor.resolvingSymlinksInPath()
+                    for comp in trailingComponents.reversed() {
+                        resolvedAncestor.appendPathComponent(comp)
+                    }
+                    canonicalDest = resolvedAncestor
+                }
+
+                if let srcResourceID,
+                   let cursorID = try? cursor.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier as? NSObject,
+                   srcResourceID.isEqual(cursorID) {
+                    if isSrcDir || cursor.path == standardizedDest.path {
+                        throw DocumentError.exportDestinationConflictsWithSource(standardizedDest.path)
+                    }
+                }
+            } else if !foundExistingAncestor {
+                trailingComponents.append(cursor.lastPathComponent)
+            }
+
+            let parent = cursor.deletingLastPathComponent()
+            if parent.path == cursor.path {
+                break
+            }
+            cursor = parent
         }
-        var isDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: src.path, isDirectory: &isDir), isDir.boolValue {
+
+        // 2. Fallback canonical path equality / prefix check (case-insensitive on APFS/HFS+ when needed).
+        if canonicalDest.path == src.path || canonicalDest.path.caseInsensitiveCompare(src.path) == .orderedSame {
+            throw DocumentError.exportDestinationConflictsWithSource(canonicalDest.path)
+        }
+        if isSrcDir {
             let prefix = src.path.hasSuffix("/") ? src.path : src.path + "/"
-            if dest.path.hasPrefix(prefix) {
-                throw DocumentError.exportDestinationConflictsWithSource(dest.path)
+            if canonicalDest.path.hasPrefix(prefix) {
+                throw DocumentError.exportDestinationConflictsWithSource(canonicalDest.path)
             }
         }
     }
@@ -28,11 +70,13 @@ public enum ExportService {
         to destinationURL: URL,
         sourceDocumentURL: URL? = nil
     ) throws {
+        try Task.checkCancellation()
         try validateDestination(destinationURL, sourceDocumentURL: sourceDocumentURL)
         try FileManager.default.createDirectory(
             at: destinationURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
+        try Task.checkCancellation()
         try data.write(to: destinationURL, options: .atomic)
     }
 
@@ -73,12 +117,14 @@ public enum ExportService {
         to destinationURL: URL,
         sourceDocumentURL: URL? = nil
     ) throws {
+        try Task.checkCancellation()
         try validateDestination(destinationURL, sourceDocumentURL: sourceDocumentURL)
         let encoded = try encodeImage(image, format: format, jpegQuality: jpegQuality)
         try FileManager.default.createDirectory(
             at: destinationURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
+        try Task.checkCancellation()
         try encoded.write(to: destinationURL, options: .atomic)
     }
 
@@ -91,6 +137,7 @@ public enum ExportService {
         to destinationURL: URL,
         sourceDocumentURL: URL? = nil
     ) throws -> CGImage {
+        try Task.checkCancellation()
         try validateDestination(destinationURL, sourceDocumentURL: sourceDocumentURL)
         let composited = try SpreadCompositor.composite(left: left, right: right, options: options)
         let encoded = try encodeImage(composited, format: format, jpegQuality: jpegQuality)
@@ -98,6 +145,7 @@ public enum ExportService {
             at: destinationURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
+        try Task.checkCancellation()
         try encoded.write(to: destinationURL, options: .atomic)
         return composited
     }
@@ -109,6 +157,7 @@ public enum ExportService {
         progress: (@Sendable (Int, Int) -> Void)? = nil,
         itemHandler: @Sendable (Int, URL) async throws -> URL
     ) async throws -> [URL] {
+        try Task.checkCancellation()
         try validateDestination(destinationDirectory, sourceDocumentURL: sourceDocumentURL)
         try FileManager.default.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
 
@@ -118,6 +167,7 @@ public enum ExportService {
         for idx in 0..<itemCount {
             try Task.checkCancellation()
             let writtenURL = try await itemHandler(idx, destinationDirectory)
+            try Task.checkCancellation()
             exportedURLs.append(writtenURL)
             progress?(idx + 1, itemCount)
         }

@@ -5,14 +5,17 @@ import SwiftUI
 
 private let fastReadScheme = "fastread"
 
+@MainActor
 final class FastReadURLSchemeHandler: NSObject, WKURLSchemeHandler {
     private let epubEngine: EPUBDocumentEngine
+    private var activeTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
 
     init(epubEngine: EPUBDocumentEngine) {
         self.epubEngine = epubEngine
     }
 
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        let taskID = ObjectIdentifier(urlSchemeTask)
         guard let url = urlSchemeTask.request.url else {
             urlSchemeTask.didFailWithError(DocumentError.missingResource("Empty URL"))
             return
@@ -25,9 +28,13 @@ final class FastReadURLSchemeHandler: NSObject, WKURLSchemeHandler {
         }
         let decodedPath = relativePath.removingPercentEncoding ?? relativePath
 
-        Task {
+        activeTasks[taskID] = Task { @MainActor [weak self] in
+            guard let self else { return }
             do {
-                let (data, mime) = try await epubEngine.webResource(at: decodedPath)
+                let (data, mime) = try await self.epubEngine.webResource(at: decodedPath)
+                guard !Task.isCancelled, self.activeTasks.removeValue(forKey: taskID) != nil else {
+                    return
+                }
                 let response = URLResponse(
                     url: url,
                     mimeType: mime,
@@ -38,12 +45,18 @@ final class FastReadURLSchemeHandler: NSObject, WKURLSchemeHandler {
                 urlSchemeTask.didReceive(data)
                 urlSchemeTask.didFinish()
             } catch {
+                guard !Task.isCancelled, self.activeTasks.removeValue(forKey: taskID) != nil else {
+                    return
+                }
                 urlSchemeTask.didFailWithError(error)
             }
         }
     }
 
-    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
+    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
+        let taskID = ObjectIdentifier(urlSchemeTask)
+        activeTasks.removeValue(forKey: taskID)?.cancel()
+    }
 }
 
 struct EPUBWebReaderView: NSViewRepresentable {
@@ -63,6 +76,8 @@ struct EPUBWebReaderView: NSViewRepresentable {
         config.setURLSchemeHandler(schemeHandler, forURLScheme: fastReadScheme)
         config.userContentController = controller
         config.preferences.isElementFullscreenEnabled = false
+        // Disable all ebook-originating JavaScript; our reader controller runs strictly in WKContentWorld.defaultClient.
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
@@ -92,24 +107,25 @@ struct EPUBWebReaderView: NSViewRepresentable {
             return cg
         }
 
-        // Compile content rule list blocking ALL non-fastread requests (remote images, CSS imports, fonts, etc.)
-        let blockRules = """
-        [
-          {
-            "trigger": { "url-filter": "^(?!fastread:).*" },
-            "action": { "type": "block" }
-          }
-        ]
-        """
+        // Register intra-chapter pagination/scroll handler for arrow keys & spacebar
+        session.epubWebStepHandler = { [weak coordinator = context.coordinator] delta in
+            coordinator?.stepInDocument(delta: delta) ?? false
+        }
+
+        // Compile content rule list blocking ALL non-fastread requests BEFORE loading any content
         WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "FastReadOfflineBlocklist",
-            encodedContentRuleList: blockRules
-        ) { ruleList, _ in
+            forIdentifier: "FastReadOfflineBlocklistV2",
+            encodedContentRuleList: EPUBSanitizer.offlineContentRuleListJSON
+        ) { ruleList, error in
             Task { @MainActor in
                 if let ruleList {
                     controller.add(ruleList)
+                    context.coordinator.isContentRuleListInstalled = true
+                    context.coordinator.syncNavigationAndAppearance(forceLoad: true)
+                } else {
+                    context.coordinator.session.errorBannerMessage =
+                        "Unable to enable offline EPUB security filter: \(error?.localizedDescription ?? "Unknown error")"
                 }
-                context.coordinator.loadCurrentSpineIfNeeded(force: true)
             }
         }
 
@@ -117,9 +133,21 @@ struct EPUBWebReaderView: NSViewRepresentable {
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
+        // Touch observed properties so SwiftUI always tracks changes
+        _ = session.navigationRequestID
+        _ = session.currentEPUBSpineIndex
+        _ = session.currentPageIndex
+        _ = session.typography
+        _ = session.layout
+
         context.coordinator.session = session
-        context.coordinator.loadCurrentSpineIfNeeded(force: false)
-        context.coordinator.applyTypographyAndLayoutIfChanged()
+        context.coordinator.syncNavigationAndAppearance(forceLoad: false)
+    }
+
+    static func dismantleNSView(_ nsView: WKWebView, coordinator: Coordinator) {
+        coordinator.session.epubWebStepHandler = nil
+        coordinator.session.captureWebSnapshotHandler = nil
+        nsView.configuration.userContentController.removeScriptMessageHandler(forName: "fastreadBridge")
     }
 
     @MainActor
@@ -128,7 +156,9 @@ struct EPUBWebReaderView: NSViewRepresentable {
         let epubEngine: EPUBDocumentEngine
         weak var webView: WKWebView?
 
+        var isContentRuleListInstalled = false
         private var loadedSpineIndex: Int?
+        private var lastHandledNavigationRequestID: UInt64 = 0
         private var lastTypography: TypographySettings?
         private var lastLayout: ReadingLayout?
         private var isDocumentReady = false
@@ -138,18 +168,28 @@ struct EPUBWebReaderView: NSViewRepresentable {
             self.epubEngine = epubEngine
         }
 
-        func loadCurrentSpineIfNeeded(force: Bool) {
-            guard let webView else { return }
-            let targetIndex = session.metadata.format == .epubFixed ? session.currentPageIndex : session.currentEPUBSpineIndex
-            guard force || loadedSpineIndex != targetIndex else { return }
-            guard let href = epubEngine.spineHref(at: targetIndex) else { return }
+        func syncNavigationAndAppearance(forceLoad: Bool) {
+            guard isContentRuleListInstalled, let webView else { return }
+            let targetIndex = session.activePageIndex
 
-            loadedSpineIndex = targetIndex
-            isDocumentReady = false
-            let encoded = href.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? href
-            if let url = URL(string: "\(fastReadScheme)://book/\(encoded)") {
-                webView.load(URLRequest(url: url))
+            if forceLoad || loadedSpineIndex != targetIndex {
+                guard let href = epubEngine.spineHref(at: targetIndex) else { return }
+                loadedSpineIndex = targetIndex
+                lastHandledNavigationRequestID = session.navigationRequestID
+                isDocumentReady = false
+                let encoded = href.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? href
+                if let url = URL(string: "\(fastReadScheme)://book/\(encoded)") {
+                    webView.load(URLRequest(url: url))
+                }
+                return
             }
+
+            if isDocumentReady && session.navigationRequestID != lastHandledNavigationRequestID {
+                lastHandledNavigationRequestID = session.navigationRequestID
+                scrollLoadedDocumentToCurrentPosition()
+            }
+
+            applyTypographyAndLayoutIfChanged()
         }
 
         func applyTypographyAndLayoutIfChanged() {
@@ -162,6 +202,76 @@ struct EPUBWebReaderView: NSViewRepresentable {
             lastTypography = typo
             lastLayout = layout
             injectReaderController(restorePosition: true)
+        }
+
+        func stepInDocument(delta: Int) -> Bool {
+            guard session.metadata.format == .epubReflowable, isDocumentReady, let webView else {
+                return false
+            }
+            let isContinuous = (session.layout == .continuous)
+            let js = """
+            (function() {
+              var delta = \(delta);
+              var isContinuous = \(isContinuous ? "true" : "false");
+              if (isContinuous) {
+                var step = Math.max(120, Math.round(window.innerHeight * 0.85));
+                if (delta > 0) {
+                  if (window.scrollY + window.innerHeight < document.documentElement.scrollHeight - 4) {
+                    window.scrollBy(0, step);
+                  } else {
+                    window.webkit.messageHandlers.fastreadBridge.postMessage({ event: 'navigateChapter', delta: 1 });
+                    return;
+                  }
+                } else {
+                  if (window.scrollY > 4) {
+                    window.scrollBy(0, -step);
+                  } else {
+                    window.webkit.messageHandlers.fastreadBridge.postMessage({ event: 'navigateChapter', delta: -1 });
+                    return;
+                  }
+                }
+              } else {
+                var pageW = Math.max(1, window.innerWidth);
+                if (delta > 0) {
+                  if (window.scrollX + pageW < document.documentElement.scrollWidth - 4) {
+                    window.scrollBy(pageW, 0);
+                  } else {
+                    window.webkit.messageHandlers.fastreadBridge.postMessage({ event: 'navigateChapter', delta: 1 });
+                    return;
+                  }
+                } else {
+                  if (window.scrollX > 4) {
+                    window.scrollBy(-pageW, 0);
+                  } else {
+                    window.webkit.messageHandlers.fastreadBridge.postMessage({ event: 'navigateChapter', delta: -1 });
+                    return;
+                  }
+                }
+              }
+              if (typeof window.__fastreadReportPosition === 'function') {
+                window.__fastreadReportPosition();
+              }
+            })();
+            """
+            webView.evaluateJavaScript(js, in: nil, in: .defaultClient, completionHandler: nil)
+            return true
+        }
+
+        private func scrollLoadedDocumentToCurrentPosition() {
+            guard isDocumentReady, let webView, session.metadata.format == .epubReflowable else { return }
+            let targetOffset = session.currentEPUBTextOffset ?? -1
+            let targetProg = session.currentEPUBProgression
+            let escapedAnchor = (session.currentEPUBAnchor ?? "")
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            let js = """
+            (function() {
+              if (typeof window.__fastreadScrollTo === 'function') {
+                window.__fastreadScrollTo("\(escapedAnchor)", \(targetOffset), \(targetProg));
+              }
+            })();
+            """
+            webView.evaluateJavaScript(js, in: nil, in: .defaultClient, completionHandler: nil)
         }
 
         // MARK: - WKNavigationDelegate
@@ -184,6 +294,7 @@ struct EPUBWebReaderView: NSViewRepresentable {
                    spineIdx != loadedSpineIndex {
                     loadedSpineIndex = spineIdx
                     session.currentEPUBSpineIndex = spineIdx
+                    session.currentPageIndex = spineIdx
                     session.currentEPUBAnchor = url.fragment
                     session.currentEPUBTextOffset = nil
                     session.currentEPUBProgression = 0
@@ -205,6 +316,7 @@ struct EPUBWebReaderView: NSViewRepresentable {
             isDocumentReady = true
             lastTypography = session.typography
             lastLayout = session.layout
+            lastHandledNavigationRequestID = session.navigationRequestID
             injectReaderController(restorePosition: true)
         }
 
@@ -229,8 +341,8 @@ struct EPUBWebReaderView: NSViewRepresentable {
                 session.scheduleSave()
             case "navigateChapter":
                 if let delta = dict["delta"] as? Int {
-                    if delta > 0 { session.nextPage() }
-                    else if delta < 0 { session.previousPage() }
+                    if delta > 0 { session.nextChapter() }
+                    else if delta < 0 { session.previousChapter(goToEnd: true) }
                 }
             default:
                 break
@@ -356,6 +468,7 @@ struct EPUBWebReaderView: NSViewRepresentable {
 
               var isFixed = \(isFixed ? "true" : "false");
               var isContinuous = \(isContinuous ? "true" : "false");
+              window.__fastreadIsContinuous = isContinuous;
               if (isFixed) { return; }
 
               function computeTextOffset() {
@@ -368,7 +481,7 @@ struct EPUBWebReaderView: NSViewRepresentable {
                     var range = document.createRange();
                     range.selectNodeContents(node);
                     var rect = range.getBoundingClientRect();
-                    if (isContinuous) {
+                    if (window.__fastreadIsContinuous) {
                       if (rect.bottom >= 0) { return total; }
                     } else {
                       if (rect.right >= 0 && rect.left < window.innerWidth) { return total; }
@@ -392,7 +505,7 @@ struct EPUBWebReaderView: NSViewRepresentable {
                     range.setStart(node, localOff);
                     range.setEnd(node, localOff);
                     var rect = range.getBoundingClientRect();
-                    if (isContinuous) {
+                    if (window.__fastreadIsContinuous) {
                       window.scrollTo(0, Math.max(0, window.scrollY + rect.top - 24));
                     } else {
                       var pageW = window.innerWidth || 1;
@@ -410,7 +523,7 @@ struct EPUBWebReaderView: NSViewRepresentable {
               function reportPosition() {
                 var prog = 0;
                 var label = '';
-                if (isContinuous) {
+                if (window.__fastreadIsContinuous) {
                   var maxY = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
                   prog = Math.min(1, Math.max(0, window.scrollY / maxY));
                 } else {
@@ -428,6 +541,34 @@ struct EPUBWebReaderView: NSViewRepresentable {
                 });
               }
 
+              function scrollToTarget(anchor, targetOffset, targetProg) {
+                if (anchor) {
+                  var el = document.getElementById(anchor);
+                  if (el) { el.scrollIntoView(); reportPosition(); return; }
+                }
+                if (targetOffset >= 0 && scrollToTextOffset(targetOffset)) {
+                  reportPosition();
+                  return;
+                }
+                if (targetProg > 0) {
+                  if (window.__fastreadIsContinuous) {
+                    var maxY = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+                    window.scrollTo(0, maxY * targetProg);
+                  } else {
+                    var pageW = Math.max(1, window.innerWidth);
+                    var totalPages = Math.max(1, Math.ceil(document.documentElement.scrollWidth / pageW));
+                    var p = Math.round(targetProg * (totalPages - 1));
+                    window.scrollTo(p * pageW, 0);
+                  }
+                } else {
+                  window.scrollTo(0, 0);
+                }
+                reportPosition();
+              }
+
+              window.__fastreadReportPosition = reportPosition;
+              window.__fastreadScrollTo = scrollToTarget;
+
               if (!window.__fastreadInstalled) {
                 window.__fastreadInstalled = true;
                 var scrollTimer = null;
@@ -443,19 +584,21 @@ struct EPUBWebReaderView: NSViewRepresentable {
                   }, 60);
                 });
                 window.addEventListener('keydown', function(ev) {
-                  if (isContinuous) return;
+                  if (window.__fastreadIsContinuous) return;
                   var pageW = Math.max(1, window.innerWidth);
-                  if (ev.key === 'ArrowRight' || ev.key === ' ') {
+                  if (ev.key === 'ArrowRight' || (ev.key === ' ' && !ev.shiftKey)) {
                     ev.preventDefault();
                     if (window.scrollX + pageW < document.documentElement.scrollWidth - 4) {
                       window.scrollBy(pageW, 0);
+                      reportPosition();
                     } else {
                       window.webkit.messageHandlers.fastreadBridge.postMessage({ event: 'navigateChapter', delta: 1 });
                     }
-                  } else if (ev.key === 'ArrowLeft') {
+                  } else if (ev.key === 'ArrowLeft' || (ev.key === ' ' && ev.shiftKey)) {
                     ev.preventDefault();
                     if (window.scrollX > 4) {
                       window.scrollBy(-pageW, 0);
+                      reportPosition();
                     } else {
                       window.webkit.messageHandlers.fastreadBridge.postMessage({ event: 'navigateChapter', delta: -1 });
                     }
@@ -464,29 +607,7 @@ struct EPUBWebReaderView: NSViewRepresentable {
               }
 
               requestAnimationFrame(function() {
-                var anchor = "\(escapedAnchor)";
-                var targetOffset = \(restoreOffset);
-                var targetProg = \(restoreProg);
-                if (anchor) {
-                  var el = document.getElementById(anchor);
-                  if (el) { el.scrollIntoView(); reportPosition(); return; }
-                }
-                if (targetOffset >= 0 && scrollToTextOffset(targetOffset)) {
-                  reportPosition();
-                  return;
-                }
-                if (targetProg > 0) {
-                  if (isContinuous) {
-                    var maxY = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
-                    window.scrollTo(0, maxY * targetProg);
-                  } else {
-                    var pageW = Math.max(1, window.innerWidth);
-                    var totalPages = Math.max(1, Math.ceil(document.documentElement.scrollWidth / pageW));
-                    var p = Math.round(targetProg * (totalPages - 1));
-                    window.scrollTo(p * pageW, 0);
-                  }
-                }
-                reportPosition();
+                scrollToTarget("\(escapedAnchor)", \(restoreOffset), \(restoreProg));
               });
             })();
             """

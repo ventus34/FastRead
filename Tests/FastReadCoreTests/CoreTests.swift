@@ -150,4 +150,73 @@ struct CoreTests {
         await prefetch.schedulePrefetch(around: 2, pageCount: 10, direction: .leftToRight) { _ in }
         await prefetch.cancelAll()
     }
+
+    @Test("Recursive folder fingerprint invalidates saved state when subfolder image changes")
+    func folderSubdirectoryChangeInvalidatesIdentity() async throws {
+        let tempDir = try TestFixtures.makeTempDir(prefix: "FolderSubIdentity")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let mangaDir = tempDir.appendingPathComponent("MangaBook", isDirectory: true)
+        let ch1 = mangaDir.appendingPathComponent("ch1", isDirectory: true)
+        let ch2 = mangaDir.appendingPathComponent("ch2", isDirectory: true)
+        try FileManager.default.createDirectory(at: ch1, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: ch2, withIntermediateDirectories: true)
+
+        let img = try TestFixtures.makeSolidCGImage(width: 80, height: 120, red: 100, green: 150, blue: 200)
+        let png = try TestFixtures.encodePNG(img)
+        try png.write(to: ch1.appendingPathComponent("01.png"))
+
+        let store = ReadingStateStore(fileURL: tempDir.appendingPathComponent("state.json"))
+        let id1 = try DocumentIdentity.compute(for: mangaDir)
+        let state = DocumentReadingState(
+            canonicalPath: id1.canonicalPath,
+            title: "MangaBook",
+            format: .imageFolder,
+            fileSize: id1.fileSize,
+            contentFingerprint: id1.contentFingerprint,
+            locator: .image(assetID: "ch1/01.png", fallbackIndex: 0),
+            direction: .rightToLeft,
+            layout: .singlePage
+        )
+        try await store.saveState(state)
+        #expect(await store.state(for: id1) != nil)
+
+        // Add image inside nested subfolder ch2
+        try png.write(to: ch2.appendingPathComponent("02.png"))
+        let id2 = try DocumentIdentity.compute(for: mangaDir)
+        #expect(id2.contentFingerprint != id1.contentFingerprint)
+        #expect(id2.fileSize > id1.fileSize)
+        #expect(await store.state(for: id2) == nil)
+    }
+
+    @Test("ReaderSession scroll sync updates spread index without incrementing navigationRequestID")
+    @MainActor
+    func scrollSyncVsProgrammaticJump() async throws {
+        let tempDir = try TestFixtures.makeTempDir(prefix: "ScrollSync")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let img = try TestFixtures.makeSolidCGImage(width: 100, height: 150, red: 50, green: 50, blue: 50)
+        let jpg = try TestFixtures.encodeJPEG(img)
+        let cbzURL = tempDir.appendingPathComponent("scroll.cbz")
+        try TestFixtures.buildZIP(items: [
+            .init(path: "01.jpg", data: jpg),
+            .init(path: "02.jpg", data: jpg),
+            .init(path: "03.jpg", data: jpg),
+            .init(path: "04.jpg", data: jpg)
+        ], to: cbzURL)
+
+        let store = ReadingStateStore(fileURL: tempDir.appendingPathComponent("state.json"))
+        let session = try await ReaderSession.open(url: cbzURL, stateStore: store)
+        session.layout = .continuous
+        let nav0 = session.navigationRequestID
+
+        session.updateVisiblePageFromScroll(2)
+        #expect(session.currentPageIndex == 2)
+        #expect(session.currentSpreadIndex == 2)
+        #expect(session.navigationRequestID == nav0)
+
+        session.jumpToPage(0)
+        #expect(session.currentPageIndex == 0)
+        #expect(session.navigationRequestID == nav0 + 1)
+    }
 }

@@ -99,24 +99,18 @@ public struct DocumentIdentity: Codable, Sendable, Equatable {
         let fingerprint: String
 
         if isDir.boolValue {
-            let children = (try? fm.contentsOfDirectory(
-                at: resolved,
-                includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
-                options: [.skipsHiddenFiles]
-            )) ?? []
+            let scanned = try FolderAssetProvider.scanImages(in: resolved)
             var hasher = SHA256()
             var totalBytes: UInt64 = 0
-            let sortedNames = children.map { $0.lastPathComponent }.sorted { NaturalSort.compare($0, $1) == .orderedAscending }
-            for name in sortedNames {
-                hasher.update(data: Data(name.utf8))
-                let childURL = resolved.appendingPathComponent(name)
-                if let vals = try? childURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
-                   vals.isRegularFile == true {
-                    let sz = UInt64(vals.fileSize ?? 0)
-                    totalBytes &+= sz
-                    var le = sz.littleEndian
-                    withUnsafeBytes(of: &le) { hasher.update(bufferPointer: $0) }
-                }
+            for item in scanned {
+                hasher.update(data: Data(item.entry.relativePath.utf8))
+                hasher.update(data: Data([0]))
+                let sz = item.entry.byteSize
+                totalBytes &+= sz
+                var leSize = sz.littleEndian
+                withUnsafeBytes(of: &leSize) { hasher.update(bufferPointer: $0) }
+                var leMtime = item.modificationTimestamp.bitPattern.littleEndian
+                withUnsafeBytes(of: &leMtime) { hasher.update(bufferPointer: $0) }
             }
             fileSize = totalBytes
             fingerprint = hasher.finalize().map { String(format: "%02x", $0) }.joined()

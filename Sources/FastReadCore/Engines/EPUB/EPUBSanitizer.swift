@@ -1,6 +1,20 @@
 import Foundation
 
 public enum EPUBSanitizer {
+    /// WebKit Content Rule List blocking every request by default while allowing only `fastread://` internal assets.
+    public static let offlineContentRuleListJSON: String = """
+    [
+      {
+        "trigger": { "url-filter": ".*" },
+        "action": { "type": "block" }
+      },
+      {
+        "trigger": { "url-filter": "^fastread://" },
+        "action": { "type": "ignore-previous-rules" }
+      }
+    ]
+    """
+
     public static func resolvePath(_ relativeRef: String, relativeTo baseArchivePath: String) -> String? {
         let strippedFragment = relativeRef.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? relativeRef
         let strippedQuery = strippedFragment.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? strippedFragment

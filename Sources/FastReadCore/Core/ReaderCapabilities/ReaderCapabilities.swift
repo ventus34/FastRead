@@ -94,22 +94,27 @@ public struct ReaderCapabilities: Sendable, Equatable {
         )
     }
 
-    public static func epubFixed(hasTOC: Bool, hasIllustrations: Bool) -> ReaderCapabilities {
+    public static func epubFixed(
+        hasTOC: Bool,
+        hasIllustrations: Bool,
+        allPagesArePureImages: Bool = true,
+        hasAnyDirectImagePage: Bool = true
+    ) -> ReaderCapabilities {
         ReaderCapabilities(
             supportsTypography: false,
-            supportsDoublePage: true,
+            supportsDoublePage: allPagesArePureImages,
             supportsContinuous: true,
             supportsReadingDirection: true,
-            supportsSpreadShift: true,
-            supportsZoom: true,
+            supportsSpreadShift: allPagesArePureImages,
+            supportsZoom: allPagesArePureImages,
             supportsMarginCrop: false,
             supportsTOC: hasTOC,
             supportsSearch: true,
             supportsIllustrations: hasIllustrations,
-            supportsOriginalExport: true,
+            supportsOriginalExport: hasAnyDirectImagePage,
             supportsRenderedExport: true,
-            supportsSpreadExport: true,
-            supportsThumbnails: true,
+            supportsSpreadExport: allPagesArePureImages,
+            supportsThumbnails: allPagesArePureImages,
             supportsBookmarks: true,
             supportsPDFDPIExport: false
         )

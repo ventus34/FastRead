@@ -73,9 +73,12 @@ public enum DocumentLoader {
             let illustrations = await engine.illustrations(hideSmallOrnaments: false, hideDuplicates: false)
             if engine.isFixedLayout {
                 let wide = await engine.detectWideFixedPages()
+                let hasAnyDirectImage = engine.package.spine.contains { $0.directImageAssetPath != nil }
                 let caps = ReaderCapabilities.epubFixed(
                     hasTOC: !engine.toc.isEmpty,
-                    hasIllustrations: !illustrations.isEmpty
+                    hasIllustrations: !illustrations.isEmpty,
+                    allPagesArePureImages: engine.allFixedPagesArePureImages,
+                    hasAnyDirectImagePage: hasAnyDirectImage
                 )
                 return LoadedDocument(
                     identity: identity,

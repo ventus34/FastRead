@@ -81,4 +81,53 @@ struct ArchiveSecurityTests {
             return false
         }
     }
+
+    @Test("ZIP enforces maxEntryCount against actual parsed entries even when EOCD header lies")
+    func zipEnforcesActualEntryCountLimit() throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "ZipLieEOCD")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let zipURL = dir.appendingPathComponent("lying_eocd.cbz")
+        let items = (1...5).map { idx in
+            TestFixtures.ZIPBuildItem(path: "p\(idx).jpg", data: Data([0xFF, 0xD8, 0xFF, UInt8(idx)]))
+        }
+        try TestFixtures.buildZIP(items: items, to: zipURL)
+
+        // Patch EOCD totalEntries (offset count-12 and count-14) to lie and claim only 1 entry
+        var raw = try Data(contentsOf: zipURL)
+        let eocdStart = raw.count - 22
+        raw[eocdStart + 8] = 1
+        raw[eocdStart + 9] = 0
+        raw[eocdStart + 10] = 1
+        raw[eocdStart + 11] = 0
+        try raw.write(to: zipURL)
+
+        let limits = ZIPSecurityLimits(maxEntryCount: 2)
+        #expect {
+            _ = try ZIPArchive(url: zipURL, limits: limits)
+        } throws: { error in
+            if case DocumentError.resourceLimitExceeded = error { return true }
+            return false
+        }
+    }
+
+    @Test("ZIP rejects central directory exceeding maxCentralDirectorySize before allocation")
+    func zipRejectsOversizedCentralDirectory() throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "ZipBigCD")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let zipURL = dir.appendingPathComponent("big_cd.cbz")
+        let items = (1...4).map { idx in
+            TestFixtures.ZIPBuildItem(path: "folder_name_\(idx)/page_\(idx).jpg", data: Data([1, 2, 3]))
+        }
+        try TestFixtures.buildZIP(items: items, to: zipURL)
+
+        let tinyCDLimit = ZIPSecurityLimits(maxEntryCount: 100, maxCentralDirectorySize: 64)
+        #expect {
+            _ = try ZIPArchive(url: zipURL, limits: tinyCDLimit)
+        } throws: { error in
+            if case DocumentError.resourceLimitExceeded = error { return true }
+            return false
+        }
+    }
 }

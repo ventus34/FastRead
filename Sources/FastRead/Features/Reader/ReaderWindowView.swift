@@ -300,7 +300,9 @@ struct ReaderWindowView: View {
                 Image(systemName: "chevron.left")
             }
             .buttonStyle(.borderless)
-            .disabled(session.metadata.format == .epubReflowable ? session.currentEPUBSpineIndex == 0 : session.currentSpreadIndex == 0)
+            .disabled(session.metadata.format == .epubReflowable
+                      ? (session.currentEPUBSpineIndex == 0 && session.currentEPUBProgression <= 0.001)
+                      : session.currentSpreadIndex == 0)
 
             Slider(
                 value: Binding(
@@ -317,11 +319,11 @@ struct ReaderWindowView: View {
             }
             .buttonStyle(.borderless)
             .disabled(session.metadata.format == .epubReflowable
-                      ? session.currentEPUBSpineIndex + 1 >= session.totalPages
+                      ? (session.currentEPUBSpineIndex + 1 >= session.totalPages && session.currentEPUBProgression >= 0.999)
                       : session.currentSpreadIndex + 1 >= session.spreads.count)
 
             Button {
-                jumpPageInput = "\(session.currentPageIndex + 1)"
+                jumpPageInput = "\(session.activePageIndex + 1)"
                 showJumpPopover = true
             } label: {
                 Text(session.positionStatusLabel)
@@ -414,8 +416,9 @@ struct ReaderWindowView: View {
                 batchIndices: [a, b]
             )
         } else {
-            let op: ExportOperation = session.canExportOriginal(forPage: session.currentPageIndex) ? .original : .renderedPage
-            openExportForPage(session.currentPageIndex, operation: op)
+            let targetPage = session.activePageIndex
+            let op: ExportOperation = session.canExportOriginal(forPage: targetPage) ? .original : .renderedPage
+            openExportForPage(targetPage, operation: op)
         }
     }
 
@@ -440,7 +443,7 @@ struct ReaderWindowView: View {
                 batchIndices: visual
             )
         } else {
-            let p1 = session.currentPageIndex
+            let p1 = session.activePageIndex
             let p2 = min(max(0, session.totalPages - 1), p1 + 1)
             exportSheetConfig = ExportSheetLaunchConfig(
                 initialMode: .spread,
@@ -457,7 +460,7 @@ struct ReaderWindowView: View {
             toggleChrome: { withAnimation(.easeInOut(duration: 0.16)) { showChrome.toggle() } },
             toggleSearch: { showSearchBar.toggle() },
             toggleJumpToPage: {
-                jumpPageInput = "\(session.currentPageIndex + 1)"
+                jumpPageInput = "\(session.activePageIndex + 1)"
                 showJumpPopover.toggle()
             },
             openExportPage: { openDefaultExport() },
@@ -512,10 +515,18 @@ struct ReaderWindowView: View {
 
             switch event.keyCode {
             case 123: // Left Arrow
-                session.navigateSpatial(left: true)
+                if session.metadata.format == .epubReflowable {
+                    session.previousPage()
+                } else {
+                    session.navigateSpatial(left: true)
+                }
                 return nil
             case 124: // Right Arrow
-                session.navigateSpatial(left: false)
+                if session.metadata.format == .epubReflowable {
+                    session.nextPage()
+                } else {
+                    session.navigateSpatial(left: false)
+                }
                 return nil
             case 49: // Space
                 if modifiers.contains(.shift) {

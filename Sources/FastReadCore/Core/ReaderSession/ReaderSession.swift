@@ -18,6 +18,10 @@ public final class ReaderSession {
     }
     public var layout: ReadingLayout {
         didSet {
+            if !capabilities.supportsDoublePage && layout == .doublePage {
+                layout = .singlePage
+                return
+            }
             if oldValue != layout {
                 replanSpreadsPreservingPosition()
                 scheduleSave()
@@ -71,6 +75,13 @@ public final class ReaderSession {
     public var currentEPUBTextOffset: Int?
     public var currentEPUBProgression: Double = 0
     public var currentEPUBPageLabel: String = ""
+    /// Incremented exclusively on explicit programmatic navigation (page/chapter jump, TOC/bookmark/search jump,
+    /// slider/button step) so scroll/WebKit views know when to scroll programmatically without fighting passive scroll.
+    public var navigationRequestID: UInt64 = 0
+
+    public var activePageIndex: Int {
+        metadata.format == .epubReflowable ? currentEPUBSpineIndex : currentPageIndex
+    }
 
     public var spreads: [PageSpread] = []
     public var bookmarks: [BookBookmark] = []
@@ -83,6 +94,8 @@ public final class ReaderSession {
 
     /// Closure registered by `EPUBWebReaderView` to capture rendered WebKit snapshots for export.
     @ObservationIgnored public var captureWebSnapshotHandler: (@MainActor () async throws -> CGImage)?
+    /// Closure registered by `EPUBWebReaderView` to step pages/scroll inside the current reflowable chapter.
+    @ObservationIgnored public var epubWebStepHandler: (@MainActor (_ delta: Int) -> Bool)?
 
     @ObservationIgnored private let autoDetectedWidePages: Set<Int>
     @ObservationIgnored private let stateStore: ReadingStateStore
@@ -176,7 +189,10 @@ public final class ReaderSession {
 
         let prefs = AppPreferences.shared.data
         self.direction = savedState?.direction ?? loaded.metadata.defaultDirection
-        self.layout = savedState?.layout ?? (loaded.metadata.format == .epubReflowable ? .singlePage : prefs.defaultLayout)
+        let rawInitialLayout = savedState?.layout ?? (loaded.metadata.format == .epubReflowable ? .singlePage : prefs.defaultLayout)
+        self.layout = (!loaded.capabilities.supportsDoublePage && rawInitialLayout == .doublePage)
+            ? .singlePage
+            : rawInitialLayout
         self.coverIsStandalone = savedState?.coverIsStandalone ?? prefs.defaultCoverStandalone
         self.pairingShift = savedState?.pairingShift ?? false
         self.wideSpreadOverrides = savedState?.wideSpreadOverrides ?? [:]
@@ -219,19 +235,17 @@ public final class ReaderSession {
 
     public func nextPage() {
         if metadata.format == .epubReflowable {
-            if currentEPUBSpineIndex + 1 < totalPages {
-                currentEPUBSpineIndex += 1
-                currentEPUBAnchor = nil
-                currentEPUBTextOffset = 0
-                currentEPUBProgression = 0
-                scheduleSave()
+            if epubWebStepHandler?(1) == true {
+                return
             }
+            nextChapter()
             return
         }
         guard !spreads.isEmpty else { return }
         if currentSpreadIndex + 1 < spreads.count {
             currentSpreadIndex += 1
             syncPageIndexFromSpread()
+            navigationRequestID &+= 1
             triggerPrefetch()
             scheduleSave()
         }
@@ -239,22 +253,55 @@ public final class ReaderSession {
 
     public func previousPage() {
         if metadata.format == .epubReflowable {
-            if currentEPUBSpineIndex > 0 {
-                currentEPUBSpineIndex -= 1
-                currentEPUBAnchor = nil
-                currentEPUBTextOffset = 0
-                currentEPUBProgression = 0
-                scheduleSave()
+            if epubWebStepHandler?(-1) == true {
+                return
             }
+            previousChapter(goToEnd: false)
             return
         }
         guard !spreads.isEmpty else { return }
         if currentSpreadIndex > 0 {
             currentSpreadIndex -= 1
             syncPageIndexFromSpread()
+            navigationRequestID &+= 1
             triggerPrefetch()
             scheduleSave()
         }
+    }
+
+    public func nextChapter() {
+        guard currentEPUBSpineIndex + 1 < totalPages else { return }
+        currentEPUBSpineIndex += 1
+        currentPageIndex = currentEPUBSpineIndex
+        currentEPUBAnchor = nil
+        currentEPUBTextOffset = 0
+        currentEPUBProgression = 0
+        navigationRequestID &+= 1
+        scheduleSave()
+    }
+
+    public func previousChapter(goToEnd: Bool = false) {
+        guard currentEPUBSpineIndex > 0 else { return }
+        currentEPUBSpineIndex -= 1
+        currentPageIndex = currentEPUBSpineIndex
+        currentEPUBAnchor = nil
+        currentEPUBTextOffset = goToEnd ? nil : 0
+        currentEPUBProgression = goToEnd ? 1.0 : 0.0
+        navigationRequestID &+= 1
+        scheduleSave()
+    }
+
+    /// Updates page/spread position from passive Continuous Scroll without bumping `navigationRequestID`.
+    public func updateVisiblePageFromScroll(_ pageIndex: Int) {
+        let clamped = max(0, min(max(0, totalPages - 1), pageIndex))
+        guard clamped != currentPageIndex else { return }
+        currentPageIndex = clamped
+        currentSpreadIndex = SpreadPlanner.spreadIndex(containingPage: clamped, in: spreads)
+        if metadata.format == .epubFixed {
+            currentEPUBSpineIndex = clamped
+        }
+        triggerPrefetch()
+        scheduleSave()
     }
 
     /// Spatial left/right arrow navigation respecting LTR vs RTL direction.
@@ -271,14 +318,17 @@ public final class ReaderSession {
         let clamped = max(0, min(max(0, totalPages - 1), pageIndex))
         if metadata.format == .epubReflowable {
             currentEPUBSpineIndex = clamped
+            currentPageIndex = clamped
             currentEPUBAnchor = nil
             currentEPUBTextOffset = 0
             currentEPUBProgression = 0
+            navigationRequestID &+= 1
             scheduleSave()
             return
         }
         currentPageIndex = clamped
         currentSpreadIndex = SpreadPlanner.spreadIndex(containingPage: clamped, in: spreads)
+        navigationRequestID &+= 1
         triggerPrefetch()
         scheduleSave()
     }
@@ -290,9 +340,11 @@ public final class ReaderSession {
             let exact = clamped * Double(totalPages)
             let spine = min(totalPages - 1, Int(exact))
             currentEPUBSpineIndex = spine
+            currentPageIndex = spine
             currentEPUBAnchor = nil
             currentEPUBTextOffset = nil
             currentEPUBProgression = exact - Double(spine)
+            navigationRequestID &+= 1
             scheduleSave()
             return
         }
@@ -314,12 +366,14 @@ public final class ReaderSession {
                 let normalized = ZIPArchive.normalizeLookupPath(resourceHref)
                 if let spineIdx = epub.package.spine.firstIndex(where: { $0.href == normalized }) {
                     currentEPUBSpineIndex = spineIdx
+                    currentPageIndex = spineIdx
                     currentEPUBAnchor = anchor
                     currentEPUBTextOffset = textOffset
                     currentEPUBProgression = progression ?? 0
                     if metadata.format == .epubFixed {
                         jumpToPage(spineIdx)
                     } else {
+                        navigationRequestID &+= 1
                         scheduleSave()
                     }
                 }
@@ -507,7 +561,7 @@ public final class ReaderSession {
             if let directImg = try await epub.decodedFixedImage(atSpineIndex: pageIndex) {
                 return directImg
             }
-            if pageIndex == (metadata.format == .epubFixed ? currentPageIndex : currentEPUBSpineIndex),
+            if pageIndex == activePageIndex,
                let snapshotHandler = captureWebSnapshotHandler {
                 return try await snapshotHandler()
             }

@@ -132,4 +132,47 @@ struct ExportTests {
             _ = try await task.value
         }
     }
+
+    @Test("Export rejects writing into open source folder even with differing case spelling")
+    func exportGuardBlocksCaseInsensitiveSourceFolder() throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "ExportCaseGuard")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let srcFolder = dir.appendingPathComponent("MangaFolder", isDirectory: true)
+        let subFolder = srcFolder.appendingPathComponent("Ch1", isDirectory: true)
+        try FileManager.default.createDirectory(at: subFolder, withIntermediateDirectories: true)
+        let img = try TestFixtures.makeSolidCGImage(width: 40, height: 40, red: 10, green: 20, blue: 30)
+        try TestFixtures.encodePNG(img).write(to: subFolder.appendingPathComponent("01.png"))
+
+        let caseVariantDest = dir
+            .appendingPathComponent("MANGAFOLDER", isDirectory: true)
+            .appendingPathComponent("new_export.png")
+
+        #expect {
+            try ExportService.exportOriginalBytes(Data([1, 2, 3]), to: caseVariantDest, sourceDocumentURL: srcFolder)
+        } throws: { error in
+            if case DocumentError.exportDestinationConflictsWithSource = error { return true }
+            return false
+        }
+        #expect(!FileManager.default.fileExists(atPath: srcFolder.appendingPathComponent("new_export.png").path))
+    }
+
+    @Test("Cancelled single-file export throws CancellationError before writing file")
+    func cancelledSingleExportWritesNothing() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "CancelSingle")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dest = dir.appendingPathComponent("should_not_exist.png")
+        let img = try TestFixtures.makeSolidCGImage(width: 50, height: 50, red: 100, green: 100, blue: 100)
+
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try ExportService.exportRenderedImage(img, format: .png, to: dest)
+        }
+
+        await #expect(throws: CancellationError.self) {
+            try await task.value
+        }
+        #expect(!FileManager.default.fileExists(atPath: dest.path))
+    }
 }

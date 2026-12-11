@@ -8,6 +8,9 @@ struct PDFReaderCanvasView: View {
     let onExportCurrentSpread: () -> Void
 
     @State private var renderedPages: [Int: NSImage] = [:]
+    @State private var visiblePageIndices: Set<Int> = []
+    @State private var isProgrammaticScrolling = false
+    @State private var programmaticScrollResetTask: Task<Void, Never>?
 
     var body: some View {
         GeometryReader { geo in
@@ -15,24 +18,7 @@ struct PDFReaderCanvasView: View {
                 Color(nsColor: .windowBackgroundColor)
 
                 if session.layout == .continuous {
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            LazyVStack(spacing: 14) {
-                                ForEach(0..<session.totalPages, id: \.self) { idx in
-                                    pdfPageView(pageIndex: idx, availableSize: CGSize(width: max(120, geo.size.width - 32), height: max(200, geo.size.height)))
-                                        .id(idx)
-                                        .onAppear {
-                                            renderIfNeeded(pageIndex: idx)
-                                            session.currentPageIndex = idx
-                                        }
-                                }
-                            }
-                            .padding(.vertical, 12)
-                        }
-                        .onAppear {
-                            proxy.scrollTo(session.currentPageIndex, anchor: .top)
-                        }
-                    }
+                    continuousScrollView(viewportSize: geo.size)
                 } else if let spread = session.currentSpread {
                     let indices = spread.visualIndices(direction: session.direction)
                     ScrollView([.horizontal, .vertical]) {
@@ -53,10 +39,67 @@ struct PDFReaderCanvasView: View {
             }
         }
         .onChange(of: session.currentSpreadIndex) { _, _ in
-            preloadVisible()
+            if session.layout != .continuous {
+                preloadVisible()
+            }
         }
         .task {
             preloadVisible()
+        }
+    }
+
+    private func continuousScrollView(viewportSize: CGSize) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 14) {
+                    ForEach(0..<session.totalPages, id: \.self) { idx in
+                        pdfPageView(
+                            pageIndex: idx,
+                            availableSize: CGSize(width: max(120, viewportSize.width - 32), height: max(200, viewportSize.height))
+                        )
+                        .id(idx)
+                        .onAppear {
+                            visiblePageIndices.insert(idx)
+                            renderIfNeeded(pageIndex: idx)
+                            pruneCache(around: idx)
+                            if !isProgrammaticScrolling, let topVisible = visiblePageIndices.min() {
+                                session.updateVisiblePageFromScroll(topVisible)
+                            }
+                        }
+                        .onDisappear {
+                            visiblePageIndices.remove(idx)
+                            pruneCache(around: session.currentPageIndex)
+                            if !isProgrammaticScrolling, let topVisible = visiblePageIndices.min() {
+                                session.updateVisiblePageFromScroll(topVisible)
+                            }
+                        }
+                    }
+                }
+                .padding(.vertical, 12)
+            }
+            .onAppear {
+                scrollContinuous(proxy: proxy, to: session.currentPageIndex)
+            }
+            .onChange(of: session.navigationRequestID) { _, _ in
+                scrollContinuous(proxy: proxy, to: session.currentPageIndex)
+            }
+            .onDisappear {
+                visiblePageIndices.removeAll()
+                programmaticScrollResetTask?.cancel()
+            }
+        }
+    }
+
+    private func scrollContinuous(proxy: ScrollViewProxy, to pageIndex: Int) {
+        programmaticScrollResetTask?.cancel()
+        isProgrammaticScrolling = true
+        renderIfNeeded(pageIndex: pageIndex)
+        pruneCache(around: pageIndex)
+        proxy.scrollTo(pageIndex, anchor: .top)
+        programmaticScrollResetTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(160))
+            guard !Task.isCancelled else { return }
+            isProgrammaticScrolling = false
         }
     }
 
@@ -114,15 +157,28 @@ struct PDFReaderCanvasView: View {
         }
     }
 
+    private func keepRange(around center: Int) -> Set<Int> {
+        guard session.totalPages > 0 else { return [] }
+        let lo = max(0, center - 3)
+        let hi = min(session.totalPages - 1, center + 3)
+        var keep = Set(lo...hi)
+        keep.formUnion(visiblePageIndices)
+        return keep
+    }
+
+    private func pruneCache(around center: Int) {
+        let keep = keepRange(around: center)
+        if renderedPages.count > keep.count {
+            renderedPages = renderedPages.filter { keep.contains($0.key) }
+        }
+    }
+
     private func preloadVisible() {
         let indices = session.currentSpread?.logicalIndices ?? [session.currentPageIndex]
         for idx in indices {
             renderIfNeeded(pageIndex: idx)
         }
-        if renderedPages.count > 12 {
-            let keep = Set((max(0, session.currentPageIndex - 3)...min(session.totalPages - 1, session.currentPageIndex + 3)))
-            renderedPages = renderedPages.filter { keep.contains($0.key) }
-        }
+        pruneCache(around: session.currentPageIndex)
     }
 
     private func renderIfNeeded(pageIndex: Int) {
@@ -130,7 +186,10 @@ struct PDFReaderCanvasView: View {
         Task {
             do {
                 let cg = try await pdfEngine.renderPage(at: pageIndex, dpi: 144.0)
+                let keep = keepRange(around: session.currentPageIndex)
+                guard keep.contains(pageIndex) else { return }
                 renderedPages[pageIndex] = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                pruneCache(around: session.currentPageIndex)
             } catch {
                 session.errorBannerMessage = error.localizedDescription
             }

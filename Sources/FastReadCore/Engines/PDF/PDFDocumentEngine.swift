@@ -208,8 +208,6 @@ public actor PDFDocumentEngine {
 
         ctx.saveGState()
         ctx.scaleBy(x: scale, y: scale)
-        let transform = page.transform(for: .cropBox)
-        ctx.concatenate(transform)
         page.draw(with: .cropBox, to: ctx)
         ctx.restoreGState()
 

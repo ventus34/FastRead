@@ -1,6 +1,8 @@
+import CoreGraphics
 @testable import FastReadCore
 import Foundation
 import Testing
+@preconcurrency import WebKit
 
 @Suite("EPUB Engine, Illustrations, and Security Tests")
 struct EPUBEngineTests {
@@ -107,5 +109,116 @@ struct EPUBEngineTests {
             if case DocumentError.drmProtected = error { return true }
             return false
         }
+    }
+
+    @Test("EPUB offline WKContentRuleList compiles cleanly without error")
+    @MainActor
+    func offlineContentRuleListCompiles() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "WKRuleStore")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = try #require(WKContentRuleListStore(url: dir))
+        let compiled: WKContentRuleList = try await withCheckedThrowingContinuation { cont in
+            store.compileContentRuleList(
+                forIdentifier: "FastReadOfflineTestRule",
+                encodedContentRuleList: EPUBSanitizer.offlineContentRuleListJSON
+            ) { list, error in
+                if let error {
+                    cont.resume(throwing: error)
+                } else if let list {
+                    cont.resume(returning: list)
+                } else {
+                    cont.resume(throwing: DocumentError.corruptedDocument("No rule list returned"))
+                }
+            }
+        }
+        #expect(compiled.identifier == "FastReadOfflineTestRule")
+    }
+
+    @Test("Fixed-layout EPUB with composite XHTML disables Double mode and does not skip pages")
+    @MainActor
+    func compositeFixedEPUBDisablesDoubleMode() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "EPUBCompositeFixed")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let img1 = try TestFixtures.makeSolidCGImage(width: 400, height: 600, red: 200, green: 50, blue: 50)
+        let img2 = try TestFixtures.makeSolidCGImage(width: 400, height: 600, red: 50, green: 200, blue: 50)
+        let epubURL = dir.appendingPathComponent("composite_fixed.epub")
+        try TestFixtures.makeFixedLayoutRTLEPUB(
+            to: epubURL,
+            page1JPEG: try TestFixtures.encodeJPEG(img1),
+            page2PNG: try TestFixtures.encodePNG(img2)
+        )
+
+        let store = ReadingStateStore(fileURL: dir.appendingPathComponent("state.json"))
+        let loaded = try await DocumentLoader.open(url: epubURL)
+        #expect(loaded.capabilities.supportsDoublePage == false)
+        #expect(loaded.capabilities.supportsOriginalExport == true)
+
+        // Even if a saved state had doublePage, ReaderSession must clamp to singlePage
+        let saved = DocumentReadingState(
+            canonicalPath: loaded.identity.canonicalPath,
+            title: loaded.metadata.title,
+            format: .epubFixed,
+            fileSize: loaded.identity.fileSize,
+            contentFingerprint: loaded.identity.contentFingerprint,
+            locator: .epub(resourceHref: "OPS/p1.xhtml", anchor: nil, textOffset: nil, progression: nil),
+            direction: .rightToLeft,
+            layout: .doublePage
+        )
+        let session = ReaderSession(sourceURL: epubURL, loaded: loaded, savedState: saved, stateStore: store)
+        #expect(session.layout == .singlePage)
+        #expect(session.currentPageIndex == 0)
+        session.nextPage()
+        #expect(session.currentPageIndex == 1)
+    }
+
+    @Test("Reflowable EPUB ReaderSession tracks activePageIndex, intra-chapter step handler, and same-section jumps")
+    @MainActor
+    func reflowableSessionActivePageAndStepHandler() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "EPUBSession")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let heroImg = try TestFixtures.makeSolidCGImage(width: 400, height: 600, red: 40, green: 90, blue: 180)
+        let ornImg = try TestFixtures.makeSolidCGImage(width: 32, height: 32, red: 10, green: 10, blue: 10)
+        let epubURL = dir.appendingPathComponent("reflow.epub")
+        try TestFixtures.makeReflowableEPUB3(
+            to: epubURL,
+            largeImgData: try TestFixtures.encodeJPEG(heroImg),
+            smallOrnamentData: try TestFixtures.encodePNG(ornImg)
+        )
+
+        let store = ReadingStateStore(fileURL: dir.appendingPathComponent("state.json"))
+        let session = try await ReaderSession.open(url: epubURL, stateStore: store)
+        #expect(session.activePageIndex == 0)
+
+        session.nextChapter()
+        #expect(session.currentEPUBSpineIndex == 1)
+        #expect(session.activePageIndex == 1)
+
+        // Snapshot export on active section 2 must invoke captureWebSnapshotHandler
+        var capturedSnapshot = false
+        session.captureWebSnapshotHandler = {
+            capturedSnapshot = true
+            return try TestFixtures.makeSolidCGImage(width: 100, height: 100, red: 255, green: 255, blue: 255)
+        }
+        _ = try await session.renderExportImage(forPage: session.activePageIndex)
+        #expect(capturedSnapshot == true)
+
+        // Intra-chapter step handler intercepts nextPage()/previousPage()
+        var recordedDeltas: [Int] = []
+        session.epubWebStepHandler = { delta in
+            recordedDeltas.append(delta)
+            return true
+        }
+        session.nextPage()
+        session.previousPage()
+        #expect(recordedDeltas == [1, -1])
+
+        // Same-section locator jump must bump navigationRequestID
+        let navBefore = session.navigationRequestID
+        session.applyLocator(.epub(resourceHref: "OEBPS/text/ch2.xhtml", anchor: "p2", textOffset: 42, progression: 0.5))
+        #expect(session.navigationRequestID != navBefore)
+        #expect(session.currentEPUBTextOffset == 42)
     }
 }

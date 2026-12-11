@@ -32,6 +32,7 @@ struct ExportSheetView: View {
     @State private var outputSizeText: String = "—"
     @State private var statusMessage: String?
     @State private var isExporting = false
+    @State private var isCancelling = false
     @State private var exportProgress: Double = 0
     @State private var exportTask: Task<Void, Never>?
 
@@ -155,12 +156,13 @@ struct ExportSheetView: View {
                         if isExporting {
                             HStack {
                                 ProgressView(value: exportProgress)
-                                Button("Cancel") {
+                                Button(isCancelling ? "Cancelling…" : "Cancel") {
+                                    isCancelling = true
+                                    statusMessage = "Cancelling export…"
                                     exportTask?.cancel()
-                                    isExporting = false
-                                    statusMessage = "Export cancelled."
                                 }
                                 .controlSize(.small)
+                                .disabled(isCancelling)
                             }
                         }
                     }
@@ -444,14 +446,22 @@ struct ExportSheetView: View {
             guard panel.runModal() == .OK, let destURL = panel.url else { return }
 
             isExporting = true
+            isCancelling = false
             statusMessage = "Exporting…"
             exportTask = Task {
+                defer {
+                    isExporting = false
+                    isCancelling = false
+                    exportTask = nil
+                }
                 do {
+                    try Task.checkCancellation()
                     switch operation {
                     case .original:
                         guard let payload = try await session.originalExportPayload(forPage: leftPageIndex) else {
                             throw DocumentError.exportFailed("Original asset export is not available for this page.")
                         }
+                        try Task.checkCancellation()
                         try ExportService.exportOriginalBytes(payload.data, to: destURL, sourceDocumentURL: session.sourceURL)
                     case .renderedPage:
                         let img = try await session.renderExportImage(
@@ -459,6 +469,7 @@ struct ExportSheetView: View {
                             pdfDPI: pdfDPI,
                             backgroundColor: backgroundChoice.rgba
                         )
+                        try Task.checkCancellation()
                         try ExportService.exportRenderedImage(
                             img,
                             format: format,
@@ -472,11 +483,13 @@ struct ExportSheetView: View {
                             pdfDPI: pdfDPI,
                             backgroundColor: backgroundChoice.rgba
                         )
+                        try Task.checkCancellation()
                         let rightCG = try await session.renderExportImage(
                             forPage: rightPageIndex,
                             pdfDPI: pdfDPI,
                             backgroundColor: backgroundChoice.rgba
                         )
+                        try Task.checkCancellation()
                         _ = try ExportService.exportSpread(
                             left: leftCG,
                             right: rightCG,
@@ -490,10 +503,10 @@ struct ExportSheetView: View {
                     AppPreferences.shared.data.lastExportJPEGQuality = jpegQuality
                     AppPreferences.shared.data.lastExportPDFDPI = pdfDPI
                     AppPreferences.shared.data.lastExportGutter = gutterPixels
-                    isExporting = false
                     statusMessage = "Saved to \(destURL.lastPathComponent)."
+                } catch is CancellationError {
+                    statusMessage = "Export cancelled."
                 } catch {
-                    isExporting = false
                     statusMessage = error.localizedDescription
                 }
             }
@@ -519,10 +532,16 @@ struct ExportSheetView: View {
         let activeSession = session
 
         isExporting = true
+        isCancelling = false
         exportProgress = 0
         statusMessage = "Exporting \(indices.count) pages…"
 
         exportTask = Task {
+            defer {
+                isExporting = false
+                isCancelling = false
+                exportTask = nil
+            }
             do {
                 _ = try await ExportService.batchExport(
                     itemCount: indices.count,
@@ -537,6 +556,7 @@ struct ExportSheetView: View {
                     itemHandler: { i, folder in
                         let pageIdx = indices[i]
                         if op == .original, let payload = try await activeSession.originalExportPayload(forPage: pageIdx) {
+                            try Task.checkCancellation()
                             let name = ExportNaming.singlePageFilename(
                                 bookTitle: bookTitle,
                                 oneBasedPage: pageIdx + 1,
@@ -552,6 +572,7 @@ struct ExportSheetView: View {
                                 pdfDPI: dpi,
                                 backgroundColor: bg
                             )
+                            try Task.checkCancellation()
                             let name = ExportNaming.singlePageFilename(
                                 bookTitle: bookTitle,
                                 oneBasedPage: pageIdx + 1,
@@ -569,13 +590,10 @@ struct ExportSheetView: View {
                         }
                     }
                 )
-                isExporting = false
                 statusMessage = "Batch export finished (\(indices.count) files)."
             } catch is CancellationError {
-                isExporting = false
                 statusMessage = "Batch export cancelled."
             } catch {
-                isExporting = false
                 statusMessage = error.localizedDescription
             }
         }

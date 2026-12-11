@@ -4,17 +4,20 @@ import zlib
 
 public struct ZIPSecurityLimits: Sendable {
     public let maxEntryCount: Int
+    public let maxCentralDirectorySize: UInt64
     public let maxUncompressedEntrySize: UInt64
     public let maxCompressionRatio: Double
     public let ratioCheckMinUncompressedBytes: UInt64
 
     public init(
         maxEntryCount: Int = 50_000,
+        maxCentralDirectorySize: UInt64 = 64 * 1024 * 1024,
         maxUncompressedEntrySize: UInt64 = 200 * 1024 * 1024,
         maxCompressionRatio: Double = 100.0,
         ratioCheckMinUncompressedBytes: UInt64 = 1_048_576
     ) {
         self.maxEntryCount = maxEntryCount
+        self.maxCentralDirectorySize = maxCentralDirectorySize
         self.maxUncompressedEntrySize = maxUncompressedEntrySize
         self.maxCompressionRatio = maxCompressionRatio
         self.ratioCheckMinUncompressedBytes = ratioCheckMinUncompressedBytes
@@ -312,6 +315,11 @@ public final class ZIPArchive: @unchecked Sendable {
         guard totalEntries <= UInt64(limits.maxEntryCount) else {
             throw DocumentError.resourceLimitExceeded("Archive contains too many entries (\(totalEntries))")
         }
+        guard cdSize <= limits.maxCentralDirectorySize else {
+            throw DocumentError.resourceLimitExceeded(
+                "Central directory size (\(cdSize) bytes) exceeds limit (\(limits.maxCentralDirectorySize) bytes)"
+            )
+        }
         guard cdOffset <= fileSize, cdSize <= fileSize - cdOffset else {
             throw DocumentError.corruptedArchive("Central directory extends beyond archive bounds")
         }
@@ -319,9 +327,12 @@ public final class ZIPArchive: @unchecked Sendable {
         let cdData = try preadBytes(fd: fd, offset: cdOffset, count: Int(cdSize), fileSize: fileSize)
         var cursor = 0
         var entries: [ZIPEntry] = []
-        entries.reserveCapacity(Int(totalEntries))
+        entries.reserveCapacity(min(Int(totalEntries), 4_096))
 
         while cursor < cdData.count {
+            guard entries.count < limits.maxEntryCount else {
+                throw DocumentError.resourceLimitExceeded("Archive exceeds max entry limit (\(limits.maxEntryCount))")
+            }
             guard cursor + 46 <= cdData.count else {
                 throw DocumentError.corruptedArchive("Truncated central directory header")
             }
