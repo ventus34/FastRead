@@ -1,0 +1,554 @@
+@preconcurrency import AppKit
+import FastReadCore
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct ReaderWindowContainer: View {
+    let url: URL
+    @State private var session: ReaderSession?
+    @State private var loadError: String?
+
+    var body: some View {
+        Group {
+            if let session {
+                ReaderWindowView(session: session)
+            } else if let loadError {
+                VStack(spacing: 14) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: 36))
+                        .foregroundStyle(.secondary)
+                    Text("Unable to Open Document")
+                        .font(.title3.bold())
+                    Text(loadError)
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 440)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ProgressView("Opening \(url.lastPathComponent)…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .task(id: url) {
+            do {
+                session = try await ReaderSession.open(url: url)
+            } catch {
+                loadError = error.localizedDescription
+            }
+        }
+    }
+}
+
+struct ReaderWindowView: View {
+    @Bindable var session: ReaderSession
+    @Environment(\.openWindow) private var openWindow
+
+    @State private var showSidebar = false
+    @State private var showChrome = true
+    @State private var showSearchBar = false
+    @State private var showTypographyPopover = false
+    @State private var showJumpPopover = false
+    @State private var jumpPageInput = ""
+    @State private var showIllustrationsSheet = false
+    @State private var exportSheetConfig: ExportSheetLaunchConfig?
+    @State private var keyMonitor: Any?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if showSearchBar && session.capabilities.supportsSearch {
+                searchBarView
+                Divider()
+            }
+
+            HStack(spacing: 0) {
+                if showSidebar {
+                    SidebarView(
+                        session: session,
+                        onOpenExportSelected: { selectedIndices in
+                            if selectedIndices.count == 2 {
+                                let sorted = selectedIndices.sorted()
+                                exportSheetConfig = ExportSheetLaunchConfig(
+                                    initialMode: .spread,
+                                    leftPageIndex: session.direction == .leftToRight ? sorted[0] : sorted[1],
+                                    rightPageIndex: session.direction == .leftToRight ? sorted[1] : sorted[0],
+                                    batchIndices: sorted
+                                )
+                            } else {
+                                exportSheetConfig = ExportSheetLaunchConfig(
+                                    initialMode: .original,
+                                    leftPageIndex: selectedIndices.sorted().first ?? session.currentPageIndex,
+                                    rightPageIndex: min(session.totalPages - 1, (selectedIndices.sorted().first ?? 0) + 1),
+                                    batchIndices: selectedIndices.sorted()
+                                )
+                            }
+                        },
+                        onOpenIllustrations: {
+                            showIllustrationsSheet = true
+                        }
+                    )
+                    .frame(width: 248)
+                    Divider()
+                }
+
+                readerCanvasHost
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+
+            if showChrome {
+                Divider()
+                bottomNavigationBar
+            }
+        }
+        .navigationTitle("FastRead — \(session.metadata.title)")
+        .toolbar {
+            if showChrome {
+                readerToolbar
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+            for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    guard let data = item as? Data,
+                          let droppedURL = URL(dataRepresentation: data, relativeTo: nil) else { return }
+                    Task { @MainActor in
+                        NSDocumentController.shared.noteNewRecentDocumentURL(droppedURL)
+                        openWindow(id: "reader", value: droppedURL)
+                    }
+                }
+                return true
+            }
+            return false
+        }
+        .focusedSceneValue(\.activeReaderActions, makeActions())
+        .sheet(item: $exportSheetConfig) { config in
+            ExportSheetView(session: session, config: config)
+        }
+        .sheet(isPresented: $showIllustrationsSheet) {
+            IllustrationsGalleryView(session: session)
+        }
+        .alert("Notice", isPresented: Binding(
+            get: { session.errorBannerMessage != nil },
+            set: { if !$0 { session.errorBannerMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { session.errorBannerMessage = nil }
+        } message: {
+            Text(session.errorBannerMessage ?? "")
+        }
+        .onAppear { installKeyMonitor() }
+        .onDisappear {
+            removeKeyMonitor()
+            Task { await session.persistNow() }
+        }
+    }
+
+    @ViewBuilder
+    private var readerCanvasHost: some View {
+        switch session.engine {
+        case .image:
+            ImageReaderCanvasView(
+                session: session,
+                onExportPage: { pageIdx, op in
+                    openExportForPage(pageIdx, operation: op)
+                },
+                onExportCurrentSpread: {
+                    openCurrentSpreadExport()
+                }
+            )
+        case .pdf:
+            PDFReaderCanvasView(
+                session: session,
+                onExportPage: { pageIdx in
+                    openExportForPage(pageIdx, operation: .renderedPage)
+                },
+                onExportCurrentSpread: {
+                    openCurrentSpreadExport()
+                }
+            )
+        case .epub(let epubEngine):
+            if session.metadata.format == .epubFixed && epubEngine.allFixedPagesArePureImages {
+                ImageReaderCanvasView(
+                    session: session,
+                    onExportPage: { pageIdx, op in
+                        openExportForPage(pageIdx, operation: op)
+                    },
+                    onExportCurrentSpread: {
+                        openCurrentSpreadExport()
+                    }
+                )
+            } else {
+                EPUBWebReaderView(session: session, epubEngine: epubEngine)
+            }
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var readerToolbar: some ToolbarContent {
+        ToolbarItemGroup(placement: .navigation) {
+            Button(action: openFileOrFolderPanel) {
+                Label("Open", systemImage: "folder")
+            }
+            .help("Open Document or Folder (⌘O)")
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    showSidebar.toggle()
+                }
+            } label: {
+                Label("Sidebar", systemImage: "sidebar.left")
+            }
+            .help("Toggle Sidebar (⌘⇧T)")
+        }
+
+        ToolbarItemGroup(placement: .principal) {
+            if session.capabilities.supportsDoublePage || session.capabilities.supportsContinuous {
+                Picker("Layout", selection: $session.layout) {
+                    Text("Single").tag(ReadingLayout.singlePage)
+                    if session.capabilities.supportsDoublePage {
+                        Text("Double").tag(ReadingLayout.doublePage)
+                    }
+                    if session.capabilities.supportsContinuous {
+                        Text("Scroll").tag(ReadingLayout.continuous)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: session.capabilities.supportsDoublePage ? 190 : 130)
+            }
+
+            if session.capabilities.supportsTypography {
+                Button {
+                    showTypographyPopover.toggle()
+                } label: {
+                    Text("Aa")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .help("Typography & Theme")
+                .popover(isPresented: $showTypographyPopover, arrowEdge: .bottom) {
+                    TypographyPopoverView(session: session)
+                }
+            }
+
+            if session.capabilities.supportsZoom {
+                Menu {
+                    Button("Fit Page") { session.zoomMode = .fitPage }
+                    Button("Fit Width") { session.zoomMode = .fitWidth }
+                    Button("Fit Height") { session.zoomMode = .fitHeight }
+                    Button("Original Size (100%)") { session.zoomMode = .originalSize }
+                    Divider()
+                    Button("Zoom In (⌘+)") { session.zoomIn() }
+                    Button("Zoom Out (⌘-)") { session.zoomOut() }
+                    if session.capabilities.supportsMarginCrop {
+                        Divider()
+                        Toggle("Crop White Margins (Preview)", isOn: $session.cropWhiteMargins)
+                    }
+                } label: {
+                    Label(session.zoomMode.displayName, systemImage: "magnifyingglass")
+                }
+            }
+
+            if session.capabilities.supportsReadingDirection {
+                Button {
+                    session.toggleReadingDirection()
+                } label: {
+                    Label(session.direction.displayName, systemImage: session.direction == .rightToLeft ? "arrow.left.to.line" : "arrow.right.to.line")
+                }
+                .help("Reading Direction: \(session.direction.displayName) (R)")
+            }
+
+            if session.capabilities.supportsSpreadShift && session.layout == .doublePage {
+                Button {
+                    session.togglePairingShift()
+                } label: {
+                    Label("Shift", systemImage: "rectangle.split.2x1")
+                }
+                .help("Shift Page Pairing (S)")
+            }
+        }
+
+        ToolbarItemGroup(placement: .primaryAction) {
+            if session.capabilities.supportsIllustrations {
+                Button {
+                    showIllustrationsSheet = true
+                } label: {
+                    Label("Illustrations", systemImage: "photo.on.rectangle.angled")
+                }
+                .help("Illustrations Only (⌘⇧I)")
+            }
+
+            Button {
+                session.toggleBookmark()
+            } label: {
+                Label("Bookmark", systemImage: session.isCurrentLocationBookmarked ? "bookmark.fill" : "bookmark")
+            }
+            .help("Toggle Bookmark (⌘B)")
+
+            Button {
+                openDefaultExport()
+            } label: {
+                Label("Export", systemImage: "square.and.arrow.up")
+            }
+            .help("Export Page or Spread (⌘E)")
+        }
+    }
+
+    private var bottomNavigationBar: some View {
+        HStack(spacing: 12) {
+            Button {
+                session.previousPage()
+            } label: {
+                Image(systemName: "chevron.left")
+            }
+            .buttonStyle(.borderless)
+            .disabled(session.metadata.format == .epubReflowable ? session.currentEPUBSpineIndex == 0 : session.currentSpreadIndex == 0)
+
+            Slider(
+                value: Binding(
+                    get: { session.progressFraction },
+                    set: { session.jumpToProgress($0) }
+                ),
+                in: 0...1
+            )
+
+            Button {
+                session.nextPage()
+            } label: {
+                Image(systemName: "chevron.right")
+            }
+            .buttonStyle(.borderless)
+            .disabled(session.metadata.format == .epubReflowable
+                      ? session.currentEPUBSpineIndex + 1 >= session.totalPages
+                      : session.currentSpreadIndex + 1 >= session.spreads.count)
+
+            Button {
+                jumpPageInput = "\(session.currentPageIndex + 1)"
+                showJumpPopover = true
+            } label: {
+                Text(session.positionStatusLabel)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 96, alignment: .trailing)
+            }
+            .buttonStyle(.plain)
+            .popover(isPresented: $showJumpPopover, arrowEdge: .top) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Go to Page (1–\(max(1, session.totalPages)))")
+                        .font(.caption.weight(.semibold))
+                    HStack {
+                        TextField("Page", text: $jumpPageInput)
+                            .frame(width: 80)
+                            .onSubmit { submitJumpToPage() }
+                        Button("Go") { submitJumpToPage() }
+                            .buttonStyle(.borderedProminent)
+                    }
+                }
+                .padding(12)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.bar)
+    }
+
+    private var searchBarView: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+            TextField("Find in book…", text: $session.searchQuery)
+                .textFieldStyle(.plain)
+                .onSubmit {
+                    Task { await session.performSearch(session.searchQuery) }
+                }
+
+            if session.isSearching {
+                ProgressView()
+                    .controlSize(.small)
+            } else if !session.searchResults.isEmpty {
+                Text("\(session.activeSearchResultIndex + 1) of \(session.searchResults.count)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Button { session.previousSearchResult() } label: {
+                    Image(systemName: "chevron.up")
+                }
+                .buttonStyle(.borderless)
+                Button { session.nextSearchResult() } label: {
+                    Image(systemName: "chevron.down")
+                }
+                .buttonStyle(.borderless)
+            }
+
+            Button("Search") {
+                Task { await session.performSearch(session.searchQuery) }
+            }
+            .controlSize(.small)
+
+            Button {
+                showSearchBar = false
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(.bar)
+    }
+
+    // MARK: - Actions & Shortcuts
+
+    private func submitJumpToPage() {
+        if let num = Int(jumpPageInput.trimmingCharacters(in: .whitespacesAndNewlines)), num >= 1 {
+            session.jumpToPage(num - 1)
+        }
+        showJumpPopover = false
+    }
+
+    private func openDefaultExport() {
+        if session.layout == .doublePage, let spread = session.currentSpread, case .pair(let a, let b) = spread {
+            let visual = spread.visualIndices(direction: session.direction)
+            exportSheetConfig = ExportSheetLaunchConfig(
+                initialMode: .spread,
+                leftPageIndex: visual[0],
+                rightPageIndex: visual[1],
+                batchIndices: [a, b]
+            )
+        } else {
+            let op: ExportOperation = session.canExportOriginal(forPage: session.currentPageIndex) ? .original : .renderedPage
+            openExportForPage(session.currentPageIndex, operation: op)
+        }
+    }
+
+    private func openExportForPage(_ pageIdx: Int, operation: ExportOperation) {
+        let clamped = max(0, min(max(0, session.totalPages - 1), pageIdx))
+        let next = min(max(0, session.totalPages - 1), clamped + 1)
+        exportSheetConfig = ExportSheetLaunchConfig(
+            initialMode: operation,
+            leftPageIndex: clamped,
+            rightPageIndex: next,
+            batchIndices: [clamped]
+        )
+    }
+
+    private func openCurrentSpreadExport() {
+        if let spread = session.currentSpread, case .pair = spread {
+            let visual = spread.visualIndices(direction: session.direction)
+            exportSheetConfig = ExportSheetLaunchConfig(
+                initialMode: .spread,
+                leftPageIndex: visual[0],
+                rightPageIndex: visual[1],
+                batchIndices: visual
+            )
+        } else {
+            let p1 = session.currentPageIndex
+            let p2 = min(max(0, session.totalPages - 1), p1 + 1)
+            exportSheetConfig = ExportSheetLaunchConfig(
+                initialMode: .spread,
+                leftPageIndex: session.direction == .leftToRight ? p1 : p2,
+                rightPageIndex: session.direction == .leftToRight ? p2 : p1,
+                batchIndices: [p1, p2]
+            )
+        }
+    }
+
+    private func makeActions() -> ReaderWindowActions {
+        ReaderWindowActions(
+            toggleSidebar: { withAnimation(.easeInOut(duration: 0.16)) { showSidebar.toggle() } },
+            toggleChrome: { withAnimation(.easeInOut(duration: 0.16)) { showChrome.toggle() } },
+            toggleSearch: { showSearchBar.toggle() },
+            toggleJumpToPage: {
+                jumpPageInput = "\(session.currentPageIndex + 1)"
+                showJumpPopover.toggle()
+            },
+            openExportPage: { openDefaultExport() },
+            openExportSpread: { openCurrentSpreadExport() },
+            openIllustrations: { showIllustrationsSheet = true },
+            nextPage: { session.nextPage() },
+            previousPage: { session.previousPage() },
+            toggleDoublePage: { session.toggleDoublePage() },
+            toggleDirection: { session.toggleReadingDirection() },
+            togglePairingShift: { session.togglePairingShift() },
+            toggleCoverStandalone: { session.coverIsStandalone.toggle() },
+            toggleCropMargins: { session.cropWhiteMargins.toggle() },
+            toggleBookmark: { session.toggleBookmark() },
+            zoomIn: { session.zoomIn() },
+            zoomOut: { session.zoomOut() },
+            resetZoom: { session.resetZoom() },
+            capabilities: session.capabilities
+        )
+    }
+
+    @MainActor
+    private func openFileOrFolderPanel() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.pdf, .epub, .folder, .zip, .cbz]
+        if panel.runModal() == .OK {
+            for url in panel.urls {
+                NSDocumentController.shared.noteNewRecentDocumentURL(url)
+                openWindow(id: "reader", value: url)
+            }
+        }
+    }
+
+    private func installKeyMonitor() {
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak session] event in
+            guard let session else { return event }
+            // Only intercept when this window is key and user is NOT typing in a text field or WebView input
+            guard let window = NSApp.keyWindow,
+                  window.title.contains(session.metadata.title) else {
+                return event
+            }
+            if let responder = window.firstResponder,
+               responder is NSTextView || responder is NSTextField {
+                return event
+            }
+            let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if modifiers.contains(.command) || modifiers.contains(.control) || modifiers.contains(.option) {
+                return event
+            }
+
+            switch event.keyCode {
+            case 123: // Left Arrow
+                session.navigateSpatial(left: true)
+                return nil
+            case 124: // Right Arrow
+                session.navigateSpatial(left: false)
+                return nil
+            case 49: // Space
+                if modifiers.contains(.shift) {
+                    session.previousPage()
+                } else {
+                    session.nextPage()
+                }
+                return nil
+            default:
+                break
+            }
+
+            guard let chars = event.charactersIgnoringModifiers?.lowercased() else { return event }
+            switch chars {
+            case "d":
+                session.toggleDoublePage()
+                return nil
+            case "r":
+                session.toggleReadingDirection()
+                return nil
+            case "s":
+                session.togglePairingShift()
+                return nil
+            default:
+                return event
+            }
+        }
+    }
+
+    private func removeKeyMonitor() {
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
+    }
+}

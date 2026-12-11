@@ -1,0 +1,643 @@
+import Foundation
+
+public enum EPUBParser {
+    private static let allowedFontObfuscationAlgorithms: Set<String> = [
+        "http://www.idpf.org/2008/embedding",
+        "http://ns.adobe.com/pdf/enc#RC"
+    ]
+
+    public static func parse(archive: ZIPArchive, fallbackTitle: String) throws -> EPUBPackage {
+        // 1. Check DRM via META-INF/encryption.xml
+        if let encEntry = archive.entry(for: "META-INF/encryption.xml") {
+            let encData = try archive.readEntryData(encEntry)
+            try validateNoDRM(encryptionXMLData: encData)
+        }
+
+        // 2. Parse META-INF/container.xml
+        guard let containerEntry = archive.entry(for: "META-INF/container.xml") else {
+            throw DocumentError.corruptedDocument("EPUB missing META-INF/container.xml")
+        }
+        let containerData = try archive.readEntryData(containerEntry)
+        let opfPathRaw = try parseContainerOPFPath(data: containerData)
+        let opfPath = ZIPArchive.normalizeLookupPath(opfPathRaw)
+
+        guard let opfEntry = archive.entry(for: opfPath) else {
+            throw DocumentError.missingResource(opfPath)
+        }
+        let opfData = try archive.readEntryData(opfEntry)
+        let opfParsed = try parseOPF(data: opfData, opfPath: opfPath, fallbackTitle: fallbackTitle)
+
+        // 3. Parse TOC: prefer EPUB 3 Nav, fallback to EPUB 2 NCX
+        var toc: [TOCItem] = []
+        if let navItem = opfParsed.manifestByID.values.first(where: { $0.properties.contains("nav") }),
+           let navEntry = archive.entry(for: navItem.href),
+           let navData = try? archive.readEntryData(navEntry) {
+            toc = parseEPUB3Nav(data: navData, navPath: navItem.href)
+        }
+
+        if toc.isEmpty {
+            let ncxItem = opfParsed.ncxID.flatMap { opfParsed.manifestByID[$0] }
+                ?? opfParsed.manifestByID.values.first(where: { $0.mediaType == "application/x-dtbncx+xml" || $0.href.lowercased().hasSuffix(".ncx") })
+            if let ncxItem,
+               let ncxEntry = archive.entry(for: ncxItem.href),
+               let ncxData = try? archive.readEntryData(ncxEntry) {
+                toc = parseEPUB2NCX(data: ncxData, ncxPath: ncxItem.href)
+            }
+        }
+
+        // 4. Inspect spine items (fixed-layout classification + pure single-image detection)
+        var spine: [EPUBSpineItem] = []
+        spine.reserveCapacity(opfParsed.spineRefs.count)
+
+        for (idx, ref) in opfParsed.spineRefs.enumerated() {
+            guard let manifestItem = opfParsed.manifestByID[ref.idref] else { continue }
+            let itemLayout: EPUBLayoutMode
+            if ref.properties.contains("rendition:layout-pre-paginated") {
+                itemLayout = .prePaginated
+            } else if ref.properties.contains("rendition:layout-reflowable") {
+                itemLayout = .reflowable
+            } else {
+                itemLayout = opfParsed.defaultLayout
+            }
+
+            let spreadHint: EPUBPageSpreadHint
+            if ref.properties.contains("page-spread-left") || ref.properties.contains("rendition:page-spread-left") {
+                spreadHint = .left
+            } else if ref.properties.contains("page-spread-right") || ref.properties.contains("rendition:page-spread-right") {
+                spreadHint = .right
+            } else if ref.properties.contains("rendition:page-spread-center") {
+                spreadHint = .center
+            } else {
+                spreadHint = .unspecified
+            }
+
+            var directImageAssetPath: String?
+            if itemLayout == .prePaginated {
+                if SupportedImageFormats.isImagePath(manifestItem.href) {
+                    directImageAssetPath = manifestItem.href
+                } else if let xhtmlEntry = archive.entry(for: manifestItem.href),
+                          let xhtmlData = try? archive.readEntryData(xhtmlEntry),
+                          let xhtml = String(data: xhtmlData, encoding: .utf8) ?? String(data: xhtmlData, encoding: .isoLatin1) {
+                    directImageAssetPath = detectSingleImagePageAsset(
+                        xhtml: xhtml,
+                        xhtmlPath: manifestItem.href,
+                        archive: archive
+                    )
+                }
+            }
+
+            spine.append(
+                EPUBSpineItem(
+                    index: idx,
+                    idref: ref.idref,
+                    href: manifestItem.href,
+                    mediaType: manifestItem.mediaType,
+                    linear: ref.linear,
+                    layoutMode: itemLayout,
+                    spreadHint: spreadHint,
+                    directImageAssetPath: directImageAssetPath
+                )
+            )
+        }
+
+        guard !spine.isEmpty else {
+            throw DocumentError.corruptedDocument("EPUB spine contains no readable items")
+        }
+
+        let fixedCount = spine.filter { $0.layoutMode == .prePaginated }.count
+        let isFixedLayout = opfParsed.defaultLayout == .prePaginated || fixedCount == spine.count
+
+        return EPUBPackage(
+            opfPath: opfPath,
+            title: opfParsed.title,
+            author: opfParsed.author,
+            language: opfParsed.language,
+            direction: opfParsed.direction,
+            defaultLayout: opfParsed.defaultLayout,
+            isFixedLayout: isFixedLayout,
+            coverHref: opfParsed.coverHref,
+            manifestByID: opfParsed.manifestByID,
+            manifestByHref: opfParsed.manifestByHref,
+            spine: spine,
+            toc: toc
+        )
+    }
+
+    // MARK: - Single-Image Fixed-Layout Detection
+
+    /// Returns the archive path of the single image if and only if the XHTML page represents
+    /// a single standalone image (e.g. `<img>` or `<svg><image>`) with no visible text or multiple images.
+    public static func detectSingleImagePageAsset(
+        xhtml: String,
+        xhtmlPath: String,
+        archive: ZIPArchive
+    ) -> String? {
+        let bodyContent: String
+        if let bodyRange = xhtml.range(of: "(?is)<body\\b[^>]*>(.*?)</body\\s*>", options: .regularExpression) {
+            bodyContent = String(xhtml[bodyRange])
+        } else {
+            bodyContent = xhtml
+        }
+
+        // Reject if any visible text remains outside tags
+        let plainText = EPUBSanitizer.extractPlainText(fromHTML: bodyContent)
+        if !plainText.isEmpty {
+            return nil
+        }
+
+        // Count raster <img> and SVG <image> references
+        let refs = extractImageReferences(fromHTML: bodyContent)
+        guard refs.count == 1, let onlyRef = refs.first else {
+            return nil
+        }
+
+        // If SVG also contains vector shapes (path, rect, circle, text, polygon, line), it's composite, not a pure image
+        let vectorRegex = "(?is)<(path|rect|circle|ellipse|polygon|polyline|line|text)\\b"
+        if bodyContent.range(of: vectorRegex, options: .regularExpression) != nil {
+            return nil
+        }
+
+        guard let resolved = EPUBSanitizer.resolvePath(onlyRef, relativeTo: xhtmlPath),
+              SupportedImageFormats.isImagePath(resolved),
+              archive.entry(for: resolved) != nil else {
+            return nil
+        }
+
+        return resolved
+    }
+
+    public static func extractImageReferences(fromHTML html: String) -> [String] {
+        var refs: [String] = []
+        // Match <img ... src="..."> and <image ... (xlink:href|href)="...">
+        let tagPatterns = [
+            "(?is)<img\\b[^>]*?\\bsrc\\s*=\\s*([\"'])([^\"']+)\\1",
+            "(?is)<image\\b[^>]*?\\b(?:xlink:href|href)\\s*=\\s*([\"'])([^\"']+)\\1"
+        ]
+
+        let ns = html as NSString
+        var matchesWithPosition: [(location: Int, ref: String)] = []
+
+        for pattern in tagPatterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { continue }
+            let found = regex.matches(in: html, range: NSRange(location: 0, length: ns.length))
+            for m in found where m.numberOfRanges >= 3 {
+                let ref = ns.substring(with: m.range(at: 2))
+                matchesWithPosition.append((m.range.location, ref))
+            }
+        }
+
+        matchesWithPosition.sort { $0.location < $1.location }
+        for item in matchesWithPosition {
+            refs.append(item.ref)
+        }
+        return refs
+    }
+
+    // MARK: - XML Helpers (External Entities Strictly Disabled)
+
+    private static func makeSafeXMLParser(data: Data) -> XMLParser {
+        let parser = XMLParser(data: data)
+        parser.shouldResolveExternalEntities = false
+        parser.shouldProcessNamespaces = false
+        parser.shouldReportNamespacePrefixes = false
+        return parser
+    }
+
+    private static func validateNoDRM(encryptionXMLData: Data) throws {
+        let delegate = EncryptionXMLDelegate()
+        let parser = makeSafeXMLParser(data: encryptionXMLData)
+        parser.delegate = delegate
+        _ = parser.parse()
+
+        for alg in delegate.algorithms {
+            if !allowedFontObfuscationAlgorithms.contains(alg) {
+                throw DocumentError.drmProtected("Unsupported encryption algorithm: \(alg)")
+            }
+        }
+        if delegate.hasEncryptedData && delegate.algorithms.isEmpty {
+            throw DocumentError.drmProtected("Encrypted EPUB payload")
+        }
+    }
+
+    private static func parseContainerOPFPath(data: Data) throws -> String {
+        let delegate = ContainerXMLDelegate()
+        let parser = makeSafeXMLParser(data: data)
+        parser.delegate = delegate
+        guard parser.parse(), let path = delegate.fullPath, !path.isEmpty else {
+            throw DocumentError.corruptedDocument("Invalid META-INF/container.xml")
+        }
+        return path
+    }
+
+    private struct OPFParsed {
+        let title: String
+        let author: String?
+        let language: String?
+        let direction: ReadingDirection
+        let defaultLayout: EPUBLayoutMode
+        let coverHref: String?
+        let ncxID: String?
+        let manifestByID: [String: EPUBManifestItem]
+        let manifestByHref: [String: EPUBManifestItem]
+        let spineRefs: [(idref: String, linear: Bool, properties: Set<String>)]
+    }
+
+    private static func parseOPF(data: Data, opfPath: String, fallbackTitle: String) throws -> OPFParsed {
+        let delegate = OPFXMLDelegate(opfPath: opfPath)
+        let parser = makeSafeXMLParser(data: data)
+        parser.delegate = delegate
+        guard parser.parse() else {
+            throw DocumentError.corruptedDocument("Invalid OPF package document")
+        }
+
+        let title = delegate.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let author = delegate.author.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lang = delegate.language.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var coverHref = delegate.manifestByID.values.first(where: { $0.properties.contains("cover-image") })?.href
+        if coverHref == nil, let coverID = delegate.coverMetaID {
+            coverHref = delegate.manifestByID[coverID]?.href
+        }
+
+        return OPFParsed(
+            title: title.isEmpty ? fallbackTitle : title,
+            author: author.isEmpty ? nil : author,
+            language: lang.isEmpty ? nil : lang,
+            direction: delegate.direction,
+            defaultLayout: delegate.defaultLayout,
+            coverHref: coverHref,
+            ncxID: delegate.ncxID,
+            manifestByID: delegate.manifestByID,
+            manifestByHref: delegate.manifestByHref,
+            spineRefs: delegate.spineRefs
+        )
+    }
+
+    private static func parseEPUB3Nav(data: Data, navPath: String) -> [TOCItem] {
+        let delegate = EPUB3NavDelegate(navPath: navPath)
+        let parser = makeSafeXMLParser(data: data)
+        parser.delegate = delegate
+        _ = parser.parse()
+        return delegate.tocItems
+    }
+
+    private static func parseEPUB2NCX(data: Data, ncxPath: String) -> [TOCItem] {
+        let delegate = EPUB2NCXDelegate(ncxPath: ncxPath)
+        let parser = makeSafeXMLParser(data: data)
+        parser.delegate = delegate
+        _ = parser.parse()
+        return delegate.tocItems
+    }
+}
+
+// MARK: - XMLParser Delegates
+
+private final class EncryptionXMLDelegate: NSObject, XMLParserDelegate {
+    var hasEncryptedData = false
+    var algorithms: [String] = []
+
+    func parser(
+        _ parser: XMLParser,
+        didStartElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?,
+        attributes attributeDict: [String: String] = [:]
+    ) {
+        let local = elementName.components(separatedBy: ":").last?.lowercased() ?? elementName.lowercased()
+        if local == "encrypteddata" {
+            hasEncryptedData = true
+        } else if local == "encryptionmethod", let alg = attributeDict["Algorithm"], !alg.isEmpty {
+            algorithms.append(alg)
+        }
+    }
+}
+
+private final class ContainerXMLDelegate: NSObject, XMLParserDelegate {
+    var fullPath: String?
+
+    func parser(
+        _ parser: XMLParser,
+        didStartElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?,
+        attributes attributeDict: [String: String] = [:]
+    ) {
+        let local = elementName.components(separatedBy: ":").last?.lowercased() ?? elementName.lowercased()
+        if local == "rootfile", fullPath == nil, let path = attributeDict["full-path"] {
+            fullPath = path
+        }
+    }
+}
+
+private final class OPFXMLDelegate: NSObject, XMLParserDelegate {
+    let opfPath: String
+    var title = ""
+    var author = ""
+    var language = ""
+    var direction: ReadingDirection = .leftToRight
+    var defaultLayout: EPUBLayoutMode = .reflowable
+    var coverMetaID: String?
+    var ncxID: String?
+    var manifestByID: [String: EPUBManifestItem] = [:]
+    var manifestByHref: [String: EPUBManifestItem] = [:]
+    var spineRefs: [(idref: String, linear: Bool, properties: Set<String>)] = []
+
+    private var currentElement = ""
+    private var currentMetaProperty: String?
+    private var buffer = ""
+
+    init(opfPath: String) {
+        self.opfPath = opfPath
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didStartElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?,
+        attributes attributeDict: [String: String] = [:]
+    ) {
+        let local = elementName.components(separatedBy: ":").last?.lowercased() ?? elementName.lowercased()
+        currentElement = local
+        buffer = ""
+
+        switch local {
+        case "meta":
+            currentMetaProperty = attributeDict["property"]?.lowercased()
+            if attributeDict["name"]?.lowercased() == "cover", let content = attributeDict["content"] {
+                coverMetaID = content
+            }
+            if attributeDict["name"]?.lowercased() == "fixed-layout",
+               attributeDict["content"]?.lowercased() == "true" {
+                defaultLayout = .prePaginated
+            }
+        case "item":
+            guard let id = attributeDict["id"],
+                  let rawHref = attributeDict["href"],
+                  let mediaType = attributeDict["media-type"] else { return }
+            let decodedHref = rawHref.removingPercentEncoding ?? rawHref
+            let resolvedHref = EPUBSanitizer.resolvePath(decodedHref, relativeTo: opfPath) ?? ZIPArchive.normalizeLookupPath(decodedHref)
+            let props = Set((attributeDict["properties"] ?? "").split(separator: " ").map(String.init))
+            let item = EPUBManifestItem(
+                id: id,
+                href: resolvedHref,
+                originalHref: rawHref,
+                mediaType: mediaType,
+                properties: props
+            )
+            manifestByID[id] = item
+            manifestByHref[resolvedHref] = item
+        case "spine":
+            if let tocAttr = attributeDict["toc"], !tocAttr.isEmpty {
+                ncxID = tocAttr
+            }
+            if attributeDict["page-progression-direction"]?.lowercased() == "rtl" {
+                direction = .rightToLeft
+            }
+        case "itemref":
+            guard let idref = attributeDict["idref"] else { return }
+            let linear = attributeDict["linear"]?.lowercased() != "no"
+            let props = Set((attributeDict["properties"] ?? "").split(separator: " ").map(String.init))
+            spineRefs.append((idref: idref, linear: linear, properties: props))
+        default:
+            break
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        buffer.append(string)
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didEndElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?
+    ) {
+        let local = elementName.components(separatedBy: ":").last?.lowercased() ?? elementName.lowercased()
+        let text = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        switch local {
+        case "title":
+            if title.isEmpty && !text.isEmpty { title = text }
+        case "creator":
+            if author.isEmpty && !text.isEmpty { author = text }
+        case "language":
+            if language.isEmpty && !text.isEmpty { language = text }
+        case "meta":
+            if currentMetaProperty == "rendition:layout", text.lowercased() == "pre-paginated" {
+                defaultLayout = .prePaginated
+            }
+            currentMetaProperty = nil
+        default:
+            break
+        }
+        buffer = ""
+        currentElement = ""
+    }
+}
+
+private final class EPUB3NavDelegate: NSObject, XMLParserDelegate {
+    private let navPath: String
+    private var inTOCNav = false
+    private var navDepth = 0
+
+    private final class PendingLI {
+        var title: String = ""
+        var href: String?
+        var children: [TOCItem] = []
+    }
+
+    private var liStack: [PendingLI] = []
+    private var capturingAnchorText = false
+    private var anchorBuffer = ""
+    private var counter = 0
+    var tocItems: [TOCItem] = []
+
+    init(navPath: String) {
+        self.navPath = navPath
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didStartElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?,
+        attributes attributeDict: [String: String] = [:]
+    ) {
+        let local = elementName.components(separatedBy: ":").last?.lowercased() ?? elementName.lowercased()
+        if local == "nav" {
+            let epubType = (attributeDict["epub:type"] ?? attributeDict["role"] ?? "").lowercased()
+            if !inTOCNav && (epubType.contains("toc") || tocItems.isEmpty) {
+                inTOCNav = true
+                navDepth = 1
+                return
+            } else if inTOCNav {
+                navDepth += 1
+            }
+        }
+
+        guard inTOCNav else { return }
+
+        if local == "li" {
+            liStack.append(PendingLI())
+        } else if local == "a", let current = liStack.last, current.href == nil {
+            current.href = attributeDict["href"]
+            capturingAnchorText = true
+            anchorBuffer = ""
+        } else if local == "span", let current = liStack.last, current.title.isEmpty {
+            capturingAnchorText = true
+            anchorBuffer = ""
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        if capturingAnchorText {
+            anchorBuffer.append(string)
+        }
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didEndElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?
+    ) {
+        let local = elementName.components(separatedBy: ":").last?.lowercased() ?? elementName.lowercased()
+        if inTOCNav && local == "nav" {
+            navDepth -= 1
+            if navDepth <= 0 { inTOCNav = false }
+            return
+        }
+        guard inTOCNav else { return }
+
+        if (local == "a" || local == "span"), capturingAnchorText {
+            let text = anchorBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty, let current = liStack.last, current.title.isEmpty {
+                current.title = text
+            }
+            capturingAnchorText = false
+            anchorBuffer = ""
+        } else if local == "li", let finished = liStack.popLast() {
+            counter += 1
+            let resolvedHref: String
+            let anchor: String?
+            if let raw = finished.href {
+                let parts = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+                let relPath = String(parts[0])
+                anchor = parts.count > 1 ? String(parts[1]) : nil
+                resolvedHref = relPath.isEmpty
+                    ? navPath
+                    : (EPUBSanitizer.resolvePath(relPath, relativeTo: navPath) ?? navPath)
+            } else {
+                resolvedHref = navPath
+                anchor = nil
+            }
+
+            let item = TOCItem(
+                id: "nav-\(counter)-\(resolvedHref)",
+                title: finished.title.isEmpty ? "Untitled" : finished.title,
+                locator: .epub(resourceHref: resolvedHref, anchor: anchor, textOffset: nil, progression: nil),
+                children: finished.children
+            )
+
+            if let parent = liStack.last {
+                parent.children.append(item)
+            } else {
+                tocItems.append(item)
+            }
+        }
+    }
+}
+
+private final class EPUB2NCXDelegate: NSObject, XMLParserDelegate {
+    private let ncxPath: String
+    private final class PendingNavPoint {
+        var id: String
+        var title: String = ""
+        var src: String?
+        var children: [TOCItem] = []
+        init(id: String) { self.id = id }
+    }
+
+    private var stack: [PendingNavPoint] = []
+    private var inNavLabel = false
+    private var inText = false
+    private var textBuffer = ""
+    var tocItems: [TOCItem] = []
+
+    init(ncxPath: String) {
+        self.ncxPath = ncxPath
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didStartElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?,
+        attributes attributeDict: [String: String] = [:]
+    ) {
+        let local = elementName.components(separatedBy: ":").last?.lowercased() ?? elementName.lowercased()
+        switch local {
+        case "navpoint":
+            stack.append(PendingNavPoint(id: attributeDict["id"] ?? UUID().uuidString))
+        case "navlabel":
+            inNavLabel = true
+        case "text":
+            if inNavLabel {
+                inText = true
+                textBuffer = ""
+            }
+        case "content":
+            if let current = stack.last {
+                current.src = attributeDict["src"]
+            }
+        default:
+            break
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        if inText { textBuffer.append(string) }
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didEndElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?
+    ) {
+        let local = elementName.components(separatedBy: ":").last?.lowercased() ?? elementName.lowercased()
+        switch local {
+        case "text":
+            if inText {
+                stack.last?.title = textBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                inText = false
+                textBuffer = ""
+            }
+        case "navlabel":
+            inNavLabel = false
+        case "navpoint":
+            guard let finished = stack.popLast() else { return }
+            let raw = finished.src ?? ""
+            let parts = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+            let rel = String(parts[0])
+            let anchor = parts.count > 1 ? String(parts[1]) : nil
+            let resolvedHref = EPUBSanitizer.resolvePath(rel, relativeTo: ncxPath) ?? rel
+
+            let item = TOCItem(
+                id: "ncx-\(finished.id)-\(resolvedHref)",
+                title: finished.title.isEmpty ? "Untitled" : finished.title,
+                locator: .epub(resourceHref: resolvedHref, anchor: anchor, textOffset: nil, progression: nil),
+                children: finished.children
+            )
+            if let parent = stack.last {
+                parent.children.append(item)
+            } else {
+                tocItems.append(item)
+            }
+        default:
+            break
+        }
+    }
+}

@@ -1,0 +1,135 @@
+import CoreGraphics
+@testable import FastReadCore
+import Foundation
+import Testing
+
+@Suite("Export Pipeline & Spread Composition Tests")
+struct ExportTests {
+    @Test("Export Original writes exact SHA-256 bytes for JPEG without recompression")
+    func exportOriginalLosslessJPEG() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "OrigExport")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let img = try TestFixtures.makeSolidCGImage(width: 200, height: 300, red: 25, green: 140, blue: 220)
+        let originalJPEG = try TestFixtures.encodeJPEG(img, quality: 0.87)
+        let expectedSHA = TestFixtures.sha256Hex(originalJPEG)
+
+        let cbzURL = dir.appendingPathComponent("comic.cbz")
+        try TestFixtures.buildZIP(items: [
+            .init(path: "page_001.jpg", data: originalJPEG)
+        ], to: cbzURL)
+
+        let engine = try ImageDocumentEngine(url: cbzURL)
+        let extracted = try await engine.rawData(at: 0)
+        let destURL = dir.appendingPathComponent("exported_page_001.jpg")
+        try ExportService.exportOriginalBytes(extracted, to: destURL, sourceDocumentURL: cbzURL)
+
+        let exportedSHA = try TestFixtures.fileSHA256(destURL)
+        #expect(exportedSHA == expectedSHA)
+    }
+
+    @Test("Spread composition combines two 1600x2400 pages into 3200x2400 with exact LTR/RTL pixel order")
+    func spreadCompositionDimensionsAndDirectionPixels() throws {
+        let redPage = try TestFixtures.makeSolidCGImage(width: 1600, height: 2400, red: 240, green: 20, blue: 20)
+        let bluePage = try TestFixtures.makeSolidCGImage(width: 1600, height: 2400, red: 20, green: 40, blue: 240)
+
+        let spread = PageSpread.pair(first: 0, second: 1) // 0=red, 1=blue
+
+        // LTR: visual [0, 1] -> left=red, right=blue
+        let ltrIndices = spread.visualIndices(direction: .leftToRight)
+        let ltrImgs = [redPage, bluePage]
+        let ltrOut = try SpreadCompositor.composite(
+            left: ltrImgs[ltrIndices[0]],
+            right: ltrImgs[ltrIndices[1]],
+            options: SpreadCompositionOptions(gutterPixels: 0, scalingMode: .preserveSourceResolution)
+        )
+        #expect(ltrOut.width == 3200)
+        #expect(ltrOut.height == 2400)
+        let ltrLeftPx = TestFixtures.pixelRGBA(of: ltrOut, x: 100, y: 100)
+        let ltrRightPx = TestFixtures.pixelRGBA(of: ltrOut, x: 2000, y: 100)
+        #expect(ltrLeftPx.r > 200 && ltrLeftPx.b < 60)
+        #expect(ltrRightPx.b > 200 && ltrRightPx.r < 60)
+
+        // RTL: visual [1, 0] -> left=blue, right=red
+        let rtlIndices = spread.visualIndices(direction: .rightToLeft)
+        let rtlOut = try SpreadCompositor.composite(
+            left: ltrImgs[rtlIndices[0]],
+            right: ltrImgs[rtlIndices[1]],
+            options: SpreadCompositionOptions(gutterPixels: 0, scalingMode: .preserveSourceResolution)
+        )
+        #expect(rtlOut.width == 3200)
+        #expect(rtlOut.height == 2400)
+        let rtlLeftPx = TestFixtures.pixelRGBA(of: rtlOut, x: 100, y: 100)
+        let rtlRightPx = TestFixtures.pixelRGBA(of: rtlOut, x: 2000, y: 100)
+        #expect(rtlLeftPx.b > 200 && rtlLeftPx.r < 60)
+        #expect(rtlRightPx.r > 200 && rtlRightPx.b < 60)
+    }
+
+    @Test("Spread composition supports mixed sizes, scaling modes, alignment, gutter, and edge crop")
+    func spreadMixedSizesCropAndGutter() throws {
+        let tall = try TestFixtures.makeSolidCGImage(width: 400, height: 800, red: 10, green: 200, blue: 10)
+        let short = try TestFixtures.makeSolidCGImage(width: 300, height: 400, red: 200, green: 200, blue: 10)
+
+        // Preserve resolution + 40px gutter + bottom alignment + crop 20px left on tall
+        let comp1 = try SpreadCompositor.composite(
+            left: tall,
+            right: short,
+            options: SpreadCompositionOptions(
+                gutterPixels: 40,
+                scalingMode: .preserveSourceResolution,
+                alignment: .bottom,
+                backgroundColor: .black,
+                leftCrop: EdgeInsetsPx(top: 0, left: 20, bottom: 0, right: 0)
+            )
+        )
+        #expect(comp1.width == (400 - 20) + 40 + 300)
+        #expect(comp1.height == 800)
+
+        // Match larger height (800) preserves 300:400 aspect -> right becomes 600x800
+        let comp2 = try SpreadCompositor.composite(
+            left: tall,
+            right: short,
+            options: SpreadCompositionOptions(gutterPixels: 0, scalingMode: .matchMaxHeight)
+        )
+        #expect(comp2.width == 400 + 600)
+        #expect(comp2.height == 800)
+    }
+
+    @Test("Export refuses to overwrite open source file or folder, and formats naming cleanly")
+    func exportGuardAndNaming() throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "ExportGuard")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let src = dir.appendingPathComponent("manga.cbz")
+        try Data("source".utf8).write(to: src)
+
+        #expect(throws: DocumentError.exportDestinationConflictsWithSource(src.standardizedFileURL.resolvingSymlinksInPath().path)) {
+            try ExportService.exportOriginalBytes(Data("new".utf8), to: src, sourceDocumentURL: src)
+        }
+
+        #expect(ExportNaming.singlePageFilename(bookTitle: "My Book: Vol 1", oneBasedPage: 42, fileExtension: "jpg") == "My_Book__Vol_1_p0042.jpg")
+        #expect(ExportNaming.spreadFilename(bookTitle: "Book Name", logicalFirstOneBased: 42, logicalSecondOneBased: 43, fileExtension: "png") == "Book_Name_p0042-0043.png")
+        #expect(ExportNaming.illustrationFilename(bookTitle: "Book Name", oneBasedIndex: 7, fileExtension: "png") == "Book_Name_illustration_007.png")
+    }
+
+    @Test("Batch export supports cancellation")
+    func batchExportCancellation() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "BatchCancel")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let task = Task<[URL], Error> {
+            try await ExportService.batchExport(itemCount: 100, destinationDirectory: dir) { idx, folder in
+                try await Task.sleep(for: .milliseconds(20))
+                let out = folder.appendingPathComponent("item_\(idx).txt")
+                try Data("x".utf8).write(to: out)
+                return out
+            }
+        }
+        try await Task.sleep(for: .milliseconds(35))
+        task.cancel()
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await task.value
+        }
+    }
+}

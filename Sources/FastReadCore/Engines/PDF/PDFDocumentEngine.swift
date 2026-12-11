@@ -1,0 +1,259 @@
+import CoreGraphics
+import Foundation
+@preconcurrency import PDFKit
+
+public actor PDFDocumentEngine {
+    public let url: URL
+    public let metadata: DocumentMetadata
+    public let toc: [TOCItem]
+    public let cache: ImageCache
+    public let pageCount: Int
+
+    private let document: PDFDocument
+
+    public init(url: URL, cache: ImageCache = ImageCache()) throws {
+        let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
+        guard FileManager.default.fileExists(atPath: resolved.path) else {
+            throw DocumentError.fileNotFound(resolved.path)
+        }
+        guard let pdf = PDFDocument(url: resolved) else {
+            throw DocumentError.corruptedDocument("Unable to open PDF '\(resolved.lastPathComponent)'")
+        }
+        if pdf.isLocked {
+            throw DocumentError.drmProtected("PDF is password-protected")
+        }
+        guard pdf.pageCount > 0 else {
+            throw DocumentError.corruptedDocument("PDF contains zero pages")
+        }
+
+        self.url = resolved
+        self.document = pdf
+        self.cache = cache
+        self.pageCount = pdf.pageCount
+
+        let attrs = pdf.documentAttributes ?? [:]
+        let attrTitle = (attrs[PDFDocumentAttribute.titleAttribute] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = (attrTitle?.isEmpty == false)
+            ? attrTitle!
+            : resolved.deletingPathExtension().lastPathComponent
+        let author = (attrs[PDFDocumentAttribute.authorAttribute] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        self.metadata = DocumentMetadata(
+            title: title,
+            author: (author?.isEmpty == false) ? author : nil,
+            format: .pdf,
+            pageCount: pdf.pageCount,
+            defaultDirection: .leftToRight,
+            defaultLayout: .singlePage
+        )
+
+        self.toc = Self.extractOutline(from: pdf)
+    }
+
+    public func pageSizePoints(at index: Int) throws -> CGSize {
+        guard let page = document.page(at: index) else {
+            throw DocumentError.missingResource("PDF page \(index + 1)")
+        }
+        let bounds = page.bounds(for: .cropBox)
+        let rotation = ((page.rotation % 360) + 360) % 360
+        if rotation == 90 || rotation == 270 {
+            return CGSize(width: bounds.height, height: bounds.width)
+        }
+        return bounds.size
+    }
+
+    public func detectWidePages() -> Set<Int> {
+        var wide = Set<Int>()
+        for idx in 0..<pageCount {
+            if let sz = try? pageSizePoints(at: idx), sz.height > 0, (sz.width / sz.height) >= 1.2 {
+                wide.insert(idx)
+            }
+        }
+        return wide
+    }
+
+    /// Renders a PDF page at an exact DPI (72 PDF points = 1 inch) into an sRGB `CGImage`.
+    /// Example: a 612 x 792 pt US Letter page at 300 DPI produces exactly 2550 x 3300 px.
+    public func renderPage(
+        at index: Int,
+        dpi: Double = 144.0,
+        backgroundColor: RGBAColor = .white
+    ) throws -> CGImage {
+        guard let page = document.page(at: index) else {
+            throw DocumentError.missingResource("PDF page \(index + 1)")
+        }
+
+        let safeDPI = max(18.0, min(1200.0, dpi))
+        let scale = safeDPI / 72.0
+        let sizePt = try pageSizePoints(at: index)
+        let pixelW = max(1, Int((sizePt.width * scale).rounded()))
+        let pixelH = max(1, Int((sizePt.height * scale).rounded()))
+        try ImageDecoder.validateDimensions(width: pixelW, height: pixelH)
+
+        let cacheKey = "pdf:\(url.path)#\(index)@dpi\(Int(safeDPI.rounded()))"
+        if backgroundColor == .white, let cached = cache.fullImage(forKey: cacheKey) {
+            return cached
+        }
+
+        let rendered = try Self.draw(
+            page: page,
+            pixelWidth: pixelW,
+            pixelHeight: pixelH,
+            scale: scale,
+            backgroundColor: backgroundColor
+        )
+
+        if backgroundColor == .white {
+            cache.setFullImage(rendered, forKey: cacheKey)
+        }
+        return rendered
+    }
+
+    public func renderPage(
+        at index: Int,
+        maxPixelSize: Int,
+        backgroundColor: RGBAColor = .white
+    ) throws -> CGImage {
+        let sizePt = try pageSizePoints(at: index)
+        let maxPt = max(1.0, max(sizePt.width, sizePt.height))
+        let scale = Double(max(32, maxPixelSize)) / maxPt
+        let dpi = scale * 72.0
+        return try renderPage(at: index, dpi: dpi, backgroundColor: backgroundColor)
+    }
+
+    public func thumbnail(at index: Int, maxPixelSize: Int = 240) throws -> CGImage {
+        let cacheKey = "pdfthumb:\(url.path)#\(index)@\(maxPixelSize)"
+        if let cached = cache.thumbnail(forKey: cacheKey) {
+            return cached
+        }
+        guard let page = document.page(at: index) else {
+            throw DocumentError.missingResource("PDF page \(index + 1)")
+        }
+        let sizePt = try pageSizePoints(at: index)
+        let maxPt = max(1.0, max(sizePt.width, sizePt.height))
+        let scale = Double(max(32, maxPixelSize)) / maxPt
+        let pixelW = max(1, Int((sizePt.width * scale).rounded()))
+        let pixelH = max(1, Int((sizePt.height * scale).rounded()))
+        let thumb = try Self.draw(
+            page: page,
+            pixelWidth: pixelW,
+            pixelHeight: pixelH,
+            scale: scale,
+            backgroundColor: .white
+        )
+        cache.setThumbnail(thumb, forKey: cacheKey)
+        return thumb
+    }
+
+    public func search(query: String, maxResults: Int = 200) -> [SearchResult] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        let selections = document.findString(trimmed, withOptions: [.caseInsensitive])
+        var results: [SearchResult] = []
+        results.reserveCapacity(min(maxResults, selections.count))
+
+        for selection in selections {
+            guard let page = selection.pages.first else { continue }
+            let pageIdx = document.index(for: page)
+            guard pageIdx != NSNotFound else { continue }
+
+            let pageText = page.string ?? ""
+            let matchText = selection.string ?? trimmed
+            let snippet = Self.buildSnippet(pageText: pageText, match: matchText)
+            results.append(
+                SearchResult(
+                    title: "Page \(pageIdx + 1)",
+                    snippet: snippet,
+                    locator: .pdf(pageIndex: pageIdx, verticalFraction: nil)
+                )
+            )
+            if results.count >= maxResults { break }
+        }
+        return results
+    }
+
+    // MARK: - CoreGraphics Drawing
+
+    private static func draw(
+        page: PDFPage,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        scale: Double,
+        backgroundColor: RGBAColor
+    ) throws -> CGImage {
+        guard let srgb = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: nil,
+                width: pixelWidth,
+                height: pixelHeight,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: srgb,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            throw DocumentError.corruptedDocument("Unable to create graphics context for PDF page")
+        }
+
+        ctx.interpolationQuality = .high
+        ctx.setFillColor(
+            red: backgroundColor.red,
+            green: backgroundColor.green,
+            blue: backgroundColor.blue,
+            alpha: backgroundColor.alpha
+        )
+        ctx.fill(CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
+
+        ctx.saveGState()
+        ctx.scaleBy(x: scale, y: scale)
+        let transform = page.transform(for: .cropBox)
+        ctx.concatenate(transform)
+        page.draw(with: .cropBox, to: ctx)
+        ctx.restoreGState()
+
+        guard let image = ctx.makeImage() else {
+            throw DocumentError.corruptedDocument("PDF page rendering produced no image")
+        }
+        return image
+    }
+
+    private static func extractOutline(from pdf: PDFDocument) -> [TOCItem] {
+        guard let root = pdf.outlineRoot else { return [] }
+        return convertOutlineChildren(root, in: pdf)
+    }
+
+    private static func convertOutlineChildren(_ outline: PDFOutline, in pdf: PDFDocument) -> [TOCItem] {
+        var items: [TOCItem] = []
+        for idx in 0..<outline.numberOfChildren {
+            guard let child = outline.child(at: idx) else { continue }
+            let label = (child.label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            var pageIdx = 0
+            if let page = child.destination?.page {
+                let resolved = pdf.index(for: page)
+                if resolved != NSNotFound { pageIdx = resolved }
+            }
+            let children = convertOutlineChildren(child, in: pdf)
+            items.append(
+                TOCItem(
+                    id: "pdf-toc-\(pageIdx)-\(idx)-\(label)",
+                    title: label.isEmpty ? "Page \(pageIdx + 1)" : label,
+                    locator: .pdf(pageIndex: pageIdx, verticalFraction: nil),
+                    children: children
+                )
+            )
+        }
+        return items
+    }
+
+    private static func buildSnippet(pageText: String, match: String) -> String {
+        guard let range = pageText.range(of: match, options: .caseInsensitive) else {
+            return String(pageText.prefix(100)).replacingOccurrences(of: "\n", with: " ")
+        }
+        let start = pageText.index(range.lowerBound, offsetBy: -35, limitedBy: pageText.startIndex) ?? pageText.startIndex
+        let end = pageText.index(range.upperBound, offsetBy: 55, limitedBy: pageText.endIndex) ?? pageText.endIndex
+        let raw = String(pageText[start..<end]).replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}

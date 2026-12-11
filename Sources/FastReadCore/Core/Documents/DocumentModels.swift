@@ -1,0 +1,307 @@
+import CryptoKit
+import Foundation
+
+public enum DocumentFormat: String, Codable, Sendable, CaseIterable {
+    case cbz
+    case imageFolder
+    case pdf
+    case epubFixed
+    case epubReflowable
+
+    public var displayName: String {
+        switch self {
+        case .cbz: return "CBZ"
+        case .imageFolder: return "Image Folder"
+        case .pdf: return "PDF"
+        case .epubFixed: return "EPUB (Fixed)"
+        case .epubReflowable: return "EPUB"
+        }
+    }
+
+    public var isEPUB: Bool {
+        self == .epubFixed || self == .epubReflowable
+    }
+
+    public var isPageBased: Bool {
+        self != .epubReflowable
+    }
+}
+
+public struct DocumentMetadata: Codable, Sendable, Equatable {
+    public var title: String
+    public var author: String?
+    public var language: String?
+    public var format: DocumentFormat
+    public var pageCount: Int?
+    public var defaultDirection: ReadingDirection
+    public var defaultLayout: ReadingLayout
+
+    public init(
+        title: String,
+        author: String? = nil,
+        language: String? = nil,
+        format: DocumentFormat,
+        pageCount: Int? = nil,
+        defaultDirection: ReadingDirection = .leftToRight,
+        defaultLayout: ReadingLayout = .singlePage
+    ) {
+        self.title = title
+        self.author = author
+        self.language = language
+        self.format = format
+        self.pageCount = pageCount
+        self.defaultDirection = defaultDirection
+        self.defaultLayout = defaultLayout
+    }
+}
+
+public struct DocumentIdentity: Codable, Sendable, Equatable {
+    public let canonicalPath: String
+    public let fileSize: UInt64
+    public let modificationTimestamp: TimeInterval
+    public let contentFingerprint: String
+    public let securityScopedBookmark: Data?
+
+    public init(
+        canonicalPath: String,
+        fileSize: UInt64,
+        modificationTimestamp: TimeInterval,
+        contentFingerprint: String,
+        securityScopedBookmark: Data? = nil
+    ) {
+        self.canonicalPath = canonicalPath
+        self.fileSize = fileSize
+        self.modificationTimestamp = modificationTimestamp
+        self.contentFingerprint = contentFingerprint
+        self.securityScopedBookmark = securityScopedBookmark
+    }
+
+    public var stateKey: String {
+        canonicalPath
+    }
+
+    public func matchesContent(of other: DocumentIdentity) -> Bool {
+        fileSize == other.fileSize && contentFingerprint == other.contentFingerprint
+    }
+
+    public static func compute(for url: URL, includeBookmark: Bool = false) throws -> DocumentIdentity {
+        let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: resolved.path, isDirectory: &isDir) else {
+            throw DocumentError.fileNotFound(resolved.path)
+        }
+
+        let attrs = try fm.attributesOfItem(atPath: resolved.path)
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+
+        let fileSize: UInt64
+        let fingerprint: String
+
+        if isDir.boolValue {
+            let children = (try? fm.contentsOfDirectory(
+                at: resolved,
+                includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            )) ?? []
+            var hasher = SHA256()
+            var totalBytes: UInt64 = 0
+            let sortedNames = children.map { $0.lastPathComponent }.sorted { NaturalSort.compare($0, $1) == .orderedAscending }
+            for name in sortedNames {
+                hasher.update(data: Data(name.utf8))
+                let childURL = resolved.appendingPathComponent(name)
+                if let vals = try? childURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                   vals.isRegularFile == true {
+                    let sz = UInt64(vals.fileSize ?? 0)
+                    totalBytes &+= sz
+                    var le = sz.littleEndian
+                    withUnsafeBytes(of: &le) { hasher.update(bufferPointer: $0) }
+                }
+            }
+            fileSize = totalBytes
+            fingerprint = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        } else {
+            let sz = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+            fileSize = sz
+            fingerprint = try fastFileFingerprint(url: resolved, size: sz)
+        }
+
+        var bookmarkData: Data?
+        if includeBookmark {
+            bookmarkData = try? resolved.bookmarkData(
+                options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )
+        }
+
+        return DocumentIdentity(
+            canonicalPath: resolved.path,
+            fileSize: fileSize,
+            modificationTimestamp: mtime,
+            contentFingerprint: fingerprint,
+            securityScopedBookmark: bookmarkData
+        )
+    }
+
+    private static func fastFileFingerprint(url: URL, size: UInt64) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+
+        var hasher = SHA256()
+        var leSize = size.littleEndian
+        withUnsafeBytes(of: &leSize) { hasher.update(bufferPointer: $0) }
+
+        let sampleSize = 65_536
+        if size <= UInt64(sampleSize * 2) {
+            if let all = try handle.readToEnd() {
+                hasher.update(data: all)
+            }
+        } else {
+            if let head = try handle.read(upToCount: sampleSize) {
+                hasher.update(data: head)
+            }
+            try handle.seek(toOffset: size - UInt64(sampleSize))
+            if let tail = try handle.read(upToCount: sampleSize) {
+                hasher.update(data: tail)
+            }
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+public enum DocumentError: LocalizedError, Sendable, Equatable {
+    case fileNotFound(String)
+    case unsupportedFormat(String)
+    case drmProtected(String)
+    case corruptedArchive(String)
+    case corruptedDocument(String)
+    case missingResource(String)
+    case invalidImage(String)
+    case pathTraversalDetected(String)
+    case symlinkRejected(String)
+    case resourceLimitExceeded(String)
+    case exportDestinationConflictsWithSource(String)
+    case exportFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .fileNotFound(let path):
+            return "File or folder not found: \(path)"
+        case .unsupportedFormat(let ext):
+            return "Unsupported document format: \(ext)"
+        case .drmProtected(let detail):
+            return "This document is protected by DRM or encryption and cannot be opened (\(detail))."
+        case .corruptedArchive(let detail):
+            return "The archive appears corrupted or invalid: \(detail)"
+        case .corruptedDocument(let detail):
+            return "Unable to read document: \(detail)"
+        case .missingResource(let name):
+            return "Missing internal resource: \(name)"
+        case .invalidImage(let name):
+            return "Invalid or unsupported image data: \(name)"
+        case .pathTraversalDetected(let path):
+            return "Blocked unsafe path outside document root: \(path)"
+        case .symlinkRejected(let path):
+            return "Blocked unsafe symbolic link: \(path)"
+        case .resourceLimitExceeded(let detail):
+            return "Document exceeded safety resource limits: \(detail)"
+        case .exportDestinationConflictsWithSource(let path):
+            return "Export destination cannot overwrite source file or folder: \(path)"
+        case .exportFailed(let detail):
+            return "Export failed: \(detail)"
+        }
+    }
+}
+
+public struct TOCItem: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let title: String
+    public let locator: ReadingLocator
+    public let children: [TOCItem]
+
+    public init(id: String = UUID().uuidString, title: String, locator: ReadingLocator, children: [TOCItem] = []) {
+        self.id = id
+        self.title = title
+        self.locator = locator
+        self.children = children
+    }
+}
+
+public struct BookBookmark: Identifiable, Codable, Sendable, Equatable {
+    public let id: UUID
+    public var title: String
+    public let locator: ReadingLocator
+    public let createdAt: Date
+
+    public init(id: UUID = UUID(), title: String, locator: ReadingLocator, createdAt: Date = Date()) {
+        self.id = id
+        self.title = title
+        self.locator = locator
+        self.createdAt = createdAt
+    }
+}
+
+public struct SearchResult: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public let title: String
+    public let snippet: String
+    public let locator: ReadingLocator
+
+    public init(id: UUID = UUID(), title: String, snippet: String, locator: ReadingLocator) {
+        self.id = id
+        self.title = title
+        self.snippet = snippet
+        self.locator = locator
+    }
+}
+
+public struct IllustrationItem: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let archivePath: String
+    public let filename: String
+    public let fileExtension: String
+    public let chapterIndex: Int
+    public let chapterTitle: String
+    public let occurrenceIndex: Int
+    public let pixelWidth: Int
+    public let pixelHeight: Int
+    public let byteSize: UInt64
+    public let sha256: String
+    public let locator: ReadingLocator
+
+    public init(
+        id: String,
+        archivePath: String,
+        filename: String,
+        fileExtension: String,
+        chapterIndex: Int,
+        chapterTitle: String,
+        occurrenceIndex: Int,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        byteSize: UInt64,
+        sha256: String,
+        locator: ReadingLocator
+    ) {
+        self.id = id
+        self.archivePath = archivePath
+        self.filename = filename
+        self.fileExtension = fileExtension
+        self.chapterIndex = chapterIndex
+        self.chapterTitle = chapterTitle
+        self.occurrenceIndex = occurrenceIndex
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.byteSize = byteSize
+        self.sha256 = sha256
+        self.locator = locator
+    }
+
+    public var isSmallOrnament: Bool {
+        if pixelWidth > 0 && pixelHeight > 0 {
+            return (pixelWidth < 200 && pixelHeight < 200) || (pixelWidth * pixelHeight < 40_000)
+        }
+        return byteSize < 4_096
+    }
+}

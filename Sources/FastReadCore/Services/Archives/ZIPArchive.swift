@@ -1,0 +1,532 @@
+import Darwin
+import Foundation
+import zlib
+
+public struct ZIPSecurityLimits: Sendable {
+    public let maxEntryCount: Int
+    public let maxUncompressedEntrySize: UInt64
+    public let maxCompressionRatio: Double
+    public let ratioCheckMinUncompressedBytes: UInt64
+
+    public init(
+        maxEntryCount: Int = 50_000,
+        maxUncompressedEntrySize: UInt64 = 200 * 1024 * 1024,
+        maxCompressionRatio: Double = 100.0,
+        ratioCheckMinUncompressedBytes: UInt64 = 1_048_576
+    ) {
+        self.maxEntryCount = maxEntryCount
+        self.maxUncompressedEntrySize = maxUncompressedEntrySize
+        self.maxCompressionRatio = maxCompressionRatio
+        self.ratioCheckMinUncompressedBytes = ratioCheckMinUncompressedBytes
+    }
+
+    public static let `default` = ZIPSecurityLimits()
+}
+
+public struct ZIPEntry: Sendable, Equatable {
+    public let path: String
+    public let compressionMethod: UInt16
+    public let crc32: UInt32
+    public let compressedSize: UInt64
+    public let uncompressedSize: UInt64
+    public let localHeaderOffset: UInt64
+    public let isDirectory: Bool
+
+    public init(
+        path: String,
+        compressionMethod: UInt16,
+        crc32: UInt32,
+        compressedSize: UInt64,
+        uncompressedSize: UInt64,
+        localHeaderOffset: UInt64,
+        isDirectory: Bool
+    ) {
+        self.path = path
+        self.compressionMethod = compressionMethod
+        self.crc32 = crc32
+        self.compressedSize = compressedSize
+        self.uncompressedSize = uncompressedSize
+        self.localHeaderOffset = localHeaderOffset
+        self.isDirectory = isDirectory
+    }
+}
+
+/// Hardened, read-only, zero-copy-index ZIP/ZIP64 archive reader using POSIX `pread` + `zlib`.
+/// - Never writes to or modifies the source archive.
+/// - Validates against path traversal, symlinks, ZIP bombs, oversized entries, and CRC-32 mismatches.
+public final class ZIPArchive: @unchecked Sendable {
+    public let url: URL
+    public let fileSize: UInt64
+    public let entries: [ZIPEntry]
+    public let limits: ZIPSecurityLimits
+
+    private let fd: Int32
+    private let entryByPath: [String: ZIPEntry]
+    private let entryByLowerPath: [String: ZIPEntry]
+
+    public init(url: URL, limits: ZIPSecurityLimits = .default) throws {
+        let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
+        let descriptor = Darwin.open(resolved.path, O_RDONLY)
+        guard descriptor >= 0 else {
+            throw DocumentError.fileNotFound(resolved.path)
+        }
+
+        var st = stat()
+        guard fstat(descriptor, &st) == 0 else {
+            Darwin.close(descriptor)
+            throw DocumentError.corruptedArchive("Unable to stat archive \(resolved.lastPathComponent)")
+        }
+
+        let size = UInt64(max(0, st.st_size))
+        self.url = resolved
+        self.fd = descriptor
+        self.fileSize = size
+        self.limits = limits
+
+        do {
+            let parsedEntries = try Self.parseCentralDirectory(fd: descriptor, fileSize: size, limits: limits)
+            self.entries = parsedEntries
+            var exactMap: [String: ZIPEntry] = [:]
+            var lowerMap: [String: ZIPEntry] = [:]
+            exactMap.reserveCapacity(parsedEntries.count)
+            lowerMap.reserveCapacity(parsedEntries.count)
+            for entry in parsedEntries {
+                exactMap[entry.path] = entry
+                lowerMap[entry.path.lowercased()] = entry
+            }
+            self.entryByPath = exactMap
+            self.entryByLowerPath = lowerMap
+        } catch {
+            Darwin.close(descriptor)
+            throw error
+        }
+    }
+
+    deinit {
+        Darwin.close(fd)
+    }
+
+    public func entry(for path: String) -> ZIPEntry? {
+        let normalized = Self.normalizeLookupPath(path)
+        if let exact = entryByPath[normalized] {
+            return exact
+        }
+        return entryByLowerPath[normalized.lowercased()]
+    }
+
+    public func readEntryData(_ entry: ZIPEntry) throws -> Data {
+        if entry.isDirectory {
+            return Data()
+        }
+        guard entry.uncompressedSize <= limits.maxUncompressedEntrySize else {
+            throw DocumentError.resourceLimitExceeded(
+                "Entry '\(entry.path)' exceeds max size (\(entry.uncompressedSize) bytes)"
+            )
+        }
+
+        // Read Local File Header (30 bytes)
+        let lfh = try Self.preadBytes(fd: fd, offset: entry.localHeaderOffset, count: 30, fileSize: fileSize)
+        guard lfh.readUInt32LE(at: 0) == 0x0403_4B50 else {
+            throw DocumentError.corruptedArchive("Invalid local file header for '\(entry.path)'")
+        }
+
+        let nameLen = UInt64(lfh.readUInt16LE(at: 26))
+        let extraLen = UInt64(lfh.readUInt16LE(at: 28))
+        let dataOffset = entry.localHeaderOffset &+ 30 &+ nameLen &+ extraLen
+
+        guard dataOffset <= fileSize, entry.compressedSize <= fileSize - dataOffset else {
+            throw DocumentError.corruptedArchive("Entry '\(entry.path)' payload extends beyond archive end")
+        }
+
+        let compressedData = try Self.preadBytes(fd: fd, offset: dataOffset, count: Int(entry.compressedSize), fileSize: fileSize)
+        let output: Data
+
+        switch entry.compressionMethod {
+        case 0: // Stored
+            guard UInt64(compressedData.count) <= limits.maxUncompressedEntrySize else {
+                throw DocumentError.resourceLimitExceeded("Entry '\(entry.path)' exceeds size limit")
+            }
+            output = compressedData
+
+        case 8: // Deflate
+            output = try Self.inflateDeflate(
+                compressedData,
+                expectedUncompressedSize: entry.uncompressedSize,
+                compressedSize: entry.compressedSize,
+                entryPath: entry.path,
+                limits: limits
+            )
+
+        default:
+            throw DocumentError.corruptedArchive("Unsupported ZIP compression method \(entry.compressionMethod) for '\(entry.path)'")
+        }
+
+        let computedCRC = output.withUnsafeBytes { rawBuf -> UInt32 in
+            guard let base = rawBuf.bindMemory(to: Bytef.self).baseAddress else { return 0 }
+            let c = zlib.crc32(0, base, uInt(rawBuf.count))
+            return UInt32(truncatingIfNeeded: c)
+        }
+
+        guard computedCRC == entry.crc32 else {
+            throw DocumentError.corruptedArchive("CRC-32 mismatch for '\(entry.path)'")
+        }
+
+        return output
+    }
+
+    // MARK: - Inflate with Strict Runtime Bomb Guard
+
+    private static func inflateDeflate(
+        _ compressed: Data,
+        expectedUncompressedSize: UInt64,
+        compressedSize: UInt64,
+        entryPath: String,
+        limits: ZIPSecurityLimits
+    ) throws -> Data {
+        var stream = z_stream()
+        let initStatus = inflateInit2_(&stream, -MAX_WBITS, zlibVersion(), Int32(MemoryLayout<z_stream>.size))
+        guard initStatus == Z_OK else {
+            throw DocumentError.corruptedArchive("Failed to initialize zlib for '\(entryPath)'")
+        }
+        defer { inflateEnd(&stream) }
+
+        var result = Data()
+        if expectedUncompressedSize > 0 && expectedUncompressedSize <= 32 * 1024 * 1024 {
+            result.reserveCapacity(Int(expectedUncompressedSize))
+        }
+
+        let chunkSize = 65_536
+        var outBuffer = [UInt8](repeating: 0, count: chunkSize)
+
+        try compressed.withUnsafeBytes { rawIn in
+            guard let inBase = rawIn.bindMemory(to: Bytef.self).baseAddress else {
+                // Empty compressed stream
+                return
+            }
+            stream.next_in = UnsafeMutablePointer<Bytef>(mutating: inBase)
+            stream.avail_in = uInt(rawIn.count)
+
+            while true {
+                let status: Int32 = outBuffer.withUnsafeMutableBytes { rawOut in
+                    let outPtr = rawOut.bindMemory(to: Bytef.self).baseAddress!
+                    stream.next_out = outPtr
+                    stream.avail_out = uInt(chunkSize)
+                    return inflate(&stream, Z_NO_FLUSH)
+                }
+
+                let produced = chunkSize - Int(stream.avail_out)
+                if produced > 0 {
+                    let newTotal = UInt64(result.count) + UInt64(produced)
+                    if newTotal > limits.maxUncompressedEntrySize {
+                        throw DocumentError.resourceLimitExceeded(
+                            "Decompressed entry '\(entryPath)' exceeds max limit (\(limits.maxUncompressedEntrySize) bytes)"
+                        )
+                    }
+                    if newTotal >= limits.ratioCheckMinUncompressedBytes {
+                        let denom = max(1.0, Double(compressedSize))
+                        let ratio = Double(newTotal) / denom
+                        if ratio > limits.maxCompressionRatio {
+                            throw DocumentError.resourceLimitExceeded(
+                                "Suspicious compression ratio (\(Int(ratio))x) in '\(entryPath)'"
+                            )
+                        }
+                    }
+                    result.append(outBuffer, count: produced)
+                }
+
+                if status == Z_STREAM_END {
+                    break
+                } else if status == Z_OK {
+                    if stream.avail_in == 0 && stream.avail_out > 0 {
+                        throw DocumentError.corruptedArchive("Truncated deflate stream for '\(entryPath)'")
+                    }
+                } else {
+                    throw DocumentError.corruptedArchive("Deflate error (\(status)) for '\(entryPath)'")
+                }
+            }
+        }
+
+        return result
+    }
+
+    // MARK: - Central Directory Parsing (ZIP + ZIP64)
+
+    private static func parseCentralDirectory(
+        fd: Int32,
+        fileSize: UInt64,
+        limits: ZIPSecurityLimits
+    ) throws -> [ZIPEntry] {
+        guard fileSize >= 22 else {
+            throw DocumentError.corruptedArchive("File too small to be a ZIP archive")
+        }
+
+        let tailSize = Int(min(fileSize, 65_557))
+        let tailOffset = fileSize - UInt64(tailSize)
+        let tail = try preadBytes(fd: fd, offset: tailOffset, count: tailSize, fileSize: fileSize)
+
+        var eocdLocalOffset: Int?
+        var scan = tail.count - 22
+        while scan >= 0 {
+            if tail[scan] == 0x50,
+               tail[scan + 1] == 0x4B,
+               tail[scan + 2] == 0x05,
+               tail[scan + 3] == 0x06 {
+                let commentLen = Int(tail.readUInt16LE(at: scan + 20))
+                if scan + 22 + commentLen == tail.count {
+                    eocdLocalOffset = scan
+                    break
+                }
+            }
+            scan -= 1
+        }
+
+        guard let eocdIdx = eocdLocalOffset else {
+            throw DocumentError.corruptedArchive("Missing End of Central Directory record")
+        }
+
+        let eocdAbsoluteOffset = tailOffset + UInt64(eocdIdx)
+        var totalEntries = UInt64(tail.readUInt16LE(at: eocdIdx + 10))
+        var cdSize = UInt64(tail.readUInt32LE(at: eocdIdx + 12))
+        var cdOffset = UInt64(tail.readUInt32LE(at: eocdIdx + 16))
+
+        // Check ZIP64 Locator (20 bytes immediately preceding EOCD)
+        if totalEntries == 0xFFFF || cdSize == 0xFFFF_FFFF || cdOffset == 0xFFFF_FFFF {
+            guard eocdAbsoluteOffset >= 20 else {
+                throw DocumentError.corruptedArchive("Invalid ZIP64 locator offset")
+            }
+            let locOffset = eocdAbsoluteOffset - 20
+            let loc = try preadBytes(fd: fd, offset: locOffset, count: 20, fileSize: fileSize)
+            guard loc.readUInt32LE(at: 0) == 0x0706_4B50 else {
+                throw DocumentError.corruptedArchive("Missing ZIP64 End of Central Directory Locator")
+            }
+            let z64EOCDOffset = loc.readUInt64LE(at: 8)
+            let z64 = try preadBytes(fd: fd, offset: z64EOCDOffset, count: 56, fileSize: fileSize)
+            guard z64.readUInt32LE(at: 0) == 0x0606_4B50 else {
+                throw DocumentError.corruptedArchive("Invalid ZIP64 End of Central Directory Record")
+            }
+            totalEntries = z64.readUInt64LE(at: 32)
+            cdSize = z64.readUInt64LE(at: 40)
+            cdOffset = z64.readUInt64LE(at: 48)
+        }
+
+        guard totalEntries <= UInt64(limits.maxEntryCount) else {
+            throw DocumentError.resourceLimitExceeded("Archive contains too many entries (\(totalEntries))")
+        }
+        guard cdOffset <= fileSize, cdSize <= fileSize - cdOffset else {
+            throw DocumentError.corruptedArchive("Central directory extends beyond archive bounds")
+        }
+
+        let cdData = try preadBytes(fd: fd, offset: cdOffset, count: Int(cdSize), fileSize: fileSize)
+        var cursor = 0
+        var entries: [ZIPEntry] = []
+        entries.reserveCapacity(Int(totalEntries))
+
+        while cursor < cdData.count {
+            guard cursor + 46 <= cdData.count else {
+                throw DocumentError.corruptedArchive("Truncated central directory header")
+            }
+            guard cdData.readUInt32LE(at: cursor) == 0x0201_4B50 else {
+                throw DocumentError.corruptedArchive("Invalid central directory signature")
+            }
+
+            let versionMadeBy = cdData.readUInt16LE(at: cursor + 4)
+            let method = cdData.readUInt16LE(at: cursor + 10)
+            let crc = cdData.readUInt32LE(at: cursor + 16)
+            var compSize = UInt64(cdData.readUInt32LE(at: cursor + 20))
+            var uncompSize = UInt64(cdData.readUInt32LE(at: cursor + 24))
+            let nameLen = Int(cdData.readUInt16LE(at: cursor + 28))
+            let extraLen = Int(cdData.readUInt16LE(at: cursor + 30))
+            let commentLen = Int(cdData.readUInt16LE(at: cursor + 32))
+            let externalAttrs = cdData.readUInt32LE(at: cursor + 38)
+            var localOffset = UInt64(cdData.readUInt32LE(at: cursor + 42))
+
+            let varStart = cursor + 46
+            let varEnd = varStart + nameLen + extraLen + commentLen
+            guard varEnd <= cdData.count else {
+                throw DocumentError.corruptedArchive("Central directory entry overruns buffer")
+            }
+
+            let nameData = cdData.subdata(in: varStart..<(varStart + nameLen))
+            guard let rawName = String(data: nameData, encoding: .utf8) ?? String(data: nameData, encoding: .isoLatin1) else {
+                throw DocumentError.corruptedArchive("Unreadable entry filename")
+            }
+
+            // Parse ZIP64 extra field if needed
+            if compSize == 0xFFFF_FFFF || uncompSize == 0xFFFF_FFFF || localOffset == 0xFFFF_FFFF {
+                let extraSlice = cdData.subdata(in: (varStart + nameLen)..<(varStart + nameLen + extraLen))
+                parseZIP64Extra(extraSlice, uncompressed: &uncompSize, compressed: &compSize, offset: &localOffset)
+            }
+
+            // Reject symbolic links (Unix host OS 3 or OSX 19 with S_IFLNK 0o120000)
+            let hostOS = versionMadeBy >> 8
+            if hostOS == 3 || hostOS == 19 {
+                let unixMode = (externalAttrs >> 16) & 0o170000
+                if unixMode == 0o120000 {
+                    throw DocumentError.symlinkRejected(rawName)
+                }
+            }
+
+            let validatedPath = try validateAndNormalizeArchivePath(rawName)
+            let isDir = rawName.hasSuffix("/")
+
+            if !isDir {
+                guard uncompSize <= limits.maxUncompressedEntrySize else {
+                    throw DocumentError.resourceLimitExceeded("Entry '\(validatedPath)' exceeds max size (\(uncompSize) bytes)")
+                }
+                if uncompSize >= limits.ratioCheckMinUncompressedBytes {
+                    let ratio = Double(uncompSize) / max(1.0, Double(compSize))
+                    if ratio > limits.maxCompressionRatio {
+                        throw DocumentError.resourceLimitExceeded("Suspicious compression ratio in '\(validatedPath)'")
+                    }
+                }
+            }
+
+            entries.append(
+                ZIPEntry(
+                    path: validatedPath,
+                    compressionMethod: method,
+                    crc32: crc,
+                    compressedSize: compSize,
+                    uncompressedSize: uncompSize,
+                    localHeaderOffset: localOffset,
+                    isDirectory: isDir
+                )
+            )
+
+            cursor = varEnd
+        }
+
+        return entries
+    }
+
+    private static func parseZIP64Extra(
+        _ extra: Data,
+        uncompressed: inout UInt64,
+        compressed: inout UInt64,
+        offset: inout UInt64
+    ) {
+        var pos = 0
+        while pos + 4 <= extra.count {
+            let headerID = extra.readUInt16LE(at: pos)
+            let fieldSize = Int(extra.readUInt16LE(at: pos + 2))
+            let bodyStart = pos + 4
+            let bodyEnd = bodyStart + fieldSize
+            guard bodyEnd <= extra.count else { break }
+
+            if headerID == 0x0001 {
+                var fPos = bodyStart
+                if uncompressed == 0xFFFF_FFFF && fPos + 8 <= bodyEnd {
+                    uncompressed = extra.readUInt64LE(at: fPos)
+                    fPos += 8
+                }
+                if compressed == 0xFFFF_FFFF && fPos + 8 <= bodyEnd {
+                    compressed = extra.readUInt64LE(at: fPos)
+                    fPos += 8
+                }
+                if offset == 0xFFFF_FFFF && fPos + 8 <= bodyEnd {
+                    offset = extra.readUInt64LE(at: fPos)
+                }
+                return
+            }
+            pos = bodyEnd
+        }
+    }
+
+    // MARK: - Path Validation
+
+    public static func validateAndNormalizeArchivePath(_ rawPath: String) throws -> String {
+        if rawPath.contains("\0") {
+            throw DocumentError.pathTraversalDetected(rawPath)
+        }
+        if rawPath.hasPrefix("/") || rawPath.hasPrefix("\\") {
+            throw DocumentError.pathTraversalDetected(rawPath)
+        }
+        if rawPath.contains("\\") {
+            throw DocumentError.pathTraversalDetected(rawPath)
+        }
+        // Reject Windows drive letters like C:...
+        if rawPath.count >= 2 {
+            let second = rawPath[rawPath.index(after: rawPath.startIndex)]
+            if second == ":" {
+                throw DocumentError.pathTraversalDetected(rawPath)
+            }
+        }
+
+        let trimmed = rawPath.hasSuffix("/") ? String(rawPath.dropLast()) : rawPath
+        let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        var normalized: [String] = []
+        for part in parts {
+            let segment = String(part)
+            if segment == ".." {
+                throw DocumentError.pathTraversalDetected(rawPath)
+            }
+            if segment.isEmpty || segment == "." {
+                continue
+            }
+            normalized.append(segment)
+        }
+        return normalized.joined(separator: "/")
+    }
+
+    public static func normalizeLookupPath(_ path: String) -> String {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: true)
+        var stack: [String] = []
+        for part in parts {
+            let s = String(part)
+            if s == "." { continue }
+            if s == ".." {
+                if !stack.isEmpty { stack.removeLast() }
+            } else {
+                stack.append(s)
+            }
+        }
+        return stack.joined(separator: "/")
+    }
+
+    private static func preadBytes(fd: Int32, offset: UInt64, count: Int, fileSize: UInt64) throws -> Data {
+        guard count >= 0, offset <= fileSize, UInt64(count) <= fileSize - offset else {
+            throw DocumentError.corruptedArchive("Attempted read past end of archive")
+        }
+        if count == 0 { return Data() }
+
+        var data = Data(count: count)
+        let bytesRead = data.withUnsafeMutableBytes { buf -> Int in
+            guard let ptr = buf.baseAddress else { return -1 }
+            var total = 0
+            while total < count {
+                let n = Darwin.pread(fd, ptr.advanced(by: total), count - total, off_t(offset) + off_t(total))
+                if n <= 0 {
+                    return n == 0 ? total : -1
+                }
+                total += n
+            }
+            return total
+        }
+        guard bytesRead == count else {
+            throw DocumentError.corruptedArchive("Failed reading archive bytes")
+        }
+        return data
+    }
+}
+
+private extension Data {
+    func readUInt16LE(at index: Int) -> UInt16 {
+        let b0 = UInt16(self[index])
+        let b1 = UInt16(self[index + 1]) << 8
+        return b0 | b1
+    }
+
+    func readUInt32LE(at index: Int) -> UInt32 {
+        let b0 = UInt32(self[index])
+        let b1 = UInt32(self[index + 1]) << 8
+        let b2 = UInt32(self[index + 2]) << 16
+        let b3 = UInt32(self[index + 3]) << 24
+        return b0 | b1 | b2 | b3
+    }
+
+    func readUInt64LE(at index: Int) -> UInt64 {
+        let lo = UInt64(readUInt32LE(at: index))
+        let hi = UInt64(readUInt32LE(at: index + 4)) << 32
+        return lo | hi
+    }
+}

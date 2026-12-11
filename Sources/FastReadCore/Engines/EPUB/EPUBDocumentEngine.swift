@@ -1,0 +1,231 @@
+import CoreGraphics
+import Foundation
+
+public actor EPUBDocumentEngine {
+    public let url: URL
+    public let archive: ZIPArchive
+    public let package: EPUBPackage
+    public let metadata: DocumentMetadata
+    public let cache: ImageCache
+
+    private var cachedIllustrations: [IllustrationItem]?
+    private var dimensionsCache: [Int: PixelDimensions] = [:]
+
+    public init(url: URL, cache: ImageCache = ImageCache(), limits: ZIPSecurityLimits = .default) throws {
+        let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
+        let archive = try ZIPArchive(url: resolved, limits: limits)
+        let fallbackTitle = resolved.deletingPathExtension().lastPathComponent
+        let package = try EPUBParser.parse(archive: archive, fallbackTitle: fallbackTitle)
+
+        self.url = resolved
+        self.archive = archive
+        self.package = package
+        self.cache = cache
+
+        let format: DocumentFormat = package.isFixedLayout ? .epubFixed : .epubReflowable
+        let layout: ReadingLayout = package.isFixedLayout ? .singlePage : .singlePage
+
+        self.metadata = DocumentMetadata(
+            title: package.title,
+            author: package.author,
+            language: package.language,
+            format: format,
+            pageCount: package.spine.count,
+            defaultDirection: package.direction,
+            defaultLayout: layout
+        )
+    }
+
+    public nonisolated var spineCount: Int {
+        package.spine.count
+    }
+
+    public nonisolated var toc: [TOCItem] {
+        package.toc
+    }
+
+    public nonisolated var isFixedLayout: Bool {
+        package.isFixedLayout
+    }
+
+    public nonisolated func spineHref(at index: Int) -> String? {
+        guard package.spine.indices.contains(index) else { return nil }
+        return package.spine[index].href
+    }
+
+    public nonisolated func spineIndex(forHref href: String) -> Int? {
+        let normalized = ZIPArchive.normalizeLookupPath(href)
+        return package.spine.firstIndex(where: { $0.href == normalized })
+    }
+
+    /// True if every spine page in a fixed-layout EPUB is a pure single-image page.
+    public nonisolated var allFixedPagesArePureImages: Bool {
+        package.isFixedLayout && package.spine.allSatisfy { $0.directImageAssetPath != nil }
+    }
+
+    public func illustrations(
+        hideSmallOrnaments: Bool = false,
+        hideDuplicates: Bool = false
+    ) -> [IllustrationItem] {
+        let all: [IllustrationItem]
+        if let cachedIllustrations {
+            all = cachedIllustrations
+        } else {
+            let extracted = EPUBIllustrationExtractor.extractIllustrations(package: package, archive: archive)
+            cachedIllustrations = extracted
+            all = extracted
+        }
+        return EPUBIllustrationExtractor.filter(
+            all,
+            hideSmallOrnaments: hideSmallOrnaments,
+            hideDuplicates: hideDuplicates
+        )
+    }
+
+    /// Returns exact, untouched bytes of an image or asset inside the EPUB archive.
+    public func rawAssetData(at archivePath: String) throws -> Data {
+        let normalized = ZIPArchive.normalizeLookupPath(archivePath)
+        guard let entry = archive.entry(for: normalized) else {
+            throw DocumentError.missingResource(normalized)
+        }
+        return try archive.readEntryData(entry)
+    }
+
+    /// Serves a resource for WebKit (`fastread://`) with HTML/XHTML script stripping enabled.
+    public func webResource(at archivePath: String) throws -> (data: Data, mimeType: String) {
+        let normalized = ZIPArchive.normalizeLookupPath(archivePath)
+        guard let entry = archive.entry(for: normalized) else {
+            throw DocumentError.missingResource(normalized)
+        }
+        let raw = try archive.readEntryData(entry)
+        let manifestType = package.manifestByHref[entry.path]?.mediaType
+        let mime = EPUBSanitizer.mimeType(forPath: entry.path, manifestType: manifestType)
+
+        if mime == "application/xhtml+xml" || mime == "text/html" {
+            let html = String(data: raw, encoding: .utf8) ?? String(data: raw, encoding: .isoLatin1) ?? ""
+            let sanitized = EPUBSanitizer.sanitizeHTML(html)
+            return (Data(sanitized.utf8), mime)
+        }
+        return (raw, mime)
+    }
+
+    /// Extracts original image bytes for a fixed-layout spine page ONLY if that page is a pure single-image page.
+    /// Complex XHTML/SVG pages return `nil` so callers do not confuse composite pages with a single image asset.
+    public func directOriginalImage(forSpineIndex index: Int) throws -> (data: Data, archivePath: String, fileExtension: String)? {
+        guard package.spine.indices.contains(index),
+              let assetPath = package.spine[index].directImageAssetPath else {
+            return nil
+        }
+        let data = try rawAssetData(at: assetPath)
+        let ext = (assetPath as NSString).pathExtension.lowercased()
+        return (data, assetPath, ext)
+    }
+
+    public func decodedFixedImage(atSpineIndex index: Int) throws -> CGImage? {
+        guard package.spine.indices.contains(index),
+              let assetPath = package.spine[index].directImageAssetPath else {
+            return nil
+        }
+        let key = "epub-img:\(url.path)#\(assetPath)"
+        if let cached = cache.fullImage(forKey: key) {
+            return cached
+        }
+        let raw = try rawAssetData(at: assetPath)
+        let image = try ImageDecoder.decodeImage(data: raw)
+        cache.setFullImage(image, forKey: key)
+        return image
+    }
+
+    public func fixedImageThumbnail(atSpineIndex index: Int, maxPixelSize: Int = 240) throws -> CGImage? {
+        guard package.spine.indices.contains(index),
+              let assetPath = package.spine[index].directImageAssetPath else {
+            return nil
+        }
+        let key = "epub-thumb:\(url.path)#\(assetPath)@\(maxPixelSize)"
+        if let cached = cache.thumbnail(forKey: key) {
+            return cached
+        }
+        let raw = try rawAssetData(at: assetPath)
+        let thumb = try ImageDecoder.decodeThumbnail(data: raw, maxPixelSize: maxPixelSize)
+        cache.setThumbnail(thumb, forKey: key)
+        return thumb
+    }
+
+    public func detectWideFixedPages() -> Set<Int> {
+        var wide = Set<Int>()
+        for item in package.spine where item.layoutMode == .prePaginated {
+            if let assetPath = item.directImageAssetPath {
+                if let cached = dimensionsCache[item.index] {
+                    if cached.isWideSpread { wide.insert(item.index) }
+                } else if let raw = try? rawAssetData(at: assetPath),
+                          let dims = try? ImageDecoder.readImageSize(data: raw) {
+                    dimensionsCache[item.index] = dims
+                    if dims.isWideSpread { wide.insert(item.index) }
+                }
+            }
+        }
+        return wide
+    }
+
+    /// Full-text Unicode-aware search across all spine documents.
+    public func search(query: String, maxResults: Int = 200) -> [SearchResult] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        let chapterTitleByHref = buildTOCTitleMap()
+        var results: [SearchResult] = []
+
+        for spineItem in package.spine {
+            guard let entry = archive.entry(for: spineItem.href),
+                  let data = try? archive.readEntryData(entry),
+                  let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+                continue
+            }
+
+            let plain = EPUBSanitizer.extractPlainText(fromHTML: html)
+            guard !plain.isEmpty else { continue }
+
+            var searchStart = plain.startIndex
+            while let range = plain.range(of: trimmed, options: [.caseInsensitive, .diacriticInsensitive], range: searchStart..<plain.endIndex) {
+                let offset = plain.distance(from: plain.startIndex, to: range.lowerBound)
+                let progression = Double(offset) / Double(max(1, plain.count))
+                let sStart = plain.index(range.lowerBound, offsetBy: -35, limitedBy: plain.startIndex) ?? plain.startIndex
+                let sEnd = plain.index(range.upperBound, offsetBy: 55, limitedBy: plain.endIndex) ?? plain.endIndex
+                let snippet = String(plain[sStart..<sEnd])
+                let title = chapterTitleByHref[spineItem.href] ?? "Section \(spineItem.index + 1)"
+
+                results.append(
+                    SearchResult(
+                        title: title,
+                        snippet: snippet,
+                        locator: .epub(
+                            resourceHref: spineItem.href,
+                            anchor: nil,
+                            textOffset: offset,
+                            progression: progression
+                        )
+                    )
+                )
+                if results.count >= maxResults {
+                    return results
+                }
+                searchStart = range.upperBound
+            }
+        }
+        return results
+    }
+
+    private func buildTOCTitleMap() -> [String: String] {
+        var map: [String: String] = [:]
+        func walk(_ list: [TOCItem]) {
+            for item in list {
+                if case .epub(let href, _, _, _) = item.locator, map[href] == nil {
+                    map[href] = item.title
+                }
+                walk(item.children)
+            }
+        }
+        walk(package.toc)
+        return map
+    }
+}
