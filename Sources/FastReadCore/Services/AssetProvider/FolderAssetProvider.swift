@@ -71,9 +71,9 @@ public final class FolderAssetProvider: AssetProvider, @unchecked Sendable {
         return discovered
     }
 
-    public init(folderURL: URL) throws {
+    public init(folderURL: URL, preScanned: [ScannedImage]? = nil) throws {
         let canonicalRoot = folderURL.standardizedFileURL.resolvingSymlinksInPath()
-        let discovered = try Self.scanImages(in: canonicalRoot)
+        let discovered = try preScanned ?? Self.scanImages(in: canonicalRoot)
 
         guard !discovered.isEmpty else {
             throw DocumentError.corruptedDocument("No supported images found in folder '\(canonicalRoot.lastPathComponent)'")

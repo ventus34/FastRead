@@ -22,6 +22,10 @@ public final class ReaderSession {
                 layout = .singlePage
                 return
             }
+            if !capabilities.supportsContinuous && layout == .continuous {
+                layout = .singlePage
+                return
+            }
             if oldValue != layout {
                 replanSpreadsPreservingPosition()
                 scheduleSave()
@@ -57,7 +61,14 @@ public final class ReaderSession {
         didSet { scheduleSave() }
     }
     public var usePerDocumentTypography: Bool {
-        didSet { scheduleSave() }
+        didSet {
+            if oldValue != usePerDocumentTypography {
+                if !usePerDocumentTypography {
+                    typography = AppPreferences.shared.data.globalTypography
+                }
+                scheduleSave()
+            }
+        }
     }
     public var typography: TypographySettings {
         didSet {
@@ -101,7 +112,8 @@ public final class ReaderSession {
     @ObservationIgnored private let stateStore: ReadingStateStore
     @ObservationIgnored private let prefetchCoordinator = PrefetchCoordinator()
     @ObservationIgnored private var saveTask: Task<Void, Never>?
-    @ObservationIgnored private var securityScopedAccessActive = false
+    @ObservationIgnored private var searchGeneration: UInt64 = 0
+    @ObservationIgnored private let securityScopedURL: URL?
 
     public var totalPages: Int {
         switch engine {
@@ -149,23 +161,39 @@ public final class ReaderSession {
     }
 
     public static func open(url: URL, stateStore: ReadingStateStore = .shared) async throws -> ReaderSession {
-        let accessed = url.startAccessingSecurityScopedResource()
+        var activeScopedURL: URL?
+        if url.startAccessingSecurityScopedResource() {
+            activeScopedURL = url
+        } else {
+            let canonicalPath = url.standardizedFileURL.resolvingSymlinksInPath().path
+            if let bookmark = await stateStore.savedSecurityScopedBookmark(forCanonicalPath: canonicalPath) {
+                var isStale = false
+                if let restored = try? URL(
+                    resolvingBookmarkData: bookmark,
+                    options: [.withSecurityScope],
+                    relativeTo: nil,
+                    bookmarkDataIsStale: &isStale
+                ), restored.startAccessingSecurityScopedResource() {
+                    activeScopedURL = restored
+                }
+            }
+        }
+
+        let effectiveOpenURL = activeScopedURL ?? url
         do {
-            let loaded = try await DocumentLoader.open(url: url, includeBookmark: true)
+            let loaded = try await DocumentLoader.open(url: effectiveOpenURL, includeBookmark: true)
             let saved = await stateStore.state(for: loaded.identity)
             let session = ReaderSession(
-                sourceURL: url.standardizedFileURL.resolvingSymlinksInPath(),
+                sourceURL: effectiveOpenURL.standardizedFileURL.resolvingSymlinksInPath(),
                 loaded: loaded,
                 savedState: saved,
                 stateStore: stateStore,
-                securityScopedActive: accessed
+                securityScopedURL: activeScopedURL
             )
             await session.persistNow()
             return session
         } catch {
-            if accessed {
-                url.stopAccessingSecurityScopedResource()
-            }
+            activeScopedURL?.stopAccessingSecurityScopedResource()
             throw error
         }
     }
@@ -175,7 +203,7 @@ public final class ReaderSession {
         loaded: LoadedDocument,
         savedState: DocumentReadingState?,
         stateStore: ReadingStateStore = .shared,
-        securityScopedActive: Bool = false
+        securityScopedURL: URL? = nil
     ) {
         self.sourceURL = sourceURL
         self.identity = loaded.identity
@@ -185,14 +213,18 @@ public final class ReaderSession {
         self.toc = loaded.toc
         self.autoDetectedWidePages = loaded.widePageIndices
         self.stateStore = stateStore
-        self.securityScopedAccessActive = securityScopedActive
+        self.securityScopedURL = securityScopedURL
 
         let prefs = AppPreferences.shared.data
         self.direction = savedState?.direction ?? loaded.metadata.defaultDirection
         let rawInitialLayout = savedState?.layout ?? (loaded.metadata.format == .epubReflowable ? .singlePage : prefs.defaultLayout)
-        self.layout = (!loaded.capabilities.supportsDoublePage && rawInitialLayout == .doublePage)
-            ? .singlePage
-            : rawInitialLayout
+        if !loaded.capabilities.supportsDoublePage && rawInitialLayout == .doublePage {
+            self.layout = .singlePage
+        } else if !loaded.capabilities.supportsContinuous && rawInitialLayout == .continuous {
+            self.layout = .singlePage
+        } else {
+            self.layout = rawInitialLayout
+        }
         self.coverIsStandalone = savedState?.coverIsStandalone ?? prefs.defaultCoverStandalone
         self.pairingShift = savedState?.pairingShift ?? false
         self.wideSpreadOverrides = savedState?.wideSpreadOverrides ?? [:]
@@ -226,9 +258,7 @@ public final class ReaderSession {
     }
 
     deinit {
-        if securityScopedAccessActive {
-            sourceURL.stopAccessingSecurityScopedResource()
-        }
+        securityScopedURL?.stopAccessingSecurityScopedResource()
     }
 
     // MARK: - Navigation
@@ -256,7 +286,7 @@ public final class ReaderSession {
             if epubWebStepHandler?(-1) == true {
                 return
             }
-            previousChapter(goToEnd: false)
+            previousChapter(goToEnd: true)
             return
         }
         guard !spreads.isEmpty else { return }
@@ -481,24 +511,30 @@ public final class ReaderSession {
 
     public func performSearch(_ query: String) async {
         searchQuery = query
+        searchGeneration &+= 1
+        let currentGen = searchGeneration
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, capabilities.supportsSearch else {
             searchResults = []
             activeSearchResultIndex = 0
+            isSearching = false
             return
         }
 
         isSearching = true
-        defer { isSearching = false }
-
+        let found: [SearchResult]
         switch engine {
         case .image:
-            searchResults = []
+            found = []
         case .pdf(let pdf):
-            searchResults = await pdf.search(query: trimmed)
+            found = await pdf.search(query: trimmed)
         case .epub(let epub):
-            searchResults = await epub.search(query: trimmed)
+            found = await epub.search(query: trimmed)
         }
+
+        guard currentGen == searchGeneration, !Task.isCancelled else { return }
+        isSearching = false
+        searchResults = found
         activeSearchResultIndex = 0
         if let first = searchResults.first {
             applyLocator(first.locator)
@@ -625,6 +661,8 @@ public final class ReaderSession {
     }
 
     public func persistNow() async {
+        saveTask?.cancel()
+        saveTask = nil
         let state = DocumentReadingState(
             canonicalPath: identity.canonicalPath,
             title: metadata.title,

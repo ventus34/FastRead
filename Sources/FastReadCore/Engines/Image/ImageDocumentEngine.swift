@@ -9,7 +9,11 @@ public actor ImageDocumentEngine {
     private var dimensionsCache: [Int: PixelDimensions] = [:]
     private var widePageIndicesCache: Set<Int>?
 
-    public init(url: URL, cache: ImageCache = ImageCache()) throws {
+    public init(
+        url: URL,
+        cache: ImageCache = ImageCache(),
+        preScannedFolderImages: [FolderAssetProvider.ScannedImage]? = nil
+    ) throws {
         let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDir) else {
@@ -19,7 +23,7 @@ public actor ImageDocumentEngine {
         let provider: AssetProvider
         let format: DocumentFormat
         if isDir.boolValue {
-            provider = try FolderAssetProvider(folderURL: resolved)
+            provider = try FolderAssetProvider(folderURL: resolved, preScanned: preScannedFolderImages)
             format = .imageFolder
         } else {
             provider = try CBZAssetProvider(cbzURL: resolved)

@@ -8,6 +8,8 @@ struct IllustrationsGalleryView: View {
 
     @State private var items: [IllustrationItem] = []
     @State private var thumbnails: [String: NSImage] = [:]
+    @State private var inFlightThumbIDs: Set<String> = []
+    @State private var visibleThumbIDs: Set<String> = []
     @State private var selectedIDs: Set<String> = []
     @State private var hideSmallOrnaments = true
     @State private var hideDuplicates = true
@@ -69,26 +71,47 @@ struct IllustrationsGalleryView: View {
                                             .onAppear { loadThumb(for: item) }
                                     }
 
-                                    Text(item.fileExtension.uppercased())
-                                        .font(.caption2.weight(.semibold))
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 2)
-                                        .background(.ultraThinMaterial, in: Capsule())
-                                        .padding(6)
+                                    HStack(spacing: 4) {
+                                        Button {
+                                            openPreview(item)
+                                        } label: {
+                                            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                                .font(.caption2.weight(.semibold))
+                                                .padding(4)
+                                                .background(.ultraThinMaterial, in: Circle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("Preview Full Resolution")
+
+                                        Text(item.fileExtension.uppercased())
+                                            .font(.caption2.weight(.semibold))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 2)
+                                            .background(.ultraThinMaterial, in: Capsule())
+                                    }
+                                    .padding(6)
                                 }
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 6)
                                         .stroke(isSelected ? Color.accentColor : Color.clear, lineWidth: 2.5)
                                 )
-                                .onTapGesture(count: 2) {
-                                    openPreview(item)
-                                }
+                                .contentShape(Rectangle())
                                 .onTapGesture {
-                                    if isSelected {
+                                    if NSEvent.modifierFlags.contains(.option) {
+                                        openPreview(item)
+                                    } else if isSelected {
                                         selectedIDs.remove(item.id)
                                     } else {
                                         selectedIDs.insert(item.id)
                                     }
+                                }
+                                .onAppear {
+                                    visibleThumbIDs.insert(item.id)
+                                    loadThumb(for: item)
+                                }
+                                .onDisappear {
+                                    visibleThumbIDs.remove(item.id)
+                                    pruneOffscreenThumbnailsIfNeeded()
                                 }
                                 .contextMenu {
                                     Button("Preview Full Resolution") { openPreview(item) }
@@ -187,12 +210,28 @@ struct IllustrationsGalleryView: View {
         }
     }
 
+    private func pruneOffscreenThumbnailsIfNeeded() {
+        let maxResident = 120
+        guard thumbnails.count > maxResident else { return }
+        for key in Array(thumbnails.keys) where !visibleThumbIDs.contains(key) {
+            thumbnails.removeValue(forKey: key)
+            if thumbnails.count <= maxResident / 2 {
+                break
+            }
+        }
+    }
+
     private func loadThumb(for item: IllustrationItem) {
-        guard thumbnails[item.id] == nil, case .epub(let epub) = session.engine else { return }
+        guard thumbnails[item.id] == nil,
+              !inFlightThumbIDs.contains(item.id),
+              case .epub(let epub) = session.engine else { return }
+        inFlightThumbIDs.insert(item.id)
         Task {
+            defer { inFlightThumbIDs.remove(item.id) }
             if let raw = try? await epub.rawAssetData(at: item.archivePath),
                let cg = try? ImageDecoder.decodeThumbnail(data: raw, maxPixelSize: 280) {
                 thumbnails[item.id] = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                pruneOffscreenThumbnailsIfNeeded()
             }
         }
     }

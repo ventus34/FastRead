@@ -146,13 +146,21 @@ public struct SpreadCompositionOptions: Sendable, Equatable {
 
 public enum ExportNaming {
     public static func sanitizeBookTitle(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let base = trimmed.isEmpty ? "Book" : trimmed
-        let invalid = CharacterSet(charactersIn: "/\\:?%*|\"<>")
+        let collapsedWhitespace = raw
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: "_")
+        let base = collapsedWhitespace.isEmpty ? "Book" : collapsedWhitespace
+        var invalid = CharacterSet(charactersIn: "/\\:?%*|\"<>")
+        invalid.formUnion(.controlCharacters)
+        invalid.formUnion(.illegalCharacters)
         let parts = base.components(separatedBy: invalid)
-        let joined = parts.joined(separator: "_")
-        let whitespaceCollapsed = joined.replacingOccurrences(of: " ", with: "_")
-        return whitespaceCollapsed.isEmpty ? "Book" : whitespaceCollapsed
+        var cleaned = parts.joined(separator: "_")
+        while cleaned.hasPrefix(".") {
+            cleaned.removeFirst()
+        }
+        cleaned = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+        return cleaned.isEmpty ? "Book" : cleaned
     }
 
     public static func singlePageFilename(bookTitle: String, oneBasedPage: Int, fileExtension: String) -> String {

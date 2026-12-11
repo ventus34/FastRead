@@ -103,7 +103,7 @@ public struct ReaderCapabilities: Sendable, Equatable {
         ReaderCapabilities(
             supportsTypography: false,
             supportsDoublePage: allPagesArePureImages,
-            supportsContinuous: true,
+            supportsContinuous: allPagesArePureImages,
             supportsReadingDirection: true,
             supportsSpreadShift: allPagesArePureImages,
             supportsZoom: allPagesArePureImages,

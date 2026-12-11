@@ -19,14 +19,19 @@ public struct LoadedDocument: Sendable {
 public enum DocumentLoader {
     public static func open(url: URL, includeBookmark: Bool = false) async throws -> LoadedDocument {
         let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
-        let identity = try DocumentIdentity.compute(for: resolved, includeBookmark: includeBookmark)
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDir) else {
             throw DocumentError.fileNotFound(resolved.path)
         }
 
         if isDir.boolValue {
-            let engine = try ImageDocumentEngine(url: resolved)
+            let scanned = try FolderAssetProvider.scanImages(in: resolved)
+            let identity = try DocumentIdentity.compute(
+                for: url,
+                includeBookmark: includeBookmark,
+                preScannedFolderImages: scanned
+            )
+            let engine = try ImageDocumentEngine(url: resolved, preScannedFolderImages: scanned)
             let wide = await engine.detectWidePages()
             return LoadedDocument(
                 identity: identity,
@@ -38,6 +43,8 @@ public enum DocumentLoader {
                 illustrationsCount: 0
             )
         }
+
+        let identity = try DocumentIdentity.compute(for: url, includeBookmark: includeBookmark)
 
         let ext = resolved.pathExtension.lowercased()
         switch ext {
@@ -70,13 +77,14 @@ public enum DocumentLoader {
 
         case "epub":
             let engine = try EPUBDocumentEngine(url: resolved)
-            let illustrations = await engine.illustrations(hideSmallOrnaments: false, hideDuplicates: false)
+            let illustrationsCount = await engine.illustrationReferenceCount()
+            let hasIllustrations = illustrationsCount > 0
             if engine.isFixedLayout {
                 let wide = await engine.detectWideFixedPages()
                 let hasAnyDirectImage = engine.package.spine.contains { $0.directImageAssetPath != nil }
                 let caps = ReaderCapabilities.epubFixed(
                     hasTOC: !engine.toc.isEmpty,
-                    hasIllustrations: !illustrations.isEmpty,
+                    hasIllustrations: hasIllustrations,
                     allPagesArePureImages: engine.allFixedPagesArePureImages,
                     hasAnyDirectImagePage: hasAnyDirectImage
                 )
@@ -87,12 +95,12 @@ public enum DocumentLoader {
                     engine: .epub(engine),
                     toc: engine.toc,
                     widePageIndices: wide,
-                    illustrationsCount: illustrations.count
+                    illustrationsCount: illustrationsCount
                 )
             } else {
                 let caps = ReaderCapabilities.epubReflowable(
                     hasTOC: !engine.toc.isEmpty,
-                    hasIllustrations: !illustrations.isEmpty
+                    hasIllustrations: hasIllustrations
                 )
                 return LoadedDocument(
                     identity: identity,
@@ -101,7 +109,7 @@ public enum DocumentLoader {
                     engine: .epub(engine),
                     toc: engine.toc,
                     widePageIndices: [],
-                    illustrationsCount: illustrations.count
+                    illustrationsCount: illustrationsCount
                 )
             }
 

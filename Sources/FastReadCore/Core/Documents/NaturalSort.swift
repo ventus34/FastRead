@@ -17,12 +17,14 @@ public enum NaturalSort {
 
         if lhsParts.count < rhsParts.count { return .orderedAscending }
         if lhsParts.count > rhsParts.count { return .orderedDescending }
-        return lhs.compare(rhs)
+        return lhs.precomposedStringWithCanonicalMapping.compare(rhs.precomposedStringWithCanonicalMapping)
     }
 
     public static func compareSegment(_ lhs: String, _ rhs: String) -> ComparisonResult {
-        let lhsScalars = Array(lhs.unicodeScalars)
-        let rhsScalars = Array(rhs.unicodeScalars)
+        let lhsNorm = lhs.precomposedStringWithCanonicalMapping
+        let rhsNorm = rhs.precomposedStringWithCanonicalMapping
+        let lhsScalars = Array(lhsNorm.unicodeScalars)
+        let rhsScalars = Array(rhsNorm.unicodeScalars)
         var i = 0
         var j = 0
 
@@ -66,7 +68,7 @@ public enum NaturalSort {
 
         if i < lhsScalars.count { return .orderedDescending }
         if j < rhsScalars.count { return .orderedAscending }
-        return lhs.compare(rhs)
+        return lhsNorm.compare(rhsNorm)
     }
 
     private static func isASCIIDigit(_ s: UnicodeScalar) -> Bool {

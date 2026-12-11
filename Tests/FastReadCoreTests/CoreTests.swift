@@ -1,3 +1,4 @@
+import CoreGraphics
 @testable import FastReadCore
 import Foundation
 import Testing
@@ -218,5 +219,52 @@ struct CoreTests {
         session.jumpToPage(0)
         #expect(session.currentPageIndex == 0)
         #expect(session.navigationRequestID == nav0 + 1)
+    }
+
+    @Test("NaturalSort normalizes NFD vs NFC Unicode, detectWhiteMarginCropRect trims borders, and typography scope reverts to global")
+    @MainActor
+    func unicodeNaturalSortMarginCropAndTypographyScope() async throws {
+        // NFD (APFS decomposed) vs NFC (precomposed) Polish diacritics
+        let nfd2 = "rozdział_2.jpg".decomposedStringWithCanonicalMapping
+        let nfc10 = "rozdział_10.jpg".precomposedStringWithCanonicalMapping
+        let nfd1 = "rozdział_1.jpg".decomposedStringWithCanonicalMapping
+        let sorted = [nfc10, nfd2, nfd1].sorted { NaturalSort.compare($0, $1) == .orderedAscending }
+        #expect(sorted == [nfd1, nfd2, nfc10])
+
+        // White margin crop detection around centered dark box
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        let ctx = CGContext(
+            data: nil,
+            width: 200,
+            height: 200,
+            bitsPerComponent: 8,
+            bytesPerRow: 200 * 4,
+            space: srgb,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: 200, height: 200))
+        ctx.setFillColor(red: 0.1, green: 0.1, blue: 0.1, alpha: 1)
+        ctx.fill(CGRect(x: 40, y: 50, width: 120, height: 100))
+        let pageImg = ctx.makeImage()!
+        let crop = ImageDecoder.detectWhiteMarginCropRect(for: pageImg)
+        #expect(crop.origin.x > 0.15 && crop.origin.x < 0.25)
+        #expect(crop.size.width > 0.55 && crop.size.width < 0.66)
+        #expect(crop.size.height > 0.45 && crop.size.height < 0.56)
+
+        // Switching usePerDocumentTypography from true back to false restores global typography
+        let tempDir = try TestFixtures.makeTempDir(prefix: "TypoScope")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let globalFont = AppPreferences.shared.data.globalTypography.fontSize
+        let cbzURL = tempDir.appendingPathComponent("t.cbz")
+        let jpg = try TestFixtures.encodeJPEG(pageImg)
+        try TestFixtures.buildZIP(items: [.init(path: "01.jpg", data: jpg)], to: cbzURL)
+        let store = ReadingStateStore(fileURL: tempDir.appendingPathComponent("state.json"))
+        let session = try await ReaderSession.open(url: cbzURL, stateStore: store)
+        session.usePerDocumentTypography = true
+        session.typography.fontSize = 31
+        #expect(session.typography.fontSize == 31)
+        session.usePerDocumentTypography = false
+        #expect(session.typography.fontSize == globalFont)
     }
 }

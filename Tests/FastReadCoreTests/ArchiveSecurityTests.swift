@@ -130,4 +130,54 @@ struct ArchiveSecurityTests {
             return false
         }
     }
+
+    @Test("ZIP rejects encrypted entries with drmProtected and blocks oversized compressedSize")
+    func zipRejectsEncryptedAndOversizedCompressedSize() throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "ZipEncComp")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Encrypted bit flag (bit 0 in Central Directory general purpose flags)
+        let encURL = dir.appendingPathComponent("encrypted.cbz")
+        try TestFixtures.buildZIP(items: [
+            .init(path: "01.jpg", data: Data([1, 2, 3, 4]))
+        ], to: encURL)
+        var encBytes = try Data(contentsOf: encURL)
+        if let cdPos = encBytes.range(of: Data([0x50, 0x4B, 0x01, 0x02]))?.lowerBound {
+            encBytes[cdPos + 8] |= 0x01
+        }
+        try encBytes.write(to: encURL)
+
+        #expect {
+            _ = try ZIPArchive(url: encURL)
+        } throws: { error in
+            if case DocumentError.drmProtected = error { return true }
+            return false
+        }
+
+        // 2. Entry claiming tiny uncompressedSize (4 bytes) but oversized compressedSize (2 MB > 64 KB limit)
+        let bigCompURL = dir.appendingPathComponent("big_comp.cbz")
+        try TestFixtures.buildZIP(items: [
+            .init(path: "01.jpg", data: Data([1, 2, 3, 4]))
+        ], to: bigCompURL)
+        var compBytes = try Data(contentsOf: bigCompURL)
+        if let cdPos = compBytes.range(of: Data([0x50, 0x4B, 0x01, 0x02]))?.lowerBound {
+            // Patch compressedSize at cdPos + 20 to 2 MB (0x0020_0000)
+            compBytes[cdPos + 20] = 0x00
+            compBytes[cdPos + 21] = 0x00
+            compBytes[cdPos + 22] = 0x20
+            compBytes[cdPos + 23] = 0x00
+        }
+        try compBytes.write(to: bigCompURL)
+
+        let tightLimits = ZIPSecurityLimits(
+            maxUncompressedEntrySize: 16 * 1024,
+            maxCompressedEntrySize: 32 * 1024
+        )
+        #expect {
+            _ = try ZIPArchive(url: bigCompURL, limits: tightLimits)
+        } throws: { error in
+            if case DocumentError.resourceLimitExceeded = error { return true }
+            return false
+        }
+    }
 }

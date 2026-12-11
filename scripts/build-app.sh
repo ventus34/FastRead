@@ -19,6 +19,8 @@ export CLANG_MODULE_CACHE_PATH="/tmp/clang-module-cache"
 export SWIFTPM_MODULECACHE_OVERRIDE="/tmp/swiftpm-module-cache"
 
 echo "Building ${APP_NAME} (release)..."
+# Note: --build-system native is required on CommandLineTools-only hosts so SwiftPM locates
+# release output at ${SCRATCH_DIR}/release/${APP_NAME} and resolves host macro plugins consistently.
 swift build \
   -c release \
   --package-path "$ROOT_DIR" \

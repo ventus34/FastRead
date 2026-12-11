@@ -2,12 +2,20 @@
 import FastReadCore
 import SwiftUI
 
+private struct RenderedPDFPage {
+    let image: NSImage
+    let pointSize: CGSize
+    let renderedDPI: Int
+}
+
 struct PDFReaderCanvasView: View {
     @Bindable var session: ReaderSession
     let onExportPage: (Int) -> Void
     let onExportCurrentSpread: () -> Void
 
-    @State private var renderedPages: [Int: NSImage] = [:]
+    @Environment(\.displayScale) private var displayScale
+    @State private var renderedPages: [Int: RenderedPDFPage] = [:]
+    @State private var inFlightDPI: [Int: Int] = [:]
     @State private var visiblePageIndices: Set<Int> = []
     @State private var isProgrammaticScrolling = false
     @State private var programmaticScrollResetTask: Task<Void, Never>?
@@ -42,6 +50,17 @@ struct PDFReaderCanvasView: View {
             if session.layout != .continuous {
                 preloadVisible()
             }
+        }
+        .onChange(of: session.spreads) { _, _ in
+            if session.layout != .continuous {
+                preloadVisible()
+            }
+        }
+        .onChange(of: session.zoomMode) { _, _ in
+            refreshForTargetDPI()
+        }
+        .onChange(of: displayScale) { _, _ in
+            refreshForTargetDPI()
         }
         .task {
             preloadVisible()
@@ -105,9 +124,9 @@ struct PDFReaderCanvasView: View {
 
     @ViewBuilder
     private func pdfPageView(pageIndex: Int, availableSize: CGSize) -> some View {
-        if let nsImage = renderedPages[pageIndex] {
-            let size = computeTargetSize(imageSize: nsImage.size, availableSize: availableSize)
-            Image(nsImage: nsImage)
+        if let entry = renderedPages[pageIndex] {
+            let size = computeTargetSize(pointSize: entry.pointSize, availableSize: availableSize)
+            Image(nsImage: entry.image)
                 .resizable()
                 .interpolation(.high)
                 .aspectRatio(contentMode: .fit)
@@ -138,23 +157,39 @@ struct PDFReaderCanvasView: View {
         }
     }
 
-    private func computeTargetSize(imageSize: CGSize, availableSize: CGSize) -> CGSize {
-        guard imageSize.width > 0, imageSize.height > 0 else { return availableSize }
+    private func computeTargetSize(pointSize: CGSize, availableSize: CGSize) -> CGSize {
+        guard pointSize.width > 0, pointSize.height > 0 else { return availableSize }
         switch session.zoomMode {
         case .fitPage:
-            let ratio = min(availableSize.width / imageSize.width, availableSize.height / imageSize.height)
-            return CGSize(width: imageSize.width * ratio, height: imageSize.height * ratio)
+            let ratio = min(availableSize.width / pointSize.width, availableSize.height / pointSize.height)
+            return CGSize(width: pointSize.width * ratio, height: pointSize.height * ratio)
         case .fitWidth:
-            let ratio = availableSize.width / imageSize.width
-            return CGSize(width: availableSize.width, height: imageSize.height * ratio)
+            let ratio = availableSize.width / pointSize.width
+            return CGSize(width: availableSize.width, height: pointSize.height * ratio)
         case .fitHeight:
-            let ratio = availableSize.height / imageSize.height
-            return CGSize(width: imageSize.width * ratio, height: availableSize.height)
+            let ratio = availableSize.height / pointSize.height
+            return CGSize(width: pointSize.width * ratio, height: availableSize.height)
         case .originalSize:
-            return CGSize(width: imageSize.width / 2.0, height: imageSize.height / 2.0)
+            return pointSize
         case .custom(let factor):
-            return CGSize(width: (imageSize.width / 2.0) * factor, height: (imageSize.height / 2.0) * factor)
+            return CGSize(width: pointSize.width * factor, height: pointSize.height * factor)
         }
+    }
+
+    private func desiredRenderDPI() -> Int {
+        let scale = max(1.0, displayScale)
+        let zoomMultiplier: Double
+        switch session.zoomMode {
+        case .custom(let factor):
+            zoomMultiplier = max(1.0, factor)
+        case .fitWidth:
+            zoomMultiplier = 1.5
+        case .fitPage, .fitHeight, .originalSize:
+            zoomMultiplier = 1.0
+        }
+        let rawDPI = 72.0 * scale * zoomMultiplier
+        let quantized = Int((rawDPI / 72.0).rounded(.up)) * 72
+        return min(432, max(72, quantized))
     }
 
     private func keepRange(around center: Int) -> Set<Int> {
@@ -168,8 +203,20 @@ struct PDFReaderCanvasView: View {
 
     private func pruneCache(around center: Int) {
         let keep = keepRange(around: center)
-        if renderedPages.count > keep.count {
-            renderedPages = renderedPages.filter { keep.contains($0.key) }
+        for key in Array(renderedPages.keys) where !keep.contains(key) {
+            renderedPages.removeValue(forKey: key)
+        }
+    }
+
+    private func refreshForTargetDPI() {
+        let activeIndices: Set<Int>
+        if session.layout == .continuous {
+            activeIndices = visiblePageIndices.isEmpty ? [session.currentPageIndex] : visiblePageIndices
+        } else {
+            activeIndices = Set(session.currentSpread?.logicalIndices ?? [session.currentPageIndex])
+        }
+        for idx in activeIndices {
+            renderIfNeeded(pageIndex: idx)
         }
     }
 
@@ -182,13 +229,36 @@ struct PDFReaderCanvasView: View {
     }
 
     private func renderIfNeeded(pageIndex: Int) {
-        guard renderedPages[pageIndex] == nil, case .pdf(let pdfEngine) = session.engine else { return }
+        guard case .pdf(let pdfEngine) = session.engine else { return }
+        let targetDPI = desiredRenderDPI()
+        if let existing = renderedPages[pageIndex], existing.renderedDPI >= targetDPI {
+            return
+        }
+        if let pendingDPI = inFlightDPI[pageIndex], pendingDPI >= targetDPI {
+            return
+        }
+        inFlightDPI[pageIndex] = targetDPI
+
         Task {
+            defer {
+                if inFlightDPI[pageIndex] == targetDPI {
+                    inFlightDPI.removeValue(forKey: pageIndex)
+                }
+            }
             do {
-                let cg = try await pdfEngine.renderPage(at: pageIndex, dpi: 144.0)
+                let pointSize = try await pdfEngine.pageSizePoints(at: pageIndex)
+                let cg = try await pdfEngine.renderPage(at: pageIndex, dpi: Double(targetDPI))
                 let keep = keepRange(around: session.currentPageIndex)
                 guard keep.contains(pageIndex) else { return }
-                renderedPages[pageIndex] = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                if let current = renderedPages[pageIndex], current.renderedDPI > targetDPI {
+                    return
+                }
+                let nsImg = NSImage(cgImage: cg, size: NSSize(width: pointSize.width, height: pointSize.height))
+                renderedPages[pageIndex] = RenderedPDFPage(
+                    image: nsImg,
+                    pointSize: pointSize,
+                    renderedDPI: targetDPI
+                )
                 pruneCache(around: session.currentPageIndex)
             } catch {
                 session.errorBannerMessage = error.localizedDescription

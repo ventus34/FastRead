@@ -6,6 +6,7 @@ public struct ZIPSecurityLimits: Sendable {
     public let maxEntryCount: Int
     public let maxCentralDirectorySize: UInt64
     public let maxUncompressedEntrySize: UInt64
+    public let maxCompressedEntrySize: UInt64
     public let maxCompressionRatio: Double
     public let ratioCheckMinUncompressedBytes: UInt64
 
@@ -13,12 +14,17 @@ public struct ZIPSecurityLimits: Sendable {
         maxEntryCount: Int = 50_000,
         maxCentralDirectorySize: UInt64 = 64 * 1024 * 1024,
         maxUncompressedEntrySize: UInt64 = 200 * 1024 * 1024,
+        maxCompressedEntrySize: UInt64? = nil,
         maxCompressionRatio: Double = 100.0,
         ratioCheckMinUncompressedBytes: UInt64 = 1_048_576
     ) {
         self.maxEntryCount = maxEntryCount
         self.maxCentralDirectorySize = maxCentralDirectorySize
         self.maxUncompressedEntrySize = maxUncompressedEntrySize
+        let defaultCompressedCap = maxUncompressedEntrySize.addingReportingOverflow(65_536).overflow
+            ? UInt64(Int32.max)
+            : (maxUncompressedEntrySize + 65_536)
+        self.maxCompressedEntrySize = min(UInt64(Int32.max), maxCompressedEntrySize ?? defaultCompressedCap)
         self.maxCompressionRatio = maxCompressionRatio
         self.ratioCheckMinUncompressedBytes = ratioCheckMinUncompressedBytes
     }
@@ -126,11 +132,20 @@ public final class ZIPArchive: @unchecked Sendable {
                 "Entry '\(entry.path)' exceeds max size (\(entry.uncompressedSize) bytes)"
             )
         }
+        guard entry.compressedSize <= limits.maxCompressedEntrySize else {
+            throw DocumentError.resourceLimitExceeded(
+                "Compressed entry '\(entry.path)' exceeds max size (\(entry.compressedSize) bytes)"
+            )
+        }
 
         // Read Local File Header (30 bytes)
         let lfh = try Self.preadBytes(fd: fd, offset: entry.localHeaderOffset, count: 30, fileSize: fileSize)
         guard lfh.readUInt32LE(at: 0) == 0x0403_4B50 else {
             throw DocumentError.corruptedArchive("Invalid local file header for '\(entry.path)'")
+        }
+        let lfhFlags = lfh.readUInt16LE(at: 6)
+        if (lfhFlags & 0x0001) != 0 {
+            throw DocumentError.drmProtected("Encrypted ZIP entry '\(entry.path)'")
         }
 
         let nameLen = UInt64(lfh.readUInt16LE(at: 26))
@@ -166,7 +181,14 @@ public final class ZIPArchive: @unchecked Sendable {
 
         let computedCRC = output.withUnsafeBytes { rawBuf -> UInt32 in
             guard let base = rawBuf.bindMemory(to: Bytef.self).baseAddress else { return 0 }
-            let c = zlib.crc32(0, base, uInt(rawBuf.count))
+            var c: uLong = 0
+            var offset = 0
+            let maxChunk = 64 * 1024 * 1024
+            while offset < rawBuf.count {
+                let step = min(maxChunk, rawBuf.count - offset)
+                c = zlib.crc32(c, base.advanced(by: offset), uInt(step))
+                offset += step
+            }
             return UInt32(truncatingIfNeeded: c)
         }
 
@@ -206,10 +228,21 @@ public final class ZIPArchive: @unchecked Sendable {
                 // Empty compressed stream
                 return
             }
+            var inOffset = 0
+            let maxInChunk = 64 * 1024 * 1024
+            let initialChunk = min(maxInChunk, rawIn.count)
             stream.next_in = UnsafeMutablePointer<Bytef>(mutating: inBase)
-            stream.avail_in = uInt(rawIn.count)
+            stream.avail_in = uInt(initialChunk)
+            inOffset = initialChunk
 
             while true {
+                if stream.avail_in == 0 && inOffset < rawIn.count {
+                    let nextChunk = min(maxInChunk, rawIn.count - inOffset)
+                    stream.next_in = UnsafeMutablePointer<Bytef>(mutating: inBase.advanced(by: inOffset))
+                    stream.avail_in = uInt(nextChunk)
+                    inOffset += nextChunk
+                }
+
                 let status: Int32 = outBuffer.withUnsafeMutableBytes { rawOut in
                     let outPtr = rawOut.bindMemory(to: Bytef.self).baseAddress!
                     stream.next_out = outPtr
@@ -240,7 +273,7 @@ public final class ZIPArchive: @unchecked Sendable {
                 if status == Z_STREAM_END {
                     break
                 } else if status == Z_OK {
-                    if stream.avail_in == 0 && stream.avail_out > 0 {
+                    if stream.avail_in == 0 && inOffset >= rawIn.count && stream.avail_out > 0 {
                         throw DocumentError.corruptedArchive("Truncated deflate stream for '\(entryPath)'")
                     }
                 } else {
@@ -341,6 +374,7 @@ public final class ZIPArchive: @unchecked Sendable {
             }
 
             let versionMadeBy = cdData.readUInt16LE(at: cursor + 4)
+            let gpFlag = cdData.readUInt16LE(at: cursor + 8)
             let method = cdData.readUInt16LE(at: cursor + 10)
             let crc = cdData.readUInt32LE(at: cursor + 16)
             var compSize = UInt64(cdData.readUInt32LE(at: cursor + 20))
@@ -368,6 +402,10 @@ public final class ZIPArchive: @unchecked Sendable {
                 parseZIP64Extra(extraSlice, uncompressed: &uncompSize, compressed: &compSize, offset: &localOffset)
             }
 
+            if (gpFlag & 0x0001) != 0 {
+                throw DocumentError.drmProtected("Encrypted ZIP entry '\(rawName)'")
+            }
+
             // Reject symbolic links (Unix host OS 3 or OSX 19 with S_IFLNK 0o120000)
             let hostOS = versionMadeBy >> 8
             if hostOS == 3 || hostOS == 19 {
@@ -377,12 +415,18 @@ public final class ZIPArchive: @unchecked Sendable {
                 }
             }
 
-            let validatedPath = try validateAndNormalizeArchivePath(rawName)
             let isDir = rawName.hasSuffix("/")
+            let validatedPath = try validateAndNormalizeArchivePath(rawName)
 
             if !isDir {
+                guard !validatedPath.isEmpty else {
+                    throw DocumentError.corruptedArchive("Archive contains entry with empty normalized path")
+                }
                 guard uncompSize <= limits.maxUncompressedEntrySize else {
                     throw DocumentError.resourceLimitExceeded("Entry '\(validatedPath)' exceeds max size (\(uncompSize) bytes)")
+                }
+                guard compSize <= limits.maxCompressedEntrySize else {
+                    throw DocumentError.resourceLimitExceeded("Compressed entry '\(validatedPath)' exceeds max size (\(compSize) bytes)")
                 }
                 if uncompSize >= limits.ratioCheckMinUncompressedBytes {
                     let ratio = Double(uncompSize) / max(1.0, Double(compSize))
@@ -506,8 +550,12 @@ public final class ZIPArchive: @unchecked Sendable {
             var total = 0
             while total < count {
                 let n = Darwin.pread(fd, ptr.advanced(by: total), count - total, off_t(offset) + off_t(total))
-                if n <= 0 {
-                    return n == 0 ? total : -1
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return -1
+                }
+                if n == 0 {
+                    return total
                 }
                 total += n
             }

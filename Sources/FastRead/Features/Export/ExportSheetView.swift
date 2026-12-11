@@ -34,6 +34,7 @@ struct ExportSheetView: View {
     @State private var isExporting = false
     @State private var isCancelling = false
     @State private var exportProgress: Double = 0
+    @State private var previewTask: Task<Void, Never>?
     @State private var exportTask: Task<Void, Never>?
 
     enum BackgroundPreset: String, CaseIterable, Identifiable {
@@ -58,6 +59,11 @@ struct ExportSheetView: View {
         _rightPageIndex = State(initialValue: config.rightPageIndex)
 
         let prefs = AppPreferences.shared.data
+        if let savedFmt = ExportImageFormat(rawValue: prefs.lastExportFormat), savedFmt != .original {
+            _format = State(initialValue: savedFmt)
+        } else {
+            _format = State(initialValue: .png)
+        }
         _jpegQuality = State(initialValue: prefs.lastExportJPEGQuality)
         _pdfDPI = State(initialValue: prefs.lastExportPDFDPI)
         _gutterPixels = State(initialValue: prefs.lastExportGutter)
@@ -92,6 +98,7 @@ struct ExportSheetView: View {
                 .frame(width: 420)
                 Spacer()
                 Button("Close") {
+                    previewTask?.cancel()
                     exportTask?.cancel()
                     dismiss()
                 }
@@ -174,7 +181,7 @@ struct ExportSheetView: View {
             Divider()
 
             HStack {
-                if config.batchIndices.count > 1 {
+                if config.batchIndices.count > 1 && operation != .spread {
                     Button("Export \(config.batchIndices.count) Selected to Folder…") {
                         runBatchExport()
                     }
@@ -199,26 +206,29 @@ struct ExportSheetView: View {
             .padding()
         }
         .frame(width: 880, height: 600)
-        .onChange(of: operation) { _, _ in refreshPreview() }
-        .onChange(of: leftPageIndex) { _, _ in refreshPreview() }
-        .onChange(of: rightPageIndex) { _, _ in refreshPreview() }
-        .onChange(of: gutterPixels) { _, _ in refreshPreview() }
-        .onChange(of: scalingMode) { _, _ in refreshPreview() }
-        .onChange(of: alignment) { _, _ in refreshPreview() }
-        .onChange(of: backgroundChoice) { _, _ in refreshPreview() }
-        .onChange(of: leftCrop) { _, _ in refreshPreview() }
-        .onChange(of: rightCrop) { _, _ in refreshPreview() }
-        .onChange(of: pdfDPI) { _, _ in refreshPreview() }
+        .onChange(of: operation) { _, _ in
+            clampOperationAndFormat()
+            refreshPreview(debounced: false)
+        }
+        .onChange(of: leftPageIndex) { _, _ in
+            clampOperationAndFormat()
+            refreshPreview(debounced: false)
+        }
+        .onChange(of: rightPageIndex) { _, _ in refreshPreview(debounced: false) }
+        .onChange(of: gutterPixels) { _, _ in refreshPreview(debounced: true) }
+        .onChange(of: scalingMode) { _, _ in refreshPreview(debounced: false) }
+        .onChange(of: alignment) { _, _ in refreshPreview(debounced: false) }
+        .onChange(of: backgroundChoice) { _, _ in refreshPreview(debounced: false) }
+        .onChange(of: leftCrop) { _, _ in refreshPreview(debounced: true) }
+        .onChange(of: rightCrop) { _, _ in refreshPreview(debounced: true) }
+        .onChange(of: pdfDPI) { _, _ in refreshPreview(debounced: true) }
         .task {
-            if !availableOperations.contains(operation), let first = availableOperations.first {
-                operation = first
-            }
-            if operation == .original {
-                format = .original
-            } else if format == .original {
-                format = .png
-            }
-            refreshPreview()
+            clampOperationAndFormat()
+            refreshPreview(debounced: false)
+        }
+        .onDisappear {
+            previewTask?.cancel()
+            exportTask?.cancel()
         }
     }
 
@@ -370,42 +380,124 @@ struct ExportSheetView: View {
         )
     }
 
-    private func refreshPreview() {
-        previewImage = nil
-        Task {
+    private func clampOperationAndFormat() {
+        let ops = availableOperations
+        if !ops.contains(operation), let first = ops.first {
+            operation = first
+        }
+        if operation == .original {
+            if format != .original {
+                format = .original
+            }
+        } else if format == .original {
+            if let saved = ExportImageFormat(rawValue: AppPreferences.shared.data.lastExportFormat),
+               saved != .original {
+                format = saved
+            } else {
+                format = .png
+            }
+        }
+    }
+
+    private func configurePanelInitialDirectory(_ panel: NSSavePanel) {
+        let prefs = AppPreferences.shared.data
+        if let bookmark = prefs.lastExportDirectoryBookmark {
+            var isStale = false
+            if let restored = try? URL(
+                resolvingBookmarkData: bookmark,
+                options: [],
+                relativeTo: nil,
+                bookmarkDataIsStale: &isStale
+            ), FileManager.default.fileExists(atPath: restored.path) {
+                panel.directoryURL = restored
+                return
+            }
+        }
+        if let path = prefs.lastExportDirectoryPath,
+           FileManager.default.fileExists(atPath: path) {
+            panel.directoryURL = URL(fileURLWithPath: path, isDirectory: true)
+        }
+    }
+
+    private func persistExportPreferences(directoryURL: URL) {
+        var data = AppPreferences.shared.data
+        data.lastExportJPEGQuality = jpegQuality
+        data.lastExportPDFDPI = pdfDPI
+        data.lastExportGutter = gutterPixels
+        if format != .original {
+            data.lastExportFormat = format.rawValue
+        }
+        data.lastExportDirectoryPath = directoryURL.path
+        data.lastExportDirectoryBookmark = try? directoryURL.bookmarkData(
+            options: [],
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        )
+        AppPreferences.shared.data = data
+    }
+
+    private func refreshPreview(debounced: Bool) {
+        previewTask?.cancel()
+        statusMessage = nil
+        if !debounced {
+            previewImage = nil
+        }
+
+        let op = operation
+        let leftIdx = leftPageIndex
+        let rightIdx = rightPageIndex
+        let dpi = pdfDPI
+        let bg = backgroundChoice.rgba
+        let spreadOpts = currentSpreadOptions()
+
+        previewTask = Task {
+            if debounced {
+                try? await Task.sleep(for: .milliseconds(70))
+            }
+            guard !Task.isCancelled else { return }
+
             do {
-                switch operation {
+                switch op {
                 case .original:
-                    if let payload = try await session.originalExportPayload(forPage: leftPageIndex),
+                    if let payload = try await session.originalExportPayload(forPage: leftIdx),
+                       !Task.isCancelled,
                        let cg = try? ImageDecoder.decodeThumbnail(data: payload.data, maxPixelSize: 900) {
                         let dims = (try? ImageDecoder.readImageSize(data: payload.data)) ?? PixelDimensions(width: cg.width, height: cg.height)
+                        guard !Task.isCancelled else { return }
                         previewImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
                         outputSizeText = "\(dims.width) × \(dims.height) px (\(payload.fileExtension.uppercased()))"
                     }
                 case .renderedPage:
                     let cg = try await session.renderExportImage(
-                        forPage: leftPageIndex,
-                        pdfDPI: pdfDPI,
-                        backgroundColor: backgroundChoice.rgba
+                        forPage: leftIdx,
+                        pdfDPI: dpi,
+                        backgroundColor: bg
                     )
+                    guard !Task.isCancelled else { return }
                     previewImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
                     outputSizeText = "\(cg.width) × \(cg.height) px"
                 case .spread:
                     let leftCG = try await session.renderExportImage(
-                        forPage: leftPageIndex,
-                        pdfDPI: pdfDPI,
-                        backgroundColor: backgroundChoice.rgba
+                        forPage: leftIdx,
+                        pdfDPI: dpi,
+                        backgroundColor: bg
                     )
+                    guard !Task.isCancelled else { return }
                     let rightCG = try await session.renderExportImage(
-                        forPage: rightPageIndex,
-                        pdfDPI: pdfDPI,
-                        backgroundColor: backgroundChoice.rgba
+                        forPage: rightIdx,
+                        pdfDPI: dpi,
+                        backgroundColor: bg
                     )
-                    let comp = try SpreadCompositor.composite(left: leftCG, right: rightCG, options: currentSpreadOptions())
+                    guard !Task.isCancelled else { return }
+                    let comp = try SpreadCompositor.composite(left: leftCG, right: rightCG, options: spreadOpts)
+                    guard !Task.isCancelled else { return }
                     previewImage = NSImage(cgImage: comp, size: NSSize(width: comp.width, height: comp.height))
                     outputSizeText = "\(comp.width) × \(comp.height) px"
                 }
+            } catch is CancellationError {
+                return
             } catch {
+                guard !Task.isCancelled else { return }
                 statusMessage = error.localizedDescription
             }
         }
@@ -413,6 +505,7 @@ struct ExportSheetView: View {
 
     private func runSingleFileExport() {
         let panel = NSSavePanel()
+        configurePanelInitialDirectory(panel)
         Task {
             let suggestedName: String
             switch operation {
@@ -425,6 +518,9 @@ struct ExportSheetView: View {
                 )
             case .renderedPage:
                 let effectiveFormat = format == .original ? .png : format
+                if let utType = effectiveFormat.utType {
+                    panel.allowedContentTypes = [utType]
+                }
                 suggestedName = ExportNaming.singlePageFilename(
                     bookTitle: session.metadata.title,
                     oneBasedPage: leftPageIndex + 1,
@@ -432,6 +528,9 @@ struct ExportSheetView: View {
                 )
             case .spread:
                 let effectiveFormat = format == .original ? .png : format
+                if let utType = effectiveFormat.utType {
+                    panel.allowedContentTypes = [utType]
+                }
                 let lo = min(leftPageIndex, rightPageIndex) + 1
                 let hi = max(leftPageIndex, rightPageIndex) + 1
                 suggestedName = ExportNaming.spreadFilename(
@@ -500,9 +599,7 @@ struct ExportSheetView: View {
                             sourceDocumentURL: session.sourceURL
                         )
                     }
-                    AppPreferences.shared.data.lastExportJPEGQuality = jpegQuality
-                    AppPreferences.shared.data.lastExportPDFDPI = pdfDPI
-                    AppPreferences.shared.data.lastExportGutter = gutterPixels
+                    persistExportPreferences(directoryURL: destURL.deletingLastPathComponent())
                     statusMessage = "Saved to \(destURL.lastPathComponent)."
                 } catch is CancellationError {
                     statusMessage = "Export cancelled."
@@ -515,6 +612,7 @@ struct ExportSheetView: View {
 
     private func runBatchExport() {
         let panel = NSOpenPanel()
+        configurePanelInitialDirectory(panel)
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
@@ -590,6 +688,7 @@ struct ExportSheetView: View {
                         }
                     }
                 )
+                persistExportPreferences(directoryURL: dirURL)
                 statusMessage = "Batch export finished (\(indices.count) files)."
             } catch is CancellationError {
                 statusMessage = "Batch export cancelled."

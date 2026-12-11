@@ -9,6 +9,7 @@ public actor EPUBDocumentEngine {
     public let cache: ImageCache
 
     private var cachedIllustrations: [IllustrationItem]?
+    private var cachedIllustrationReferenceCount: Int?
     private var dimensionsCache: [Int: PixelDimensions] = [:]
 
     public init(url: URL, cache: ImageCache = ImageCache(), limits: ZIPSecurityLimits = .default) throws {
@@ -61,6 +62,18 @@ public actor EPUBDocumentEngine {
     /// True if every spine page in a fixed-layout EPUB is a pure single-image page.
     public nonisolated var allFixedPagesArePureImages: Bool {
         package.isFixedLayout && package.spine.allSatisfy { $0.directImageAssetPath != nil }
+    }
+
+    public func illustrationReferenceCount() -> Int {
+        if let cachedIllustrations {
+            return cachedIllustrations.count
+        }
+        if let cachedIllustrationReferenceCount {
+            return cachedIllustrationReferenceCount
+        }
+        let count = EPUBIllustrationExtractor.countIllustrationReferences(package: package, archive: archive)
+        cachedIllustrationReferenceCount = count
+        return count
     }
 
     public func illustrations(

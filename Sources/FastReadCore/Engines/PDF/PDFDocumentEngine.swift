@@ -160,9 +160,7 @@ public actor PDFDocumentEngine {
             let pageIdx = document.index(for: page)
             guard pageIdx != NSNotFound else { continue }
 
-            let pageText = page.string ?? ""
-            let matchText = selection.string ?? trimmed
-            let snippet = Self.buildSnippet(pageText: pageText, match: matchText)
+            let snippet = Self.extractSelectionSnippet(selection: selection, page: page, fallbackMatch: trimmed)
             results.append(
                 SearchResult(
                     title: "Page \(pageIdx + 1)",
@@ -243,6 +241,24 @@ public actor PDFDocumentEngine {
             )
         }
         return items
+    }
+
+    private static func extractSelectionSnippet(selection: PDFSelection, page: PDFPage, fallbackMatch: String) -> String {
+        if let extended = selection.copy() as? PDFSelection {
+            extended.extend(atStart: 35)
+            extended.extend(atEnd: 55)
+            if let rawText = extended.string {
+                let normalized = rawText
+                    .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !normalized.isEmpty {
+                    return normalized
+                }
+            }
+        }
+        let pageText = page.string ?? ""
+        let matchText = selection.string ?? fallbackMatch
+        return buildSnippet(pageText: pageText, match: matchText)
     }
 
     private static func buildSnippet(pageText: String, match: String) -> String {

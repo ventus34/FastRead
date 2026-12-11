@@ -84,7 +84,11 @@ public struct DocumentIdentity: Codable, Sendable, Equatable {
         fileSize == other.fileSize && contentFingerprint == other.contentFingerprint
     }
 
-    public static func compute(for url: URL, includeBookmark: Bool = false) throws -> DocumentIdentity {
+    public static func compute(
+        for url: URL,
+        includeBookmark: Bool = false,
+        preScannedFolderImages: [FolderAssetProvider.ScannedImage]? = nil
+    ) throws -> DocumentIdentity {
         let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
         let fm = FileManager.default
         var isDir: ObjCBool = false
@@ -99,7 +103,7 @@ public struct DocumentIdentity: Codable, Sendable, Equatable {
         let fingerprint: String
 
         if isDir.boolValue {
-            let scanned = try FolderAssetProvider.scanImages(in: resolved)
+            let scanned = try preScannedFolderImages ?? FolderAssetProvider.scanImages(in: resolved)
             var hasher = SHA256()
             var totalBytes: UInt64 = 0
             for item in scanned {
@@ -122,11 +126,15 @@ public struct DocumentIdentity: Codable, Sendable, Equatable {
 
         var bookmarkData: Data?
         if includeBookmark {
-            bookmarkData = try? resolved.bookmarkData(
+            bookmarkData = (try? url.bookmarkData(
                 options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
                 includingResourceValuesForKeys: nil,
                 relativeTo: nil
-            )
+            )) ?? (try? resolved.bookmarkData(
+                options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            ))
         }
 
         return DocumentIdentity(

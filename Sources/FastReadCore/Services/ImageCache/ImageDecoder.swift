@@ -44,36 +44,38 @@ public enum ImageDecoder {
     }
 
     public static func decodeImage(data: Data) throws -> CGImage {
-        let dims = try readImageSize(data: data)
-        try validateDimensions(width: dims.width, height: dims.height)
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let rawW = props[kCGImagePropertyPixelWidth] as? Int,
+              let rawH = props[kCGImagePropertyPixelHeight] as? Int,
+              rawW > 0, rawH > 0 else {
+            throw DocumentError.invalidImage("Unable to inspect image dimensions")
+        }
 
-        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
-            throw DocumentError.invalidImage("Unable to create image source")
+        let orientation = (props[kCGImagePropertyOrientation] as? Int) ?? 1
+        let swapped = orientation >= 5 && orientation <= 8
+        let width = swapped ? rawH : rawW
+        let height = swapped ? rawW : rawH
+        try validateDimensions(width: width, height: height)
+
+        if orientation == 1,
+           let directImage = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) {
+            return directImage
         }
 
         let options: [CFString: Any] = [
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: max(dims.width, dims.height)
+            kCGImageSourceThumbnailMaxPixelSize: max(width, height)
         ]
 
-        if let oriented = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
-           oriented.width == dims.width && oriented.height == dims.height {
+        if let oriented = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
             return oriented
         }
 
         guard let rawImage = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else {
             throw DocumentError.invalidImage("Unable to decode image pixels")
-        }
-
-        // Apply EXIF orientation if needed
-        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-        let orientation = (props?[kCGImagePropertyOrientation] as? Int) ?? 1
-        if orientation != 1 {
-            if let oriented = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
-                return oriented
-            }
         }
         return rawImage
     }

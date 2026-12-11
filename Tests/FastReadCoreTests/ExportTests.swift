@@ -110,6 +110,9 @@ struct ExportTests {
         #expect(ExportNaming.singlePageFilename(bookTitle: "My Book: Vol 1", oneBasedPage: 42, fileExtension: "jpg") == "My_Book__Vol_1_p0042.jpg")
         #expect(ExportNaming.spreadFilename(bookTitle: "Book Name", logicalFirstOneBased: 42, logicalSecondOneBased: 43, fileExtension: "png") == "Book_Name_p0042-0043.png")
         #expect(ExportNaming.illustrationFilename(bookTitle: "Book Name", oneBasedIndex: 7, fileExtension: "png") == "Book_Name_illustration_007.png")
+        let sanitizedDotNewline = ExportNaming.singlePageFilename(bookTitle: "..hack//SIGN\nVol 1", oneBasedPage: 1, fileExtension: "png")
+        #expect(!sanitizedDotNewline.hasPrefix("."))
+        #expect(!sanitizedDotNewline.contains("\n"))
     }
 
     @Test("Batch export supports cancellation")

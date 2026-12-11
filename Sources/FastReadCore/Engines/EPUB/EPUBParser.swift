@@ -49,8 +49,9 @@ public enum EPUBParser {
         var spine: [EPUBSpineItem] = []
         spine.reserveCapacity(opfParsed.spineRefs.count)
 
-        for (idx, ref) in opfParsed.spineRefs.enumerated() {
+        for ref in opfParsed.spineRefs {
             guard let manifestItem = opfParsed.manifestByID[ref.idref] else { continue }
+            let spineIndex = spine.count
             let itemLayout: EPUBLayoutMode
             if ref.properties.contains("rendition:layout-pre-paginated") {
                 itemLayout = .prePaginated
@@ -88,7 +89,7 @@ public enum EPUBParser {
 
             spine.append(
                 EPUBSpineItem(
-                    index: idx,
+                    index: spineIndex,
                     idref: ref.idref,
                     href: manifestItem.href,
                     mediaType: manifestItem.mediaType,
@@ -449,8 +450,9 @@ private final class EPUB3NavDelegate: NSObject, XMLParserDelegate {
     }
 
     private var liStack: [PendingLI] = []
-    private var capturingAnchorText = false
-    private var anchorBuffer = ""
+    private var anchorDepth = 0
+    private var headingSpanDepth = 0
+    private var textBuffer = ""
     private var counter = 0
     var tocItems: [TOCItem] = []
 
@@ -481,19 +483,27 @@ private final class EPUB3NavDelegate: NSObject, XMLParserDelegate {
 
         if local == "li" {
             liStack.append(PendingLI())
+        } else if anchorDepth > 0 {
+            if local == "a" {
+                anchorDepth += 1
+            }
+        } else if headingSpanDepth > 0 {
+            if local == "span" {
+                headingSpanDepth += 1
+            }
         } else if local == "a", let current = liStack.last, current.href == nil {
             current.href = attributeDict["href"]
-            capturingAnchorText = true
-            anchorBuffer = ""
-        } else if local == "span", let current = liStack.last, current.title.isEmpty {
-            capturingAnchorText = true
-            anchorBuffer = ""
+            anchorDepth = 1
+            textBuffer = ""
+        } else if local == "span", let current = liStack.last, current.href == nil, current.title.isEmpty {
+            headingSpanDepth = 1
+            textBuffer = ""
         }
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
-        if capturingAnchorText {
-            anchorBuffer.append(string)
+        if anchorDepth > 0 || headingSpanDepth > 0 {
+            textBuffer.append(string)
         }
     }
 
@@ -511,13 +521,28 @@ private final class EPUB3NavDelegate: NSObject, XMLParserDelegate {
         }
         guard inTOCNav else { return }
 
-        if (local == "a" || local == "span"), capturingAnchorText {
-            let text = anchorBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty, let current = liStack.last, current.title.isEmpty {
-                current.title = text
+        if local == "a", anchorDepth > 0 {
+            anchorDepth -= 1
+            if anchorDepth == 0 {
+                let text = textBuffer
+                    .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty, let current = liStack.last {
+                    current.title = text
+                }
+                textBuffer = ""
             }
-            capturingAnchorText = false
-            anchorBuffer = ""
+        } else if local == "span", headingSpanDepth > 0 {
+            headingSpanDepth -= 1
+            if headingSpanDepth == 0 {
+                let text = textBuffer
+                    .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty, let current = liStack.last, current.title.isEmpty {
+                    current.title = text
+                }
+                textBuffer = ""
+            }
         } else if local == "li", let finished = liStack.popLast() {
             counter += 1
             let resolvedHref: String
@@ -525,7 +550,12 @@ private final class EPUB3NavDelegate: NSObject, XMLParserDelegate {
             if let raw = finished.href {
                 let parts = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
                 let relPath = String(parts[0])
-                anchor = parts.count > 1 ? String(parts[1]) : nil
+                if parts.count > 1 {
+                    let rawAnchor = String(parts[1])
+                    anchor = rawAnchor.removingPercentEncoding ?? rawAnchor
+                } else {
+                    anchor = nil
+                }
                 resolvedHref = relPath.isEmpty
                     ? navPath
                     : (EPUBSanitizer.resolvePath(relPath, relativeTo: navPath) ?? navPath)
@@ -622,7 +652,13 @@ private final class EPUB2NCXDelegate: NSObject, XMLParserDelegate {
             let raw = finished.src ?? ""
             let parts = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
             let rel = String(parts[0])
-            let anchor = parts.count > 1 ? String(parts[1]) : nil
+            let anchor: String?
+            if parts.count > 1 {
+                let rawAnchor = String(parts[1])
+                anchor = rawAnchor.removingPercentEncoding ?? rawAnchor
+            } else {
+                anchor = nil
+            }
             let resolvedHref = EPUBSanitizer.resolvePath(rel, relativeTo: ncxPath) ?? rel
 
             let item = TOCItem(

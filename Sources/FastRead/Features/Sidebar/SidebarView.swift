@@ -17,6 +17,8 @@ struct SidebarView: View {
 
     @State private var selectedTab: SidebarTab = .thumbnails
     @State private var thumbnails: [Int: NSImage] = [:]
+    @State private var inFlightThumbnails: Set<Int> = []
+    @State private var visibleThumbnailIndices: Set<Int> = []
 
     var availableTabs: [SidebarTab] {
         var tabs: [SidebarTab] = []
@@ -138,6 +140,14 @@ struct SidebarView: View {
                                             lineWidth: isSelected ? 2.5 : 1.5
                                         )
                                 )
+                                .onAppear {
+                                    visibleThumbnailIndices.insert(idx)
+                                    loadThumbnail(for: idx)
+                                }
+                                .onDisappear {
+                                    visibleThumbnailIndices.remove(idx)
+                                    pruneOffscreenThumbnailsIfNeeded()
+                                }
 
                                 Text("Page \(idx + 1)")
                                     .font(.caption2.monospacedDigit())
@@ -219,9 +229,22 @@ struct SidebarView: View {
         }
     }
 
+    private func pruneOffscreenThumbnailsIfNeeded() {
+        let maxViewResidentThumbnails = 120
+        guard thumbnails.count > maxViewResidentThumbnails else { return }
+        for key in Array(thumbnails.keys) where !visibleThumbnailIndices.contains(key) {
+            thumbnails.removeValue(forKey: key)
+            if thumbnails.count <= maxViewResidentThumbnails / 2 {
+                break
+            }
+        }
+    }
+
     private func loadThumbnail(for index: Int) {
-        guard thumbnails[index] == nil else { return }
+        guard thumbnails[index] == nil, !inFlightThumbnails.contains(index) else { return }
+        inFlightThumbnails.insert(index)
         Task {
+            defer { inFlightThumbnails.remove(index) }
             let cg: CGImage?
             switch session.engine {
             case .image(let img):
@@ -233,6 +256,7 @@ struct SidebarView: View {
             }
             if let cg {
                 thumbnails[index] = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                pruneOffscreenThumbnailsIfNeeded()
             }
         }
     }

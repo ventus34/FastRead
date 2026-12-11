@@ -290,14 +290,22 @@ struct EPUBWebReaderView: NSViewRepresentable {
                 var path = url.path
                 if path.hasPrefix("/") { path = String(path.dropFirst()) }
                 let decodedPath = path.removingPercentEncoding ?? path
-                if let spineIdx = epubEngine.spineIndex(forHref: decodedPath),
-                   spineIdx != loadedSpineIndex {
-                    loadedSpineIndex = spineIdx
-                    session.currentEPUBSpineIndex = spineIdx
-                    session.currentPageIndex = spineIdx
-                    session.currentEPUBAnchor = url.fragment
-                    session.currentEPUBTextOffset = nil
-                    session.currentEPUBProgression = 0
+                let decodedFragment = url.fragment.map { $0.removingPercentEncoding ?? $0 }
+                if let spineIdx = epubEngine.spineIndex(forHref: decodedPath) {
+                    if spineIdx != loadedSpineIndex {
+                        loadedSpineIndex = spineIdx
+                        session.currentEPUBSpineIndex = spineIdx
+                        session.currentPageIndex = spineIdx
+                        session.currentEPUBAnchor = decodedFragment
+                        session.currentEPUBTextOffset = nil
+                        session.currentEPUBProgression = 0
+                    } else if let decodedFragment, !decodedFragment.isEmpty,
+                              isDocumentReady, session.metadata.format == .epubReflowable {
+                        session.currentEPUBAnchor = decodedFragment
+                        scrollLoadedDocumentToCurrentPosition()
+                        decisionHandler(.cancel)
+                        return
+                    }
                 }
                 decisionHandler(.allow)
                 return
@@ -544,7 +552,22 @@ struct EPUBWebReaderView: NSViewRepresentable {
               function scrollToTarget(anchor, targetOffset, targetProg) {
                 if (anchor) {
                   var el = document.getElementById(anchor);
-                  if (el) { el.scrollIntoView(); reportPosition(); return; }
+                  if (!el && typeof CSS !== 'undefined' && CSS.escape) {
+                    el = document.querySelector('[name="' + CSS.escape(anchor) + '"]');
+                  }
+                  if (el) {
+                    if (window.__fastreadIsContinuous) {
+                      el.scrollIntoView();
+                    } else {
+                      var pageW = Math.max(1, window.innerWidth);
+                      var rect = el.getBoundingClientRect();
+                      var absLeft = window.scrollX + rect.left;
+                      var pageIdx = Math.max(0, Math.floor(absLeft / pageW));
+                      window.scrollTo(pageIdx * pageW, 0);
+                    }
+                    reportPosition();
+                    return;
+                  }
                 }
                 if (targetOffset >= 0 && scrollToTextOffset(targetOffset)) {
                   reportPosition();
@@ -582,6 +605,18 @@ struct EPUBWebReaderView: NSViewRepresentable {
                     scrollToTextOffset(off);
                     reportPosition();
                   }, 60);
+                });
+                window.addEventListener('click', function(ev) {
+                  if (window.__fastreadIsContinuous) return;
+                  var target = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
+                  if (!target) return;
+                  var rawHref = target.getAttribute('href') || '';
+                  if (rawHref.charAt(0) === '#' && rawHref.length > 1) {
+                    ev.preventDefault();
+                    var frag = rawHref.slice(1);
+                    try { frag = decodeURIComponent(frag); } catch (e) {}
+                    scrollToTarget(frag, -1, 0);
+                  }
                 });
                 window.addEventListener('keydown', function(ev) {
                   if (window.__fastreadIsContinuous) return;

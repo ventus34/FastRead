@@ -153,6 +153,7 @@ struct EPUBEngineTests {
         let store = ReadingStateStore(fileURL: dir.appendingPathComponent("state.json"))
         let loaded = try await DocumentLoader.open(url: epubURL)
         #expect(loaded.capabilities.supportsDoublePage == false)
+        #expect(loaded.capabilities.supportsContinuous == false)
         #expect(loaded.capabilities.supportsOriginalExport == true)
 
         // Even if a saved state had doublePage, ReaderSession must clamp to singlePage
@@ -220,5 +221,100 @@ struct EPUBEngineTests {
         session.applyLocator(.epub(resourceHref: "OEBPS/text/ch2.xhtml", anchor: "p2", textOffset: 42, progression: 0.5))
         #expect(session.navigationRequestID != navBefore)
         #expect(session.currentEPUBTextOffset == 42)
+
+        // When WebView step handler returns false (e.g. before load), previousPage() jumps to end of previous chapter
+        session.epubWebStepHandler = { _ in false }
+        session.previousPage()
+        #expect(session.currentEPUBSpineIndex == 0)
+        #expect(session.currentEPUBProgression == 1.0)
+    }
+
+    @Test("EPUBSanitizer preserves prose with 'one = 5', keeps XHTML valid with multiple on* handlers, and blocks entity-encoded javascript URLs")
+    func sanitizerPreservesProseAndValidXHTML() {
+        let xhtml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml">
+        <body onload="init()" onmouseover="evil()">
+          <p>In formula one = 5 and only = "true", once = 1 &amp; 2 &lt; 5.</p>
+          <img/onload="pwn()" src="../images/hero.jpg" alt="hero"/>
+          <a href="&#106;av&#x09;ascript:alert(1)" onclick="bad1()" onfocus="bad2()">Link</a>
+        </body>
+        </html>
+        """
+
+        let clean = EPUBSanitizer.sanitizeHTML(xhtml)
+        #expect(clean.contains("In formula one = 5 and only = \"true\", once = 1 &amp; 2 &lt; 5."))
+        #expect(!clean.contains("onload"))
+        #expect(!clean.contains("onmouseover"))
+        #expect(!clean.contains("onclick"))
+        #expect(!clean.contains("onfocus"))
+        #expect(!clean.contains("javascript:"))
+        #expect(clean.contains("href=\"#\""))
+
+        // Strict XMLParser must accept the sanitized XHTML without duplicate-attribute errors
+        let parser = XMLParser(data: Data(clean.utf8))
+        parser.shouldResolveExternalEntities = false
+        #expect(parser.parse() == true)
+    }
+
+    @Test("EPUB 3 Nav TOC preserves nested span titles, decodes anchors, and spine indices stay dense when dangling idref is skipped")
+    func epub3NestedNavSpanAndDenseSpineIndices() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "EPUBNavSpine")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let containerXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+          <rootfiles>
+            <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+          </rootfiles>
+        </container>
+        """
+        let opfXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+          <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Nav Test</dc:title></metadata>
+          <manifest>
+            <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+            <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+            <item id="ch2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+          </manifest>
+          <spine>
+            <itemref idref="missing-item"/>
+            <itemref idref="ch1"/>
+            <itemref idref="ch2"/>
+          </spine>
+        </package>
+        """
+        let navXHTML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+        <body>
+          <nav epub:type="toc">
+            <ol>
+              <li><a href="ch1.xhtml#sec%201"><span class="num">1.</span> Introduction</a></li>
+              <li><a href="ch2.xhtml">Chapter <span>Two</span></a></li>
+            </ol>
+          </nav>
+        </body>
+        </html>
+        """
+        let pageHTML = "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>Body</p></body></html>"
+        let epubURL = dir.appendingPathComponent("nav_spine.epub")
+        try TestFixtures.buildZIP(items: [
+            .init(path: "META-INF/container.xml", data: Data(containerXML.utf8)),
+            .init(path: "OEBPS/content.opf", data: Data(opfXML.utf8)),
+            .init(path: "OEBPS/nav.xhtml", data: Data(navXHTML.utf8)),
+            .init(path: "OEBPS/ch1.xhtml", data: Data(pageHTML.utf8)),
+            .init(path: "OEBPS/ch2.xhtml", data: Data(pageHTML.utf8))
+        ], to: epubURL)
+
+        let engine = try EPUBDocumentEngine(url: epubURL)
+        let pkg = await engine.package
+        #expect(pkg.spine.map(\.index) == [0, 1])
+        try #require(engine.toc.count == 2)
+        #expect(engine.toc[0].title == "1. Introduction")
+        #expect(engine.toc[1].title == "Chapter Two")
+        #expect(engine.toc[0].locator == .epub(resourceHref: "OEBPS/ch1.xhtml", anchor: "sec 1", textOffset: nil, progression: nil))
     }
 }

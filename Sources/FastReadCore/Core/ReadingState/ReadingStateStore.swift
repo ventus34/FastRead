@@ -92,6 +92,7 @@ private struct ReadingStateDatabase: Codable, Sendable {
 
 public actor ReadingStateStore {
     public static let shared = ReadingStateStore()
+    public static let didChangeNotification = Notification.Name("com.fastread.readingStateDidChange")
 
     private let fileURL: URL
     private let maxRecentCount: Int
@@ -146,6 +147,14 @@ public actor ReadingStateStore {
         loadDatabase().recentDocuments
     }
 
+    public func savedSecurityScopedBookmark(forCanonicalPath canonicalPath: String) -> Data? {
+        let db = loadDatabase()
+        if let docBookmark = db.documents[canonicalPath]?.securityScopedBookmark {
+            return docBookmark
+        }
+        return db.recentDocuments.first(where: { $0.canonicalPath == canonicalPath })?.securityScopedBookmark
+    }
+
     public func clearRecentDocuments() throws {
         var db = loadDatabase()
         db.recentDocuments = []
@@ -187,5 +196,8 @@ public actor ReadingStateStore {
         let data = try encoder.encode(db)
         try data.write(to: fileURL, options: .atomic)
         cache = db
+        Task { @MainActor in
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
+        }
     }
 }

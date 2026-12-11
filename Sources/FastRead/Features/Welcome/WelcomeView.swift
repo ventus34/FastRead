@@ -130,6 +130,16 @@ struct WelcomeView: View {
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDrop(providers)
         }
+        .onReceive(NotificationCenter.default.publisher(for: ReadingStateStore.didChangeNotification)) { _ in
+            Task {
+                recentDocs = await ReadingStateStore.shared.recentDocuments()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task {
+                recentDocs = await ReadingStateStore.shared.recentDocuments()
+            }
+        }
         .task {
             recentDocs = await ReadingStateStore.shared.recentDocuments()
         }

@@ -108,4 +108,37 @@ struct PDFEngineTests {
             #expect(px.r > 200 && px.g < 60 && px.b < 60)
         }
     }
+
+    @Test("PDF search produces distinct snippets for multiple occurrences on the same page")
+    @MainActor
+    func pdfSearchDistinctSnippetsPerOccurrence() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "PDFMultiHit")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pdfData = NSMutableData()
+        var mediaBox = CGRect(x: 0, y: 0, width: 612, height: 792)
+        let consumer = CGDataConsumer(data: pdfData)!
+        let ctx = CGContext(consumer: consumer, mediaBox: &mediaBox, nil)!
+        ctx.beginPDFPage(nil)
+        let text = "First marker Needle appears near the opening sentence. "
+            + String(repeating: "Filler words separating paragraphs cleanly. ", count: 4)
+            + "Second marker Needle appears beside unique closing context."
+        let attr = NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: 12)])
+        let framesetter = CTFramesetterCreateWithAttributedString(attr)
+        let path = CGPath(rect: CGRect(x: 50, y: 50, width: 500, height: 700), transform: nil)
+        let frame = CTFramesetterCreateFrame(framesetter, CFRangeMake(0, attr.length), path, nil)
+        CTFrameDraw(frame, ctx)
+        ctx.endPDFPage()
+        ctx.closePDF()
+
+        let url = dir.appendingPathComponent("multi.pdf")
+        try (pdfData as Data).write(to: url)
+
+        let engine = try PDFDocumentEngine(url: url)
+        let hits = await engine.search(query: "Needle")
+        try #require(hits.count == 2)
+        #expect(hits[0].snippet != hits[1].snippet)
+        #expect(hits[0].snippet.contains("opening"))
+        #expect(hits[1].snippet.contains("closing"))
+    }
 }

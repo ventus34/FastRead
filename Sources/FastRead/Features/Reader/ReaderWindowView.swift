@@ -41,6 +41,39 @@ struct ReaderWindowContainer: View {
     }
 }
 
+@MainActor
+private final class ReaderWindowBox {
+    weak var window: NSWindow?
+    var isPresentingOverlay: Bool = false
+}
+
+private struct HostingWindowFinder: NSViewRepresentable {
+    let windowBox: ReaderWindowBox
+
+    func makeNSView(context: Context) -> WindowTrackingNSView {
+        let view = WindowTrackingNSView()
+        view.onWindowChange = { [weak windowBox] win in
+            windowBox?.window = win
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: WindowTrackingNSView, context: Context) {
+        if windowBox.window !== nsView.window {
+            windowBox.window = nsView.window
+        }
+    }
+
+    final class WindowTrackingNSView: NSView {
+        var onWindowChange: ((NSWindow?) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onWindowChange?(window)
+        }
+    }
+}
+
 struct ReaderWindowView: View {
     @Bindable var session: ReaderSession
     @Environment(\.openWindow) private var openWindow
@@ -54,6 +87,8 @@ struct ReaderWindowView: View {
     @State private var showIllustrationsSheet = false
     @State private var exportSheetConfig: ExportSheetLaunchConfig?
     @State private var keyMonitor: Any?
+    @State private var searchTask: Task<Void, Never>?
+    @State private var windowBox = ReaderWindowBox()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -101,6 +136,7 @@ struct ReaderWindowView: View {
                 bottomNavigationBar
             }
         }
+        .background(HostingWindowFinder(windowBox: windowBox).frame(width: 0, height: 0))
         .navigationTitle("FastRead — \(session.metadata.title)")
         .toolbar {
             if showChrome {
@@ -136,8 +172,19 @@ struct ReaderWindowView: View {
         } message: {
             Text(session.errorBannerMessage ?? "")
         }
-        .onAppear { installKeyMonitor() }
+        .onChange(of: showJumpPopover) { _, _ in syncOverlayFlag() }
+        .onChange(of: showTypographyPopover) { _, _ in syncOverlayFlag() }
+        .onChange(of: showIllustrationsSheet) { _, _ in syncOverlayFlag() }
+        .onChange(of: exportSheetConfig?.id) { _, _ in syncOverlayFlag() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            Task { await session.persistNow() }
+        }
+        .onAppear {
+            syncOverlayFlag()
+            installKeyMonitor()
+        }
         .onDisappear {
+            searchTask?.cancel()
             removeKeyMonitor()
             Task { await session.persistNow() }
         }
@@ -359,7 +406,7 @@ struct ReaderWindowView: View {
             TextField("Find in book…", text: $session.searchQuery)
                 .textFieldStyle(.plain)
                 .onSubmit {
-                    Task { await session.performSearch(session.searchQuery) }
+                    triggerSearch()
                 }
 
             if session.isSearching {
@@ -380,7 +427,7 @@ struct ReaderWindowView: View {
             }
 
             Button("Search") {
-                Task { await session.performSearch(session.searchQuery) }
+                triggerSearch()
             }
             .controlSize(.small)
 
@@ -398,6 +445,21 @@ struct ReaderWindowView: View {
     }
 
     // MARK: - Actions & Shortcuts
+
+    private func syncOverlayFlag() {
+        windowBox.isPresentingOverlay = showJumpPopover
+            || showTypographyPopover
+            || showIllustrationsSheet
+            || (exportSheetConfig != nil)
+    }
+
+    private func triggerSearch() {
+        searchTask?.cancel()
+        let query = session.searchQuery
+        searchTask = Task {
+            await session.performSearch(query)
+        }
+    }
 
     private func submitJumpToPage() {
         if let num = Int(jumpPageInput.trimmingCharacters(in: .whitespacesAndNewlines)), num >= 1 {
@@ -497,15 +559,18 @@ struct ReaderWindowView: View {
     }
 
     private func installKeyMonitor() {
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak session] event in
-            guard let session else { return event }
-            // Only intercept when this window is key and user is NOT typing in a text field or WebView input
-            guard let window = NSApp.keyWindow,
-                  window.title.contains(session.metadata.title) else {
+        let box = windowBox
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak session, weak box] event in
+            guard let session, let box, let hostWindow = box.window else { return event }
+            // Strictly match this specific NSWindow instance and ignore events when sheets, popovers, or text inputs are active
+            guard event.window === hostWindow,
+                  NSApp.keyWindow === hostWindow,
+                  hostWindow.attachedSheet == nil,
+                  !box.isPresentingOverlay else {
                 return event
             }
-            if let responder = window.firstResponder,
-               responder is NSTextView || responder is NSTextField {
+            if let responder = hostWindow.firstResponder,
+               responder is NSText || responder is NSTextField {
                 return event
             }
             let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
