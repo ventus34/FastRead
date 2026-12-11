@@ -16,24 +16,24 @@ public enum EPUBSanitizer {
     """
 
     public static func resolvePath(_ relativeRef: String, relativeTo baseArchivePath: String) -> String? {
-        let strippedFragment = relativeRef.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? relativeRef
+        let trimmed = relativeRef.trimmingCharacters(in: .whitespacesAndNewlines)
+        let strippedFragment = trimmed.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? trimmed
         let strippedQuery = strippedFragment.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? strippedFragment
         let decoded = strippedQuery.removingPercentEncoding ?? strippedQuery
-        let trimmed = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+        guard !decoded.isEmpty else { return nil }
 
         // Block any external scheme or protocol-relative URL
-        let lower = trimmed.lowercased()
+        let lower = decoded.lowercased()
         if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("//") || lower.hasPrefix("data:") || lower.hasPrefix("javascript:") || lower.hasPrefix("file:") {
             return nil
         }
 
-        if trimmed.hasPrefix("/") {
-            return ZIPArchive.normalizeLookupPath(String(trimmed.dropFirst()))
+        if decoded.hasPrefix("/") {
+            return ZIPArchive.normalizeLookupPath(String(decoded.dropFirst()))
         }
 
         let baseDir = (baseArchivePath as NSString).deletingLastPathComponent
-        let combined = baseDir.isEmpty ? trimmed : "\(baseDir)/\(trimmed)"
+        let combined = baseDir.isEmpty ? decoded : "\(baseDir)/\(decoded)"
         var stack: [String] = []
         for part in combined.split(separator: "/", omittingEmptySubsequences: true) {
             let s = String(part)
@@ -324,8 +324,9 @@ public enum EPUBSanitizer {
     /// Extracts visible plain text from XHTML/HTML for search indexing.
     public static func extractPlainText(fromHTML html: String) -> String {
         var text = html
-        text = text.replacingOccurrences(of: "(?is)<(script|style|head)\\b[^>]*>.*?</\\1\\s*>", with: " ", options: .regularExpression)
-        text = text.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+        text = text.replacingOccurrences(of: "(?s)<!--.*?-->", with: " ", options: .regularExpression)
+        text = text.replacingOccurrences(of: "(?is)<(script|style|head|template|title)\\b[^>]*>.*?</\\1\\s*>", with: " ", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"<(?:[^>"']|"[^"]*"|'[^']*')+>"#, with: " ", options: .regularExpression)
         text = decodeBasicEntities(text)
         text = text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
         return text.trimmingCharacters(in: .whitespacesAndNewlines)

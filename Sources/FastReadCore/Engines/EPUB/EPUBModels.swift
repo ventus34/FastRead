@@ -1,5 +1,34 @@
 import Foundation
 
+public enum EPUBResourceURL {
+    public static let scheme = "fastread"
+
+    public static func make(archivePath: String) -> URL? {
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = "book"
+        components.path = "/" + archivePath
+        return components.url
+    }
+
+    public static func resolve(_ url: URL) -> (archivePath: String, fragment: String?)? {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme == scheme, components.host == "book",
+              components.path.hasPrefix("/"), components.path.count > 1 else { return nil }
+        return (String(components.path.dropFirst()), components.fragment)
+    }
+}
+
+public struct EPUBSearchMatch: Encodable, Sendable, Equatable {
+    public let text: String
+    public let occurrence: Int
+
+    public init(text: String, occurrence: Int) {
+        self.text = text
+        self.occurrence = occurrence
+    }
+}
+
 public enum EPUBLayoutMode: String, Codable, Sendable {
     case reflowable
     case prePaginated

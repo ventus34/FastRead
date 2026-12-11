@@ -149,7 +149,7 @@ public actor PDFDocumentEngine {
 
     public func search(query: String, maxResults: Int = 200) -> [SearchResult] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [] }
+        guard !trimmed.isEmpty, maxResults > 0 else { return [] }
 
         let selections = document.findString(trimmed, withOptions: [.caseInsensitive])
         var results: [SearchResult] = []
@@ -161,16 +161,36 @@ public actor PDFDocumentEngine {
             guard pageIdx != NSNotFound else { continue }
 
             let snippet = Self.extractSelectionSnippet(selection: selection, page: page, fallbackMatch: trimmed)
+            let rects = Self.highlightRects(for: selection, on: page)
             results.append(
                 SearchResult(
                     title: "Page \(pageIdx + 1)",
                     snippet: snippet,
-                    locator: .pdf(pageIndex: pageIdx, verticalFraction: nil)
+                    locator: .pdf(pageIndex: pageIdx, verticalFraction: rects.first.map { Double($0.midY) }),
+                    pdfHighlightRects: rects
                 )
             )
             if results.count >= maxResults { break }
         }
         return results
+    }
+
+    private static func highlightRects(for selection: PDFSelection, on page: PDFPage) -> [CGRect] {
+        let transform = page.transform(for: .cropBox)
+        let cropBox = page.bounds(for: .cropBox).applying(transform)
+        guard cropBox.width > 0, cropBox.height > 0 else { return [] }
+
+        let lines = selection.selectionsByLine()
+        return (lines.isEmpty ? [selection] : lines).compactMap { line in
+            let bounds = line.bounds(for: page).applying(transform).intersection(cropBox)
+            guard !bounds.isEmpty else { return nil }
+            return CGRect(
+                x: (bounds.minX - cropBox.minX) / cropBox.width,
+                y: (cropBox.maxY - bounds.maxY) / cropBox.height,
+                width: bounds.width / cropBox.width,
+                height: bounds.height / cropBox.height
+            )
+        }
     }
 
     // MARK: - CoreGraphics Drawing

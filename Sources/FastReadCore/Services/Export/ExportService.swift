@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -78,6 +79,83 @@ public enum ExportService {
         )
         try Task.checkCancellation()
         try data.write(to: destinationURL, options: .atomic)
+    }
+
+    /// Commits a complete batch item to the first available name without replacing an existing file.
+    public static func exportNewFile(
+        _ data: Data,
+        named filename: String,
+        in directory: URL,
+        sourceDocumentURL: URL? = nil
+    ) throws -> URL {
+        try Task.checkCancellation()
+        guard !filename.isEmpty, filename != ".", filename != "..",
+              !filename.contains("/"), !filename.contains("\0") else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+        try validateDestination(directory, sourceDocumentURL: sourceDocumentURL)
+        let fm = FileManager.default
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        let staging = directory.appendingPathComponent(".fastread-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: staging) }
+        let stagedFile = staging.appendingPathComponent("export")
+        try data.write(to: stagedFile)
+
+        var suffix = 0
+        while true {
+            try Task.checkCancellation()
+            let destination = ExportNaming.fileURL(in: directory, filename: filename, suffix: suffix)
+            if !fm.fileExists(atPath: destination.path) {
+                try validateDestination(destination, sourceDocumentURL: sourceDocumentURL)
+                if try publishNewFile(stagedFile, to: destination, contents: data) { return destination }
+            }
+            suffix += 1
+        }
+    }
+
+    private static func publishNewFile(_ stagedFile: URL, to destination: URL, contents: Data) throws -> Bool {
+        let error = try stagedFile.withUnsafeFileSystemRepresentation { source in
+            try destination.withUnsafeFileSystemRepresentation { target in
+                guard let source, let target else { throw CocoaError(.fileWriteInvalidFileName) }
+                return renamex_np(source, target, UInt32(RENAME_EXCL)) == 0 ? 0 : errno
+            }
+        }
+        switch error {
+        case 0:
+            return true
+        case EEXIST:
+            return false
+        case ENOTSUP, EINVAL:
+            // Some external volumes cannot publish a staged file with an exclusive rename.
+            return try writeExclusive(contents, to: destination)
+        default:
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(error),
+                          userInfo: [NSFilePathErrorKey: destination.path])
+        }
+    }
+
+    private static func writeExclusive(_ data: Data, to destination: URL) throws -> Bool {
+        let descriptor = try destination.withUnsafeFileSystemRepresentation { path in
+            guard let path else { throw CocoaError(.fileWriteInvalidFileName) }
+            let descriptor = Darwin.open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o666)
+            if descriptor < 0, errno != EEXIST {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno),
+                              userInfo: [NSFilePathErrorKey: destination.path])
+            }
+            return descriptor
+        }
+        guard descriptor >= 0 else { return false }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        do {
+            try handle.write(contentsOf: data)
+            try handle.close()
+            return true
+        } catch {
+            try? handle.close()
+            try? FileManager.default.removeItem(at: destination)
+            throw error
+        }
     }
 
     /// Encodes a `CGImage` to PNG, JPEG, or TIFF in sRGB color space.

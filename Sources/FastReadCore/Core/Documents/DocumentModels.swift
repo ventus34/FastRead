@@ -249,12 +249,24 @@ public struct SearchResult: Identifiable, Sendable, Equatable {
     public let title: String
     public let snippet: String
     public let locator: ReadingLocator
+    public let epubMatch: EPUBSearchMatch?
+    /// Bounds of individual matching lines in the rendered page, normalized from its top left.
+    public let pdfHighlightRects: [CGRect]
 
-    public init(id: UUID = UUID(), title: String, snippet: String, locator: ReadingLocator) {
+    public init(
+        id: UUID = UUID(),
+        title: String,
+        snippet: String,
+        locator: ReadingLocator,
+        epubMatch: EPUBSearchMatch? = nil,
+        pdfHighlightRects: [CGRect] = []
+    ) {
         self.id = id
         self.title = title
         self.snippet = snippet
         self.locator = locator
+        self.epubMatch = epubMatch
+        self.pdfHighlightRects = pdfHighlightRects
     }
 }
 

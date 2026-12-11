@@ -28,21 +28,7 @@ struct PDFReaderCanvasView: View {
                 if session.layout == .continuous {
                     continuousScrollView(viewportSize: geo.size)
                 } else if let spread = session.currentSpread {
-                    let indices = spread.visualIndices(direction: session.direction)
-                    ScrollView([.horizontal, .vertical]) {
-                        HStack(spacing: 8) {
-                            ForEach(indices, id: \.self) { idx in
-                                pdfPageView(
-                                    pageIndex: idx,
-                                    availableSize: CGSize(
-                                        width: indices.count == 2 ? max(120, (geo.size.width - 32) / 2) : max(120, geo.size.width - 20),
-                                        height: max(120, geo.size.height - 20)
-                                    )
-                                )
-                            }
-                        }
-                        .frame(minWidth: geo.size.width, minHeight: geo.size.height)
-                    }
+                    pagedSpreadView(spread, viewportSize: geo.size)
                 }
             }
         }
@@ -67,9 +53,33 @@ struct PDFReaderCanvasView: View {
         }
     }
 
+    private func pagedSpreadView(_ spread: PageSpread, viewportSize: CGSize) -> some View {
+        let indices = spread.visualIndices(direction: session.direction)
+        let width = indices.count == 2 ? (viewportSize.width - 32) / 2 : viewportSize.width - 20
+        let availableSize = CGSize(width: max(120, width), height: max(120, viewportSize.height - 20))
+        return ScrollViewReader { proxy in
+            ScrollView([.horizontal, .vertical]) {
+                HStack(spacing: 8) {
+                    ForEach(indices, id: \.self) { idx in
+                        pdfPageView(pageIndex: idx, availableSize: availableSize)
+                            .id(idx)
+                    }
+                }
+                .frame(minWidth: viewportSize.width, minHeight: viewportSize.height)
+            }
+            .onAppear { scrollPagedToPosition(proxy: proxy) }
+            .onChange(of: session.navigationRequestID) { _, _ in
+                scrollPagedToPosition(proxy: proxy)
+            }
+            .onChange(of: currentPageIsRendered) { _, rendered in
+                if rendered { scrollPagedToPosition(proxy: proxy) }
+            }
+        }
+    }
+
     private func continuousScrollView(viewportSize: CGSize) -> some View {
         ScrollViewReader { proxy in
-            ScrollView {
+            ScrollView([.horizontal, .vertical]) {
                 LazyVStack(spacing: 14) {
                     ForEach(0..<session.totalPages, id: \.self) { idx in
                         pdfPageView(
@@ -94,6 +104,7 @@ struct PDFReaderCanvasView: View {
                         }
                     }
                 }
+                .frame(minWidth: viewportSize.width)
                 .padding(.vertical, 12)
             }
             .onAppear {
@@ -101,6 +112,11 @@ struct PDFReaderCanvasView: View {
             }
             .onChange(of: session.navigationRequestID) { _, _ in
                 scrollContinuous(proxy: proxy, to: session.currentPageIndex)
+            }
+            .onChange(of: currentPageIsRendered) { _, rendered in
+                if rendered && pdfPositionAnchor != nil {
+                    scrollContinuous(proxy: proxy, to: session.currentPageIndex)
+                }
             }
             .onDisappear {
                 visiblePageIndices.removeAll()
@@ -114,11 +130,27 @@ struct PDFReaderCanvasView: View {
         isProgrammaticScrolling = true
         renderIfNeeded(pageIndex: pageIndex)
         pruneCache(around: pageIndex)
-        proxy.scrollTo(pageIndex, anchor: .top)
+        proxy.scrollTo(pageIndex, anchor: pdfPositionAnchor ?? .top)
         programmaticScrollResetTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(160))
             guard !Task.isCancelled else { return }
             isProgrammaticScrolling = false
+        }
+    }
+
+    private var currentPageIsRendered: Bool {
+        renderedPages[session.currentPageIndex] != nil
+    }
+
+    private var pdfPositionAnchor: UnitPoint? {
+        guard let vertical = session.currentPDFVerticalFraction else { return nil }
+        let horizontal = session.presentedSearchResult?.pdfHighlightRects.first?.midX ?? 0.5
+        return UnitPoint(x: horizontal, y: CGFloat(vertical))
+    }
+
+    private func scrollPagedToPosition(proxy: ScrollViewProxy) {
+        if let pdfPositionAnchor {
+            proxy.scrollTo(session.currentPageIndex, anchor: pdfPositionAnchor)
         }
     }
 
@@ -131,6 +163,11 @@ struct PDFReaderCanvasView: View {
                 .interpolation(.high)
                 .aspectRatio(contentMode: .fit)
                 .frame(width: size.width, height: size.height)
+                .overlay {
+                    if let result = session.presentedSearchResult, result.locator.pageIndex == pageIndex {
+                        searchHighlight(rects: result.pdfHighlightRects, pageSize: size)
+                    }
+                }
                 .shadow(color: .black.opacity(0.15), radius: 4, y: 1)
                 .contextMenu {
                     Button("Export Rendered Page…") { onExportPage(pageIndex) }
@@ -155,6 +192,21 @@ struct PDFReaderCanvasView: View {
             .frame(width: min(availableSize.width, 460), height: min(availableSize.height, 640))
             .onAppear { renderIfNeeded(pageIndex: pageIndex) }
         }
+    }
+
+    private func searchHighlight(rects: [CGRect], pageSize: CGSize) -> some View {
+        ZStack(alignment: .topLeading) {
+            ForEach(rects.indices, id: \.self) { index in
+                let rect = rects[index]
+                Rectangle()
+                    .fill(.yellow.opacity(0.38))
+                    .frame(width: rect.width * pageSize.width, height: rect.height * pageSize.height)
+                    .offset(x: rect.minX * pageSize.width, y: rect.minY * pageSize.height)
+            }
+        }
+        .frame(width: pageSize.width, height: pageSize.height, alignment: .topLeading)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     private func computeTargetSize(pointSize: CGSize, availableSize: CGSize) -> CGSize {

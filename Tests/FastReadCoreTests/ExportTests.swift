@@ -136,6 +136,36 @@ struct ExportTests {
         }
     }
 
+    @Test("Concurrent batch exports reserve distinct names and preserve existing files")
+    func concurrentBatchExportsPreserveEachFile() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "ConcurrentExport")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let filename = "Same_Title_p0001.png"
+        let existing = dir.appendingPathComponent(filename)
+        let existingContents = Data([255])
+        try existingContents.write(to: existing)
+        let items = (0..<16).map { Data([UInt8($0)]) }
+
+        let exported = try await withThrowingTaskGroup(of: [URL].self) { group in
+            for data in items {
+                group.addTask {
+                    try await ExportService.batchExport(itemCount: 1, destinationDirectory: dir) { _, folder in
+                        try ExportService.exportNewFile(data, named: filename, in: folder)
+                    }
+                }
+            }
+            var outputs: [URL] = []
+            for try await batch in group { outputs.append(contentsOf: batch) }
+            return outputs
+        }
+
+        #expect(Set(exported).count == items.count)
+        #expect(try Set(exported.map { try Data(contentsOf: $0) }) == Set(items))
+        #expect(try Data(contentsOf: existing) == existingContents)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).count == items.count + 1)
+    }
+
     @Test("Export rejects writing into open source folder even with differing case spelling")
     func exportGuardBlocksCaseInsensitiveSourceFolder() throws {
         let dir = try TestFixtures.makeTempDir(prefix: "ExportCaseGuard")

@@ -86,6 +86,7 @@ public final class ReaderSession {
     public var currentEPUBTextOffset: Int?
     public var currentEPUBProgression: Double = 0
     public var currentEPUBPageLabel: String = ""
+    public private(set) var currentPDFVerticalFraction: Double?
     /// Incremented exclusively on explicit programmatic navigation (page/chapter jump, TOC/bookmark/search jump,
     /// slider/button step) so scroll/WebKit views know when to scroll programmatically without fighting passive scroll.
     public var navigationRequestID: UInt64 = 0
@@ -99,6 +100,7 @@ public final class ReaderSession {
     public var searchQuery: String = ""
     public var searchResults: [SearchResult] = []
     public var activeSearchResultIndex: Int = 0
+    public private(set) var presentedSearchResult: SearchResult?
     public var isSearching: Bool = false
     public var selectedSidebarPageIndices: Set<Int> = []
     public var errorBannerMessage: String?
@@ -275,7 +277,7 @@ public final class ReaderSession {
         if currentSpreadIndex + 1 < spreads.count {
             currentSpreadIndex += 1
             syncPageIndexFromSpread()
-            navigationRequestID &+= 1
+            requestNavigation()
             triggerPrefetch()
             scheduleSave()
         }
@@ -293,7 +295,7 @@ public final class ReaderSession {
         if currentSpreadIndex > 0 {
             currentSpreadIndex -= 1
             syncPageIndexFromSpread()
-            navigationRequestID &+= 1
+            requestNavigation()
             triggerPrefetch()
             scheduleSave()
         }
@@ -306,7 +308,8 @@ public final class ReaderSession {
         currentEPUBAnchor = nil
         currentEPUBTextOffset = 0
         currentEPUBProgression = 0
-        navigationRequestID &+= 1
+        currentEPUBPageLabel = ""
+        requestNavigation()
         scheduleSave()
     }
 
@@ -317,7 +320,8 @@ public final class ReaderSession {
         currentEPUBAnchor = nil
         currentEPUBTextOffset = goToEnd ? nil : 0
         currentEPUBProgression = goToEnd ? 1.0 : 0.0
-        navigationRequestID &+= 1
+        currentEPUBPageLabel = ""
+        requestNavigation()
         scheduleSave()
     }
 
@@ -327,8 +331,15 @@ public final class ReaderSession {
         guard clamped != currentPageIndex else { return }
         currentPageIndex = clamped
         currentSpreadIndex = SpreadPlanner.spreadIndex(containingPage: clamped, in: spreads)
-        if metadata.format == .epubFixed {
+        switch metadata.format {
+        case .epubFixed:
             currentEPUBSpineIndex = clamped
+            currentEPUBAnchor = nil
+        case .pdf:
+            currentPDFVerticalFraction = nil
+            presentedSearchResult = nil
+        default:
+            break
         }
         triggerPrefetch()
         scheduleSave()
@@ -352,13 +363,18 @@ public final class ReaderSession {
             currentEPUBAnchor = nil
             currentEPUBTextOffset = 0
             currentEPUBProgression = 0
-            navigationRequestID &+= 1
+            currentEPUBPageLabel = ""
+            requestNavigation()
             scheduleSave()
             return
         }
         currentPageIndex = clamped
         currentSpreadIndex = SpreadPlanner.spreadIndex(containingPage: clamped, in: spreads)
-        navigationRequestID &+= 1
+        if metadata.format == .epubFixed {
+            currentEPUBSpineIndex = clamped
+            currentEPUBAnchor = nil
+        }
+        requestNavigation()
         triggerPrefetch()
         scheduleSave()
     }
@@ -374,7 +390,8 @@ public final class ReaderSession {
             currentEPUBAnchor = nil
             currentEPUBTextOffset = nil
             currentEPUBProgression = exact - Double(spine)
-            navigationRequestID &+= 1
+            currentEPUBPageLabel = ""
+            requestNavigation()
             scheduleSave()
             return
         }
@@ -389,26 +406,53 @@ public final class ReaderSession {
                 let idx = img.resolvePageIndex(for: .image(assetID: assetID, fallbackIndex: fallbackIndex))
                 jumpToPage(idx)
             }
-        case .pdf(let pageIndex, _):
+        case .pdf(let pageIndex, let verticalFraction):
             jumpToPage(pageIndex)
-        case .epub(let resourceHref, let anchor, let textOffset, let progression):
-            if case .epub(let epub) = engine {
-                let normalized = ZIPArchive.normalizeLookupPath(resourceHref)
-                if let spineIdx = epub.package.spine.firstIndex(where: { $0.href == normalized }) {
-                    currentEPUBSpineIndex = spineIdx
-                    currentPageIndex = spineIdx
-                    currentEPUBAnchor = anchor
-                    currentEPUBTextOffset = textOffset
-                    currentEPUBProgression = progression ?? 0
-                    if metadata.format == .epubFixed {
-                        jumpToPage(spineIdx)
-                    } else {
-                        navigationRequestID &+= 1
-                        scheduleSave()
-                    }
-                }
+            if let verticalFraction, verticalFraction.isFinite {
+                currentPDFVerticalFraction = min(1, max(0, verticalFraction))
             }
+        case .epub(let resourceHref, let anchor, let textOffset, let progression):
+            // Older saved positions could contain both the last navigation anchor and a later text position.
+            applyEPUBLocation(resourceHref, anchor: textOffset == nil ? anchor : nil,
+                              textOffset: textOffset, progression: progression)
         }
+    }
+
+    @discardableResult
+    public func followEPUBLink(to resourceHref: String, anchor: String?) -> Bool {
+        applyEPUBLocation(resourceHref, anchor: anchor, textOffset: nil, progression: nil)
+    }
+
+    @discardableResult
+    private func applyEPUBLocation(
+        _ resourceHref: String,
+        anchor: String?,
+        textOffset: Int?,
+        progression: Double?
+    ) -> Bool {
+        guard case .epub(let epub) = engine, let index = epub.spineIndex(forHref: resourceHref) else { return false }
+        jumpToPage(index)
+        currentEPUBAnchor = anchor
+        currentEPUBTextOffset = textOffset
+        currentEPUBProgression = progression ?? 0
+        return true
+    }
+
+    public func updateEPUBPosition(
+        spineIndex: Int,
+        requestID: UInt64,
+        progression: Double,
+        textOffset: Int?,
+        pageLabel: String
+    ) {
+        guard metadata.format.isEPUB, spineIndex == activePageIndex,
+              requestID == navigationRequestID, progression.isFinite else { return }
+        currentEPUBAnchor = nil
+        presentedSearchResult = nil
+        currentEPUBProgression = min(1, max(0, progression))
+        currentEPUBTextOffset = textOffset
+        currentEPUBPageLabel = pageLabel
+        scheduleSave()
     }
 
     public func currentLocator() -> ReadingLocator {
@@ -416,7 +460,7 @@ public final class ReaderSession {
         case .image(let img):
             return img.locator(forPage: currentPageIndex)
         case .pdf:
-            return .pdf(pageIndex: currentPageIndex, verticalFraction: nil)
+            return .pdf(pageIndex: currentPageIndex, verticalFraction: currentPDFVerticalFraction)
         case .epub(let epub):
             let spineIdx = metadata.format == .epubFixed ? currentPageIndex : currentEPUBSpineIndex
             let safeIdx = max(0, min(epub.spineCount - 1, spineIdx))
@@ -511,6 +555,7 @@ public final class ReaderSession {
 
     public func performSearch(_ query: String) async {
         searchQuery = query
+        presentedSearchResult = nil
         searchGeneration &+= 1
         let currentGen = searchGeneration
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -536,21 +581,26 @@ public final class ReaderSession {
         isSearching = false
         searchResults = found
         activeSearchResultIndex = 0
-        if let first = searchResults.first {
-            applyLocator(first.locator)
-        }
+        presentActiveSearchResult()
     }
 
     public func nextSearchResult() {
         guard !searchResults.isEmpty else { return }
         activeSearchResultIndex = (activeSearchResultIndex + 1) % searchResults.count
-        applyLocator(searchResults[activeSearchResultIndex].locator)
+        presentActiveSearchResult()
     }
 
     public func previousSearchResult() {
         guard !searchResults.isEmpty else { return }
         activeSearchResultIndex = (activeSearchResultIndex - 1 + searchResults.count) % searchResults.count
-        applyLocator(searchResults[activeSearchResultIndex].locator)
+        presentActiveSearchResult()
+    }
+
+    private func presentActiveSearchResult() {
+        guard searchResults.indices.contains(activeSearchResultIndex) else { return }
+        let result = searchResults[activeSearchResultIndex]
+        applyLocator(result.locator)
+        presentedSearchResult = result
     }
 
     // MARK: - Export Data Providers
@@ -607,6 +657,12 @@ public final class ReaderSession {
 
     // MARK: - Internal Helpers
 
+    private func requestNavigation() {
+        presentedSearchResult = nil
+        currentPDFVerticalFraction = nil
+        navigationRequestID &+= 1
+    }
+
     private func replanSpreadsPreservingPosition() {
         let anchorPage = currentPageIndex
         spreads = SpreadPlanner.plan(
@@ -617,14 +673,15 @@ public final class ReaderSession {
             widePageIndices: effectiveWidePages
         )
         currentSpreadIndex = SpreadPlanner.spreadIndex(containingPage: anchorPage, in: spreads)
-        syncPageIndexFromSpread()
+        if currentPDFVerticalFraction == nil { syncPageIndexFromSpread() }
     }
 
     private func syncPageIndexFromSpread() {
         if let spread = currentSpread {
             currentPageIndex = spread.primaryIndex
-            if metadata.format == .epubFixed {
+            if metadata.format == .epubFixed, currentEPUBSpineIndex != currentPageIndex {
                 currentEPUBSpineIndex = currentPageIndex
+                currentEPUBAnchor = nil
             }
         }
     }

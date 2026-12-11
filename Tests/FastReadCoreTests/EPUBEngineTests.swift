@@ -38,6 +38,7 @@ struct EPUBEngineTests {
         // Verify Unicode search
         let searchHits = await engine.search(query: "żółć")
         #expect(searchHits.count == 1)
+        #expect(searchHits.first?.epubMatch == EPUBSearchMatch(text: "żółć", occurrence: 0))
 
         // Verify Illustrations Only: raw count = 3 (ornament + hero + duplicate hero)
         let allIll = await engine.illustrations(hideSmallOrnaments: false, hideDuplicates: false)
@@ -170,8 +171,16 @@ struct EPUBEngineTests {
         let session = ReaderSession(sourceURL: epubURL, loaded: loaded, savedState: saved, stateStore: store)
         #expect(session.layout == .singlePage)
         #expect(session.currentPageIndex == 0)
+        #expect(session.followEPUBLink(to: "OPS/p2.xhtml", anchor: "caption"))
+        #expect(session.currentEPUBAnchor == "caption")
+        #expect(session.currentPageIndex == 1)
+        #expect(session.currentEPUBSpineIndex == 1)
+        #expect(session.currentSpreadIndex == 1)
         session.nextPage()
         #expect(session.currentPageIndex == 1)
+        session.previousPage()
+        #expect(session.currentPageIndex == 0)
+        #expect(session.currentEPUBAnchor == nil)
     }
 
     @Test("Reflowable EPUB ReaderSession tracks activePageIndex, intra-chapter step handler, and same-section jumps")
@@ -227,6 +236,135 @@ struct EPUBEngineTests {
         session.previousPage()
         #expect(session.currentEPUBSpineIndex == 0)
         #expect(session.currentEPUBProgression == 1.0)
+    }
+
+    @Test("An EPUB anchor is consumed by its navigation, and the reading position survives reopening")
+    @MainActor
+    func epubPositionAfterAnchorIsRestored() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "EPUBResume")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let epubURL = dir.appendingPathComponent("resume.epub")
+        let image = try TestFixtures.makeSolidCGImage(width: 32, height: 32, red: 20, green: 30, blue: 40)
+        try TestFixtures.makeReflowableEPUB3(
+            to: epubURL, largeImgData: try TestFixtures.encodeJPEG(image), smallOrnamentData: try TestFixtures.encodePNG(image)
+        )
+        let store = ReadingStateStore(fileURL: dir.appendingPathComponent("state.json"))
+        let session = try await ReaderSession.open(url: epubURL, stateStore: store)
+        let href = "OEBPS/text/ch2.xhtml"
+        let oldRequest = session.navigationRequestID
+        #expect(session.followEPUBLink(to: href, anchor: "start"))
+        let currentRequest = session.navigationRequestID
+        session.updateEPUBPosition(spineIndex: 1, requestID: oldRequest, progression: 0.1, textOffset: 5, pageLabel: "")
+        #expect(session.currentEPUBAnchor == "start")
+        session.updateEPUBPosition(spineIndex: 1, requestID: currentRequest, progression: 0.2, textOffset: 10, pageLabel: "")
+        #expect(session.currentEPUBAnchor == nil)
+        session.updateEPUBPosition(spineIndex: 1, requestID: currentRequest, progression: 0.7, textOffset: 72, pageLabel: "")
+        let expected = ReadingLocator.epub(resourceHref: href, anchor: nil, textOffset: 72, progression: 0.7)
+        #expect(session.currentLocator() == expected)
+        session.toggleBookmark()
+        await session.persistNow()
+
+        let reopened = try await ReaderSession.open(url: epubURL, stateStore: store)
+        #expect(reopened.currentLocator() == expected)
+        #expect(reopened.bookmarks.first?.locator == expected)
+        reopened.applyLocator(.epub(resourceHref: href, anchor: "start", textOffset: 72, progression: 0.7))
+        #expect(reopened.currentLocator() == expected)
+    }
+
+    @Test("EPUB resource paths round-trip reserved characters and search distinguishes repeated Unicode matches")
+    @MainActor
+    func epubEscapedResourcePathsAndSearchMatches() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "EPUBEscapes")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let epubURL = dir.appendingPathComponent("escapes.epub")
+        let chapterPath = "OPS/Chapter #1?.xhtml"
+        let literalPercentPath = "OPS/Chapter %23.xhtml"
+        let package = """
+        <package xmlns:dc="http://purl.org/dc/elements/1.1/">
+          <metadata><dc:title>Escapes</dc:title></metadata>
+          <manifest>
+            <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+            <item id="first" href="Chapter%20%231%3F.xhtml" media-type="application/xhtml+xml"/>
+            <item id="second" href="Chapter%20%2523.xhtml" media-type="application/xhtml+xml"/>
+          </manifest>
+          <spine><itemref idref="first"/><itemref idref="second"/></spine>
+        </package>
+        """
+        let nav = """
+        <html xmlns:epub="http://www.idpf.org/2007/ops"><body>
+          <nav epub:type="toc"><ol><li><a href="Chapter%20%231%3F.xhtml#section%2520one">First</a></li></ol></nav>
+        </body></html>
+        """
+        let chapter = """
+        <html xmlns="http://www.w3.org/1999/xhtml"><body>
+          <p id="section%20one">🕊️ A first <em>café</em>.</p>
+          <!-- café is not a displayed match -->
+          <p>A second&#160;café.</p>
+          <p>CAFÉ in another case.</p>
+        </body></html>
+        """
+        try TestFixtures.buildZIP(items: [
+            .init(path: "META-INF/container.xml", data: Data("<container><rootfiles><rootfile full-path=\"OPS/book.opf\"/></rootfiles></container>".utf8)),
+            .init(path: "OPS/book.opf", data: Data(package.utf8)),
+            .init(path: "OPS/nav.xhtml", data: Data(nav.utf8)),
+            .init(path: chapterPath, data: Data(chapter.utf8)),
+            .init(path: literalPercentPath, data: Data("<html><body>Second chapter.</body></html>".utf8))
+        ], to: epubURL)
+
+        let engine = try EPUBDocumentEngine(url: epubURL)
+        #expect(engine.spineHref(at: 0) == chapterPath)
+        #expect(engine.spineHref(at: 1) == literalPercentPath)
+        for path in [chapterPath, literalPercentPath] {
+            let url = try #require(EPUBResourceURL.make(archivePath: path))
+            let resource = try #require(EPUBResourceURL.resolve(url))
+            #expect(resource.archivePath == path)
+            #expect(try await engine.webResource(at: resource.archivePath).mimeType == "application/xhtml+xml")
+        }
+        let link = try #require(URL(string: "fastread://book/OPS/Chapter%20%231%3F.xhtml#section%2520one"))
+        #expect(EPUBResourceURL.resolve(link)?.fragment == "section%20one")
+        #expect(engine.toc.first?.locator == .epub(resourceHref: chapterPath, anchor: "section%20one", textOffset: nil, progression: nil))
+
+        let store = ReadingStateStore(fileURL: dir.appendingPathComponent("state.json"))
+        let session = try await ReaderSession.open(url: epubURL, stateStore: store)
+        await session.performSearch("cafe")
+        #expect(session.searchResults.compactMap(\.epubMatch) == [
+            EPUBSearchMatch(text: "café", occurrence: 0),
+            EPUBSearchMatch(text: "café", occurrence: 1),
+            EPUBSearchMatch(text: "CAFÉ", occurrence: 0)
+        ])
+        #expect(session.presentedSearchResult?.epubMatch?.occurrence == 0)
+        session.nextSearchResult()
+        #expect(session.presentedSearchResult?.epubMatch?.occurrence == 1)
+        #expect(session.currentEPUBTextOffset == nil)
+    }
+
+    @Test("Fixed-layout EPUB pages with transformed or clipped artwork require WebKit")
+    func detectsOnlyUnmodifiedFixedLayoutArtwork() throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "EPUBTransform")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let archiveURL = dir.appendingPathComponent("images.zip")
+        let image = try TestFixtures.makeSolidCGImage(width: 240, height: 120, red: 120, green: 30, blue: 25)
+        try TestFixtures.buildZIP(items: [
+            .init(path: "OPS/art.png", data: try TestFixtures.encodePNG(image))
+        ], to: archiveURL)
+        let archive = try ZIPArchive(url: archiveURL)
+        let plainSVG = """
+        <svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 240 120">
+          <image href="art.png" width="240" height="120"/>
+        </svg>
+        """
+        let rotated = plainSVG.replacingOccurrences(of: "<image ", with: "<image transform=\"translate(120 0) rotate(90)\" ")
+        let cropped = plainSVG.replacingOccurrences(of: "0 0 240 120", with: "0 0 100 120")
+        let styled = "<html><head><style>img{object-fit:cover}</style></head><body><img src=\"art.png\"/></body></html>"
+        let inlineClip = "<html><body><div style=\"overflow:hidden;width:80px\"><img src=\"art.png\"/></div></body></html>"
+
+        #expect(EPUBParser.detectSingleImagePageAsset(xhtml: plainSVG, xhtmlPath: "OPS/page.svg", archive: archive) == "OPS/art.png")
+        for markup in [rotated, cropped, styled, inlineClip] {
+            #expect(EPUBParser.detectSingleImagePageAsset(xhtml: markup, xhtmlPath: "OPS/page.xhtml", archive: archive) == nil)
+        }
     }
 
     @Test("EPUBSanitizer preserves prose with 'one = 5', keeps XHTML valid with multiple on* handlers, and blocks entity-encoded javascript URLs")

@@ -184,22 +184,22 @@ public enum ExportNaming {
     }
 
     public static func uniqueFileURL(in directory: URL, filename: String) -> URL {
-        let fm = FileManager.default
-        let candidate = directory.appendingPathComponent(filename)
-        if !fm.fileExists(atPath: candidate.path) {
-            return candidate
-        }
-        let ns = filename as NSString
-        let stem = ns.deletingPathExtension
-        let ext = ns.pathExtension
-        var counter = 1
+        var counter = 0
         while true {
-            let suffixed = ext.isEmpty ? "\(stem)_\(counter)" : "\(stem)_\(counter).\(ext)"
-            let nextURL = directory.appendingPathComponent(suffixed)
-            if !fm.fileExists(atPath: nextURL.path) {
-                return nextURL
+            let candidate = fileURL(in: directory, filename: filename, suffix: counter)
+            if !FileManager.default.fileExists(atPath: candidate.path) {
+                return candidate
             }
             counter += 1
         }
+    }
+
+    static func fileURL(in directory: URL, filename: String, suffix: Int) -> URL {
+        guard suffix > 0 else { return directory.appendingPathComponent(filename) }
+        let name = filename as NSString
+        let stem = name.deletingPathExtension
+        let ext = name.pathExtension
+        let suffixed = ext.isEmpty ? "\(stem)_\(suffix)" : "\(stem)_\(suffix).\(ext)"
+        return directory.appendingPathComponent(suffixed)
     }
 }

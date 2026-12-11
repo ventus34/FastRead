@@ -660,9 +660,9 @@ struct ExportSheetView: View {
                                 oneBasedPage: pageIdx + 1,
                                 fileExtension: payload.fileExtension
                             )
-                            let dest = ExportNaming.uniqueFileURL(in: folder, filename: name)
-                            try ExportService.exportOriginalBytes(payload.data, to: dest, sourceDocumentURL: sourceURL)
-                            return dest
+                            return try ExportService.exportNewFile(
+                                payload.data, named: name, in: folder, sourceDocumentURL: sourceURL
+                            )
                         } else {
                             let effectiveFormat = fmt == .original ? .png : fmt
                             let cg = try await activeSession.renderExportImage(
@@ -676,15 +676,10 @@ struct ExportSheetView: View {
                                 oneBasedPage: pageIdx + 1,
                                 fileExtension: effectiveFormat.fileExtension
                             )
-                            let dest = ExportNaming.uniqueFileURL(in: folder, filename: name)
-                            try ExportService.exportRenderedImage(
-                                cg,
-                                format: effectiveFormat,
-                                jpegQuality: quality,
-                                to: dest,
-                                sourceDocumentURL: sourceURL
+                            let encoded = try ExportService.encodeImage(cg, format: effectiveFormat, jpegQuality: quality)
+                            return try ExportService.exportNewFile(
+                                encoded, named: name, in: folder, sourceDocumentURL: sourceURL
                             )
-                            return dest
                         }
                     }
                 )

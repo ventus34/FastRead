@@ -133,37 +133,24 @@ public enum EPUBParser {
         xhtmlPath: String,
         archive: ZIPArchive
     ) -> String? {
-        let bodyContent: String
-        if let bodyRange = xhtml.range(of: "(?is)<body\\b[^>]*>(.*?)</body\\s*>", options: .regularExpression) {
-            bodyContent = String(xhtml[bodyRange])
-        } else {
-            bodyContent = xhtml
-        }
-
-        // Reject if any visible text remains outside tags
-        let plainText = EPUBSanitizer.extractPlainText(fromHTML: bodyContent)
-        if !plainText.isEmpty {
-            return nil
-        }
-
-        // Count raster <img> and SVG <image> references
-        let refs = extractImageReferences(fromHTML: bodyContent)
-        guard refs.count == 1, let onlyRef = refs.first else {
-            return nil
-        }
-
-        // If SVG also contains vector shapes (path, rect, circle, text, polygon, line), it's composite, not a pure image
-        let vectorRegex = "(?is)<(path|rect|circle|ellipse|polygon|polyline|line|text)\\b"
-        if bodyContent.range(of: vectorRegex, options: .regularExpression) != nil {
-            return nil
-        }
-
-        guard let resolved = EPUBSanitizer.resolvePath(onlyRef, relativeTo: xhtmlPath),
+        let delegate = SingleImagePageDelegate()
+        let parser = makeSafeXMLParser(data: Data(xhtml.utf8))
+        parser.delegate = delegate
+        guard parser.parse(), let href = delegate.imageHref,
+              !delegate.rejected,
+              let resolved = EPUBSanitizer.resolvePath(href, relativeTo: xhtmlPath),
               SupportedImageFormats.isImagePath(resolved),
-              archive.entry(for: resolved) != nil else {
+              let entry = archive.entry(for: resolved), !entry.isDirectory else {
             return nil
         }
 
+        if !delegate.declaredSizes.isEmpty {
+            guard let raw = try? archive.readEntryData(entry),
+                  let intrinsic = try? ImageDecoder.readImageSize(data: raw),
+                  delegate.declaredSizes.allSatisfy({ abs($0.width / $0.height - intrinsic.aspectRatio) < 0.001 }) else {
+                return nil
+            }
+        }
         return resolved
     }
 
@@ -293,6 +280,146 @@ public enum EPUBParser {
 
 // MARK: - XMLParser Delegates
 
+private final class SingleImagePageDelegate: NSObject, XMLParserDelegate {
+    private var elements: [String] = []
+    private var svgCanvas: CGSize?
+    private(set) var imageHref: String?
+    private(set) var declaredSizes: [CGSize] = []
+    private(set) var rejected = false
+
+    func parser(
+        _ parser: XMLParser,
+        didStartElement name: String,
+        namespaceURI: String?,
+        qualifiedName: String?,
+        attributes: [String: String]
+    ) {
+        let parent = elements.last
+        let bodyContainers: Set<String> = ["body", "div", "figure", "p", "span"]
+        let inBody = parent.map { bodyContainers.contains($0) } ?? false
+        // A stylesheet, transform, clip or extra visual element requires rendering the XHTML/SVG.
+        let allowed: Set<String>
+        switch name {
+        case "html" where parent == nil, "head" where parent == "html",
+             "body" where parent == "html", "title" where parent == "head",
+             "div" where inBody, "figure" where inBody, "p" where inBody, "span" where inBody:
+            allowed = []
+        case "meta" where parent == "head":
+            allowed = ["name", "content", "charset", "property"]
+            if attributes["name"]?.lowercased() == "viewport" {
+                let viewport = attributes["content"] ?? ""
+                guard let size = viewportSize(viewport) else { reject(parser); return }
+                declaredSizes.append(size)
+            }
+        case "svg" where inBody || parent == nil:
+            allowed = ["version", "viewBox", "width", "height"]
+            if let viewBox = attributes["viewBox"] {
+                let fields = viewBox.split { $0.isWhitespace || $0 == "," }
+                guard fields.count == 4, Double(fields[0]) == 0, Double(fields[1]) == 0,
+                      let size = size(String(fields[2]), String(fields[3])) else {
+                    reject(parser)
+                    return
+                }
+                svgCanvas = size
+                declaredSizes.append(size)
+            } else {
+                svgCanvas = size(attributes["width"], attributes["height"])
+            }
+            if (attributes["width"] != nil || attributes["height"] != nil), !fillsViewport(attributes) {
+                guard let outerSize = size(attributes["width"], attributes["height"]) else {
+                    reject(parser)
+                    return
+                }
+                declaredSizes.append(outerSize)
+            }
+        case "img" where inBody:
+            allowed = ["src", "alt", "title", "width", "height"]
+            guard imageHref == nil, let src = attributes["src"] else { reject(parser); return }
+            imageHref = src
+            if attributes["width"] != nil || attributes["height"] != nil {
+                guard let size = size(attributes["width"], attributes["height"]) else {
+                    reject(parser)
+                    return
+                }
+                declaredSizes.append(size)
+            }
+        case "image" where parent == "svg":
+            allowed = ["href", "xlink:href", "x", "y", "width", "height"]
+            guard imageHref == nil, let href = attributes["href"] ?? attributes["xlink:href"],
+                  number(attributes["x"] ?? "0") == 0, number(attributes["y"] ?? "0") == 0,
+                  let canvas = svgCanvas,
+                  fillsViewport(attributes) || size(attributes["width"], attributes["height"]) == canvas else {
+                reject(parser)
+                return
+            }
+            imageHref = href
+        default:
+            reject(parser)
+            return
+        }
+
+        let common: Set<String> = ["id", "class", "xmlns", "lang", "xml:lang"]
+        guard attributes.keys.allSatisfy({ allowed.contains($0) || common.contains($0) || $0.hasPrefix("xmlns:") }) else {
+            reject(parser)
+            return
+        }
+        elements.append(name)
+    }
+
+    func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
+        if name == "svg" { svgCanvas = nil }
+        _ = elements.popLast()
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        if elements.last != "title", string.contains(where: { !$0.isWhitespace }) {
+            reject(parser)
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCDATA data: Data) {
+        self.parser(parser, foundCharacters: String(decoding: data, as: UTF8.self))
+    }
+
+    func parser(_ parser: XMLParser, foundProcessingInstructionWithTarget target: String, data: String?) {
+        if target == "xml-stylesheet" { reject(parser) }
+    }
+
+    private func reject(_ parser: XMLParser) {
+        rejected = true
+        parser.abortParsing()
+    }
+
+    private func fillsViewport(_ attributes: [String: String]) -> Bool {
+        attributes["width"] == "100%" && attributes["height"] == "100%"
+    }
+
+    private func viewportSize(_ content: String) -> CGSize? {
+        var width: String?
+        var height: String?
+        for field in content.split(separator: ",") {
+            let pair = field.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard pair.count == 2 else { continue }
+            if pair[0] == "width" { width = pair[1] }
+            if pair[0] == "height" { height = pair[1] }
+        }
+        return size(width, height)
+    }
+
+    private func size(_ width: String?, _ height: String?) -> CGSize? {
+        guard let w = number(width), let h = number(height), w > 0, h > 0 else { return nil }
+        return CGSize(width: w, height: h)
+    }
+
+    private func number(_ string: String?) -> Double? {
+        guard let string else { return nil }
+        let trimmed = string.trimmingCharacters(in: .whitespaces)
+        let raw = trimmed.hasSuffix("px") ? String(trimmed.dropLast(2)) : trimmed
+        guard let number = Double(raw), number.isFinite else { return nil }
+        return number
+    }
+}
+
 private final class EncryptionXMLDelegate: NSObject, XMLParserDelegate {
     var hasEncryptedData = false
     var algorithms: [String] = []
@@ -375,9 +502,8 @@ private final class OPFXMLDelegate: NSObject, XMLParserDelegate {
         case "item":
             guard let id = attributeDict["id"],
                   let rawHref = attributeDict["href"],
-                  let mediaType = attributeDict["media-type"] else { return }
-            let decodedHref = rawHref.removingPercentEncoding ?? rawHref
-            let resolvedHref = EPUBSanitizer.resolvePath(decodedHref, relativeTo: opfPath) ?? ZIPArchive.normalizeLookupPath(decodedHref)
+                  let mediaType = attributeDict["media-type"],
+                  let resolvedHref = EPUBSanitizer.resolvePath(rawHref, relativeTo: opfPath) else { return }
             let props = Set((attributeDict["properties"] ?? "").split(separator: " ").map(String.init))
             let item = EPUBManifestItem(
                 id: id,

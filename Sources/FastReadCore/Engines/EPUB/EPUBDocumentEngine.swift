@@ -183,7 +183,7 @@ public actor EPUBDocumentEngine {
     /// Full-text Unicode-aware search across all spine documents.
     public func search(query: String, maxResults: Int = 200) -> [SearchResult] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [] }
+        guard !trimmed.isEmpty, maxResults > 0 else { return [] }
 
         let chapterTitleByHref = buildTOCTitleMap()
         var results: [SearchResult] = []
@@ -198,10 +198,16 @@ public actor EPUBDocumentEngine {
             let plain = EPUBSanitizer.extractPlainText(fromHTML: html)
             guard !plain.isEmpty else { continue }
 
+            let textLength = plain.utf16.count
+            var occurrences: [Data: Int] = [:]
             var searchStart = plain.startIndex
             while let range = plain.range(of: trimmed, options: [.caseInsensitive, .diacriticInsensitive], range: searchStart..<plain.endIndex) {
-                let offset = plain.distance(from: plain.startIndex, to: range.lowerBound)
-                let progression = Double(offset) / Double(max(1, plain.count))
+                let match = String(plain[range])
+                let literal = Data(match.utf8)
+                let occurrence = occurrences[literal, default: 0]
+                occurrences[literal] = occurrence + 1
+                let offset = plain.utf16.distance(from: plain.utf16.startIndex, to: range.lowerBound)
+                let progression = Double(offset) / Double(textLength)
                 let sStart = plain.index(range.lowerBound, offsetBy: -35, limitedBy: plain.startIndex) ?? plain.startIndex
                 let sEnd = plain.index(range.upperBound, offsetBy: 55, limitedBy: plain.endIndex) ?? plain.endIndex
                 let snippet = String(plain[sStart..<sEnd])
@@ -214,9 +220,10 @@ public actor EPUBDocumentEngine {
                         locator: .epub(
                             resourceHref: spineItem.href,
                             anchor: nil,
-                            textOffset: offset,
+                            textOffset: nil,
                             progression: progression
-                        )
+                        ),
+                        epubMatch: EPUBSearchMatch(text: match, occurrence: occurrence)
                     )
                 )
                 if results.count >= maxResults {

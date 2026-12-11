@@ -31,8 +31,9 @@ struct PDFEngineTests {
         #expect(max(thumb.width, thumb.height) <= 201)
 
         let results = await engine.search(query: "Alpha")
-        #expect(results.count == 1)
-        #expect(results[0].locator == .pdf(pageIndex: 0, verticalFraction: nil))
+        try #require(results.count == 1)
+        let hit = try #require(results.first?.pdfHighlightRects.first)
+        #expect(results[0].locator == .pdf(pageIndex: 0, verticalFraction: Double(hit.midY)))
 
         // Spread export from two PDF pages at 150 DPI
         let p0 = try await engine.renderPage(at: 0, dpi: 150)
@@ -109,7 +110,7 @@ struct PDFEngineTests {
         }
     }
 
-    @Test("PDF search produces distinct snippets for multiple occurrences on the same page")
+    @Test("PDF search locates and highlights separate occurrences on the same page")
     @MainActor
     func pdfSearchDistinctSnippetsPerOccurrence() async throws {
         let dir = try TestFixtures.makeTempDir(prefix: "PDFMultiHit")
@@ -120,25 +121,41 @@ struct PDFEngineTests {
         let consumer = CGDataConsumer(data: pdfData)!
         let ctx = CGContext(consumer: consumer, mediaBox: &mediaBox, nil)!
         ctx.beginPDFPage(nil)
-        let text = "First marker Needle appears near the opening sentence. "
-            + String(repeating: "Filler words separating paragraphs cleanly. ", count: 4)
-            + "Second marker Needle appears beside unique closing context."
-        let attr = NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: 12)])
-        let framesetter = CTFramesetterCreateWithAttributedString(attr)
-        let path = CGPath(rect: CGRect(x: 50, y: 50, width: 500, height: 700), transform: nil)
-        let frame = CTFramesetterCreateFrame(framesetter, CFRangeMake(0, attr.length), path, nil)
-        CTFrameDraw(frame, ctx)
+        let lines = [
+            ("First marker Needle appears near the opening sentence.", 700),
+            ("Second marker Needle appears beside unique closing context.", 70)
+        ]
+        for (text, y) in lines {
+            let attr = NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: 12)])
+            ctx.textPosition = CGPoint(x: 50, y: y)
+            CTLineDraw(CTLineCreateWithAttributedString(attr), ctx)
+        }
         ctx.endPDFPage()
         ctx.closePDF()
 
         let url = dir.appendingPathComponent("multi.pdf")
         try (pdfData as Data).write(to: url)
 
-        let engine = try PDFDocumentEngine(url: url)
-        let hits = await engine.search(query: "Needle")
+        let store = ReadingStateStore(fileURL: dir.appendingPathComponent("state.json"))
+        let session = try await ReaderSession.open(url: url, stateStore: store)
+        session.layout = .continuous
+        await session.performSearch("Needle")
+        let hits = session.searchResults
         try #require(hits.count == 2)
         #expect(hits[0].snippet != hits[1].snippet)
         #expect(hits[0].snippet.contains("opening"))
         #expect(hits[1].snippet.contains("closing"))
+        let top = try #require(hits[0].pdfHighlightRects.first)
+        let bottom = try #require(hits[1].pdfHighlightRects.first)
+        #expect(top.midY < 0.2)
+        #expect(bottom.midY > 0.8)
+        #expect(hits[0].locator != hits[1].locator)
+        #expect(session.presentedSearchResult?.id == hits[0].id)
+        #expect(session.currentLocator() == hits[0].locator)
+        session.nextSearchResult()
+        #expect(session.presentedSearchResult?.id == hits[1].id)
+        #expect(session.currentLocator() == hits[1].locator)
+        session.previousSearchResult()
+        #expect(session.currentLocator() == hits[0].locator)
     }
 }

@@ -301,9 +301,9 @@ struct IllustrationsGalleryView: View {
                             oneBasedIndex: item.occurrenceIndex,
                             fileExtension: item.fileExtension
                         )
-                        let dest = ExportNaming.uniqueFileURL(in: dir, filename: name)
-                        try ExportService.exportOriginalBytes(raw, to: dest, sourceDocumentURL: sourceURL)
-                        return dest
+                        return try ExportService.exportNewFile(
+                            raw, named: name, in: dir, sourceDocumentURL: sourceURL
+                        )
                     }
                 )
                 exportProgressText = "Exported \(chosen.count) original files."
