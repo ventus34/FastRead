@@ -6,6 +6,19 @@
 
 FastRead is a minimalist, document-first macOS reader for manga, comics, artbooks, PDFs, and EPUBs — the third member of the Fast family alongside FastCull and FastCut.
 
+## Screenshots
+
+### Manga · Right-to-left spread
+
+[![Touristship Manga in FastRead, with page one on the right and page two on the left](docs/screenshots/manga-reader.png)](docs/screenshots/manga-reader.png)
+
+*Touristship Manga*. Original work by Takashi Mizuno, Art by Hana Matsuoka. © Takashi Mizuno, Hana Matsuoka 2024. The screenshot presents the English pages side by side in FastRead and is shared under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). [Original manga](https://note.com/mizn/n/n42bd062e7a63)
+
+| EPUB · Sepia theme | Comic · Page thumbnails |
+| --- | --- |
+| [![Alice’s Adventures in Wonderland in the Sepia theme with the contents sidebar open](docs/screenshots/epub-reader.png)](docs/screenshots/epub-reader.png) | [![Little Nemo in Slumberland in single-page view with the thumbnails sidebar open](docs/screenshots/comic-reader.png)](docs/screenshots/comic-reader.png) |
+| *Alice’s Adventures in Wonderland* by Lewis Carroll, illustrated by Arthur Rackham. [Project Gutenberg edition](https://www.gutenberg.org/ebooks/28885) | *Little Nemo in Slumberland* by Winsor McCay. [November 5, 1905 scan](https://commons.wikimedia.org/wiki/File:Little_Nemo_1905-11-05.jpg) · [November 26, 1905 scan](https://commons.wikimedia.org/wiki/File:Little_Nemo_1905-11-26.jpg) |
+
 ## Supported Formats
 
 - **CBZ** (`.cbz`, `.zip` image archives)
