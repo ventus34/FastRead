@@ -4,6 +4,16 @@ on:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (e.g. v1.0.0)
+        required: true
+
+concurrency: release-${{ inputs.tag || github.ref_name }}
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 permissions:
   contents: read
@@ -23,12 +33,13 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
           persist-credentials: false
 
       - name: Check release version
         run: |
           version=$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)
-          test "$GITHUB_REF_NAME" = "v$version"
+          test "$RELEASE_TAG" = "v$version"
 
       - name: Test
         run: swift test --build-system native
@@ -42,7 +53,7 @@ jobs:
           lipo -verify_arch "$ARCH" "$app/Contents/MacOS/FastRead"
           codesign --verify --strict "$app"
           mkdir -p dist
-          ditto -c -k --sequesterRsrc --keepParent "$app" "dist/FastRead-${GITHUB_REF_NAME}-macOS-${ARCH}.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$app" "dist/FastRead-${RELEASE_TAG}-macOS-${ARCH}.zip"
 
       - uses: actions/upload-artifact@v6
         with:
@@ -69,7 +80,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          packages=("FastRead-${GITHUB_REF_NAME}-macOS-arm64.zip" "FastRead-${GITHUB_REF_NAME}-macOS-x86_64.zip")
+          packages=("FastRead-${RELEASE_TAG}-macOS-arm64.zip" "FastRead-${RELEASE_TAG}-macOS-x86_64.zip")
           sha256sum "${packages[@]}" > SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" --verify-tag --notes-from-tag \
-            --title "FastRead ${GITHUB_REF_NAME}" "${packages[@]}" SHA256SUMS.txt
+          gh release create "$RELEASE_TAG" --verify-tag --notes-from-tag \
+            --title "FastRead ${RELEASE_TAG}" "${packages[@]}" SHA256SUMS.txt
