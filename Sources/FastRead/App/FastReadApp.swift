@@ -36,6 +36,15 @@ struct FastReadApp: App {
             }
         }
         .defaultSize(width: 1180, height: 820)
+
+        WindowGroup(id: "image-folder", for: URL.self) { $folderURL in
+            if let folderURL {
+                ReaderWindowContainer(url: folderURL, browseFolder: false)
+            } else {
+                WelcomeView()
+            }
+        }
+        .defaultSize(width: 1180, height: 820)
     }
 
     @MainActor

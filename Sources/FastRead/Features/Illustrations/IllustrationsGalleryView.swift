@@ -28,6 +28,10 @@ struct IllustrationsGalleryView: View {
 
     private var previewPath: String? { browser.showsGrid ? nil : browser.current?.archivePath }
 
+    private func isLoadingPreview(_ item: IllustrationItem) -> Bool {
+        preview?.path != item.archivePath && failedPreviewPath != item.archivePath
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             controls
@@ -112,6 +116,7 @@ struct IllustrationsGalleryView: View {
                     Button("Read This Section") { openInBook(item) }
                     Divider()
                     Button("Export Original…") { exportOriginal(item) }
+                        .disabled(isLoadingPreview(item))
                 }
             } label: {
                 Label("Illustration Actions", systemImage: "ellipsis.circle")
@@ -145,11 +150,10 @@ struct IllustrationsGalleryView: View {
 
     private func previewPane(_ item: IllustrationItem) -> some View {
         GeometryReader { geometry in
-            let isLoading = preview?.path != item.archivePath && failedPreviewPath != item.archivePath
             Group {
                 if failedPreviewPath == item.archivePath {
                     ContentUnavailableView("Unable to Display Image", systemImage: "photo.badge.exclamationmark")
-                } else if let preview {
+                } else if let preview, preview.path == item.archivePath {
                     if showsActualSize {
                         ScrollView([.horizontal, .vertical]) {
                             Image(nsImage: preview.image)
@@ -176,20 +180,13 @@ struct IllustrationsGalleryView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .overlay(alignment: .topTrailing) {
-                if isLoading, preview != nil {
-                    ProgressView()
-                        .controlSize(.small)
-                        .accessibilityLabel("Loading illustration")
-                        .padding(12)
-                }
-            }
             .contextMenu {
                 Button(showsActualSize ? "Fit Image" : "Actual Size (100%)") {
                     showsActualSize.toggle()
                 }
                 Button("Read This Section") { openInBook(item) }
                 Button("Export Original…") { exportOriginal(item) }
+                    .disabled(isLoadingPreview(item))
             }
         }
     }

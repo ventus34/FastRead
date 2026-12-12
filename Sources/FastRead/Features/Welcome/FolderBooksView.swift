@@ -4,6 +4,7 @@ import SwiftUI
 struct FolderBooksView: View {
     let folder: URL
     let books: [FolderBook]
+    let hasImages: Bool
     @Environment(\.openWindow) private var openWindow
     @State private var selection: URL?
     @State private var search = ""
@@ -41,6 +42,11 @@ struct FolderBooksView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 Spacer()
+                if hasImages {
+                    Button("Open as Image Folder") {
+                        openWindow(id: "image-folder", value: folder)
+                    }
+                }
                 Button("Open Book") {
                     if let selection { openWindow(id: "reader", value: selection) }
                 }

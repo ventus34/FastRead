@@ -5,11 +5,12 @@ import UniformTypeIdentifiers
 
 struct ReaderWindowContainer: View {
     let url: URL
+    var browseFolder = true
     @State private var content: Content = .opening
 
     private enum Content {
         case opening
-        case books([FolderBook])
+        case books([FolderBook], hasImages: Bool)
         case reader(ReaderSession)
         case failed(String)
     }
@@ -20,8 +21,8 @@ struct ReaderWindowContainer: View {
             case .reader(let session):
                 ReaderWindowView(session: session)
                     .frame(minWidth: 420, minHeight: 300)
-            case .books(let books):
-                FolderBooksView(folder: url, books: books)
+            case .books(let books, let hasImages):
+                FolderBooksView(folder: url, books: books, hasImages: hasImages)
             case .failed(let loadError):
                 ContentUnavailableView {
                     Label("Unable to Open Document", systemImage: "exclamationmark.triangle")
@@ -37,16 +38,18 @@ struct ReaderWindowContainer: View {
         .task(id: url) {
             content = .opening
             do {
-                let books = try await DocumentLoader.books(inFolderAt: url)
-                try Task.checkCancellation()
-                if books.isEmpty {
-                    let session = try await ReaderSession.open(url: url)
+                if browseFolder {
+                    let folder = try await DocumentLoader.folderContents(at: url)
                     try Task.checkCancellation()
-                    NSDocumentController.shared.noteNewRecentDocumentURL(session.sourceURL)
-                    content = .reader(session)
-                } else {
-                    content = .books(books)
+                    if !folder.books.isEmpty {
+                        content = .books(folder.books, hasImages: folder.hasImages)
+                        return
+                    }
                 }
+                let session = try await ReaderSession.open(url: url)
+                try Task.checkCancellation()
+                NSDocumentController.shared.noteNewRecentDocumentURL(session.sourceURL)
+                content = .reader(session)
             } catch is CancellationError {
                 return
             } catch {

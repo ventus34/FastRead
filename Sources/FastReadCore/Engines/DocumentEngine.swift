@@ -31,11 +31,15 @@ public enum DocumentLoader {
     }
 
     public static func books(inFolderAt url: URL) async throws -> [FolderBook] {
+        try await folderContents(at: url).books
+    }
+
+    public static func folderContents(at url: URL) async throws -> (books: [FolderBook], hasImages: Bool) {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
 
         let root = url.standardizedFileURL.resolvingSymlinksInPath()
-        guard (try? root.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return [] }
+        guard (try? root.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return ([], false) }
 
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
         guard let files = FileManager.default.enumerator(
@@ -46,16 +50,24 @@ public enum DocumentLoader {
 
         let rootPrefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
         var books: [FolderBook] = []
+        var hasImages = false
         while let file = files.nextObject() as? URL {
             try Task.checkCancellation()
-            guard FileKind(rawValue: file.pathExtension.lowercased()) != nil,
-                  let values = try? file.resourceValues(forKeys: keys),
+            let isBook = FileKind(rawValue: file.pathExtension.lowercased()) != nil
+            let isImage = !hasImages && SupportedImageFormats.isImagePath(file.path)
+            guard isBook || isImage, let values = try? file.resourceValues(forKeys: keys),
                   values.isRegularFile == true, values.isSymbolicLink != true else { continue }
             let resolved = file.standardizedFileURL.resolvingSymlinksInPath()
             guard resolved.path.hasPrefix(rootPrefix) else { continue }
-            books.append(FolderBook(url: resolved, relativePath: String(resolved.path.dropFirst(rootPrefix.count))))
+            let relativePath = String(resolved.path.dropFirst(rootPrefix.count))
+            if isBook {
+                books.append(FolderBook(url: resolved, relativePath: relativePath))
+            } else if !SupportedImageFormats.shouldIgnoreEntryPath(relativePath) {
+                hasImages = true
+            }
         }
-        return books.sorted { NaturalSort.compare($0.relativePath, $1.relativePath) == .orderedAscending }
+        books.sort { NaturalSort.compare($0.relativePath, $1.relativePath) == .orderedAscending }
+        return (books, hasImages)
     }
 
     public static func open(url: URL, includeBookmark: Bool = false) async throws -> LoadedDocument {

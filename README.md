@@ -17,7 +17,7 @@ FastRead is a minimalist, document-first macOS reader for manga, comics, artbook
 ## Key Features
 
 - **Document-First & Non-Destructive**: Open files directly from Finder, Open With, or drag-and-drop without importing into a library or modifying source files.
-- **Book Folders**: Browse and filter EPUB, PDF, and comic archives in a folder before opening a book. Folders containing loose image pages open directly in the reader.
+- **Book Folders**: Browse and filter EPUB, PDF, and comic archives before opening a book. Image-only folders open directly in the reader. For folders containing both books and images, choose `Open as Image Folder` to read the loose pages.
 - **Image & Manga Reading Modes**: Single page, Double page, Continuous scroll, independent LTR/RTL reading direction, standalone cover toggle, pairing shift, automatic wide-spread detection with manual overrides, fit modes (`Fit Page`, `Fit Width`, `Fit Height`, `Original Size`, custom zoom), and non-destructive white-margin preview crop.
 - **Typography (`Aa`)**: Publisher default or any macOS system font, font size, line height, paragraph spacing, margins, max column width, alignment, hyphenation, 1- or 2-column paginated view, and 5 themes (`System`, `Paper`, `Sepia`, `Dark`, `OLED`) with global or per-book scope.
 - **Export Pipeline**:

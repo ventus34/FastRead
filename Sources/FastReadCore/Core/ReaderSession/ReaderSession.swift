@@ -143,6 +143,7 @@ public final class ReaderSession {
     public var progressFraction: Double {
         if metadata.format == .epubReflowable {
             guard totalPages > 0 else { return 0 }
+            if currentEPUBSpineIndex == totalPages - 1, currentEPUBAtEnd { return 1 }
             return (Double(currentEPUBSpineIndex) + currentEPUBProgression) / Double(totalPages)
         } else {
             guard totalPages > 1 else { return 1.0 }
@@ -308,7 +309,7 @@ public final class ReaderSession {
         currentEPUBSpineIndex += 1
         currentPageIndex = currentEPUBSpineIndex
         currentEPUBAnchor = nil
-        currentEPUBTextOffset = 0
+        currentEPUBTextOffset = nil
         currentEPUBProgression = 0
         currentEPUBPageLabel = ""
         requestNavigation()
@@ -320,7 +321,7 @@ public final class ReaderSession {
         currentEPUBSpineIndex -= 1
         currentPageIndex = currentEPUBSpineIndex
         currentEPUBAnchor = nil
-        currentEPUBTextOffset = goToEnd ? nil : 0
+        currentEPUBTextOffset = nil
         currentEPUBProgression = goToEnd ? 1.0 : 0.0
         currentEPUBPageLabel = ""
         requestNavigation()
@@ -363,7 +364,7 @@ public final class ReaderSession {
             currentEPUBSpineIndex = clamped
             currentPageIndex = clamped
             currentEPUBAnchor = nil
-            currentEPUBTextOffset = 0
+            currentEPUBTextOffset = nil
             currentEPUBProgression = 0
             currentEPUBPageLabel = ""
             requestNavigation()

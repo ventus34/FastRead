@@ -53,10 +53,11 @@ enum EPUBReaderScript {
       return image.decode().catch(() => {});
     }
 
-    function textWalker() {
+    function textWalker(includeSVG = false) {
+      const excluded = includeSVG ? 'style, script, template, title' : 'style, script, template, title, svg';
       return document.createTreeWalker(body, NodeFilter.SHOW_TEXT, {
         acceptNode(node) {
-          return node.data.trim() && !node.parentElement?.closest('style, script, template, title, svg')
+          return node.data.trim() && !node.parentElement?.closest(excluded)
             ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
         }
       });
@@ -225,7 +226,7 @@ enum EPUBReaderScript {
     }
 
     function revealMatch(needle, occurrence) {
-      const walker = textWalker();
+      const walker = textWalker(true);
       const parts = [];
       const runs = [];
       let length = 0;

@@ -212,6 +212,7 @@ struct EPUBEngineTests {
         session.nextChapter()
         #expect(session.currentEPUBSpineIndex == 1)
         #expect(session.activePageIndex == 1)
+        #expect(session.currentEPUBTextOffset == nil)
 
         // Snapshot export on active section 2 must invoke captureWebSnapshotHandler
         var capturedSnapshot = false
@@ -243,6 +244,15 @@ struct EPUBEngineTests {
         session.previousPage()
         #expect(session.currentEPUBSpineIndex == 0)
         #expect(session.currentEPUBProgression == 1.0)
+        session.updateEPUBPosition(spineIndex: 0, requestID: session.navigationRequestID, progression: 0,
+                                   textOffset: 0, pageLabel: "Page 1/1", atEnd: true)
+        #expect(session.progressFraction < 1)
+        session.jumpToPage(session.totalPages - 1)
+        #expect(session.currentEPUBTextOffset == nil)
+        #expect(session.progressFraction < 1)
+        session.updateEPUBPosition(spineIndex: session.activePageIndex, requestID: session.navigationRequestID,
+                                   progression: 0, textOffset: 0, pageLabel: "Page 1/1", atEnd: true)
+        #expect(session.positionStatusLabel == "Page 1/1 · 100%")
     }
 
     @Test("An EPUB anchor is consumed by its navigation, and the reading position survives reopening")

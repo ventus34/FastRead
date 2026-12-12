@@ -37,6 +37,31 @@ struct ExportSheetView: View {
     @State private var previewTask: Task<Void, Never>?
     @State private var exportTask: Task<Void, Never>?
 
+    private struct ExportSettings: Sendable {
+        let operation: ExportOperation
+        let leftPageIndex: Int
+        let rightPageIndex: Int
+        let format: ExportImageFormat
+        let jpegQuality: Double
+        let pdfDPI: Double
+        let spreadOptions: SpreadCompositionOptions
+
+        var outputFormat: ExportImageFormat { format == .original ? .png : format }
+        var backgroundColor: RGBAColor { spreadOptions.backgroundColor }
+    }
+
+    private var exportSettings: ExportSettings {
+        ExportSettings(
+            operation: operation,
+            leftPageIndex: leftPageIndex,
+            rightPageIndex: rightPageIndex,
+            format: format,
+            jpegQuality: jpegQuality,
+            pdfDPI: pdfDPI,
+            spreadOptions: currentSpreadOptions()
+        )
+    }
+
     enum BackgroundPreset: String, CaseIterable, Identifiable {
         case white = "White"
         case black = "Black"
@@ -419,13 +444,13 @@ struct ExportSheetView: View {
         }
     }
 
-    private func persistExportPreferences(directoryURL: URL) {
+    private func persistExportPreferences(_ settings: ExportSettings, directoryURL: URL) {
         var data = AppPreferences.shared.data
-        data.lastExportJPEGQuality = jpegQuality
-        data.lastExportPDFDPI = pdfDPI
-        data.lastExportGutter = gutterPixels
-        if format != .original {
-            data.lastExportFormat = format.rawValue
+        data.lastExportJPEGQuality = settings.jpegQuality
+        data.lastExportPDFDPI = settings.pdfDPI
+        data.lastExportGutter = settings.spreadOptions.gutterPixels
+        if settings.format != .original {
+            data.lastExportFormat = settings.format.rawValue
         }
         data.lastExportDirectoryPath = directoryURL.path
         data.lastExportDirectoryBookmark = try? directoryURL.bookmarkData(
@@ -504,113 +529,77 @@ struct ExportSheetView: View {
     }
 
     private func runSingleFileExport() {
-        let panel = NSSavePanel()
-        configurePanelInitialDirectory(panel)
-        Task {
-            let suggestedName: String
-            switch operation {
-            case .original:
-                let ext = (try? await session.originalExportPayload(forPage: leftPageIndex)?.fileExtension) ?? "png"
-                suggestedName = ExportNaming.singlePageFilename(
-                    bookTitle: session.metadata.title,
-                    oneBasedPage: leftPageIndex + 1,
-                    fileExtension: ext
-                )
-            case .renderedPage:
-                let effectiveFormat = format == .original ? .png : format
-                if let utType = effectiveFormat.utType {
-                    panel.allowedContentTypes = [utType]
-                }
-                suggestedName = ExportNaming.singlePageFilename(
-                    bookTitle: session.metadata.title,
-                    oneBasedPage: leftPageIndex + 1,
-                    fileExtension: effectiveFormat.fileExtension
-                )
-            case .spread:
-                let effectiveFormat = format == .original ? .png : format
-                if let utType = effectiveFormat.utType {
-                    panel.allowedContentTypes = [utType]
-                }
-                let lo = min(leftPageIndex, rightPageIndex) + 1
-                let hi = max(leftPageIndex, rightPageIndex) + 1
-                suggestedName = ExportNaming.spreadFilename(
-                    bookTitle: session.metadata.title,
-                    logicalFirstOneBased: lo,
-                    logicalSecondOneBased: hi,
-                    fileExtension: effectiveFormat.fileExtension
-                )
+        guard !isExporting else { return }
+        let settings = exportSettings
+        isExporting = true
+        isCancelling = false
+
+        exportTask = Task {
+            defer {
+                isExporting = false
+                isCancelling = false
+                exportTask = nil
             }
-            panel.nameFieldStringValue = suggestedName
 
-            guard panel.runModal() == .OK, let destURL = panel.url else { return }
+            do {
+                let panel = NSSavePanel()
+                configurePanelInitialDirectory(panel)
+                let title = session.metadata.title
+                let sourceURL = session.sourceURL
+                let original: Data?
 
-            isExporting = true
-            isCancelling = false
-            statusMessage = "Exporting…"
-            exportTask = Task {
-                defer {
-                    isExporting = false
-                    isCancelling = false
-                    exportTask = nil
-                }
-                do {
-                    try Task.checkCancellation()
-                    switch operation {
-                    case .original:
-                        guard let payload = try await session.originalExportPayload(forPage: leftPageIndex) else {
-                            throw DocumentError.exportFailed("Original asset export is not available for this page.")
-                        }
-                        try Task.checkCancellation()
-                        try ExportService.exportOriginalBytes(payload.data, to: destURL, sourceDocumentURL: session.sourceURL)
-                    case .renderedPage:
-                        let img = try await session.renderExportImage(
-                            forPage: leftPageIndex,
-                            pdfDPI: pdfDPI,
-                            backgroundColor: backgroundChoice.rgba
-                        )
-                        try Task.checkCancellation()
-                        try ExportService.exportRenderedImage(
-                            img,
-                            format: format,
-                            jpegQuality: jpegQuality,
-                            to: destURL,
-                            sourceDocumentURL: session.sourceURL
-                        )
-                    case .spread:
-                        let leftCG = try await session.renderExportImage(
-                            forPage: leftPageIndex,
-                            pdfDPI: pdfDPI,
-                            backgroundColor: backgroundChoice.rgba
-                        )
-                        try Task.checkCancellation()
-                        let rightCG = try await session.renderExportImage(
-                            forPage: rightPageIndex,
-                            pdfDPI: pdfDPI,
-                            backgroundColor: backgroundChoice.rgba
-                        )
-                        try Task.checkCancellation()
-                        _ = try ExportService.exportSpread(
-                            left: leftCG,
-                            right: rightCG,
-                            options: currentSpreadOptions(),
-                            format: format,
-                            jpegQuality: jpegQuality,
-                            to: destURL,
-                            sourceDocumentURL: session.sourceURL
-                        )
+                switch settings.operation {
+                case .original:
+                    guard let payload = try await session.originalExportPayload(forPage: settings.leftPageIndex) else {
+                        throw DocumentError.exportFailed("Original asset export is not available for this page.")
                     }
-                    persistExportPreferences(directoryURL: destURL.deletingLastPathComponent())
-                    statusMessage = "Saved to \(destURL.lastPathComponent)."
-                } catch is CancellationError {
-                    statusMessage = "Export cancelled."
-                } catch {
-                    statusMessage = error.localizedDescription
+                    original = payload.data
+                    panel.nameFieldStringValue = ExportNaming.singlePageFilename(
+                        bookTitle: title, oneBasedPage: settings.leftPageIndex + 1, fileExtension: payload.fileExtension
+                    )
+                case .renderedPage:
+                    original = nil
+                    if let type = settings.outputFormat.utType { panel.allowedContentTypes = [type] }
+                    panel.nameFieldStringValue = ExportNaming.singlePageFilename(
+                        bookTitle: title, oneBasedPage: settings.leftPageIndex + 1,
+                        fileExtension: settings.outputFormat.fileExtension
+                    )
+                case .spread:
+                    original = nil
+                    if let type = settings.outputFormat.utType { panel.allowedContentTypes = [type] }
+                    panel.nameFieldStringValue = ExportNaming.spreadFilename(
+                        bookTitle: title,
+                        logicalFirstOneBased: min(settings.leftPageIndex, settings.rightPageIndex) + 1,
+                        logicalSecondOneBased: max(settings.leftPageIndex, settings.rightPageIndex) + 1,
+                        fileExtension: settings.outputFormat.fileExtension
+                    )
                 }
+
+                try Task.checkCancellation()
+                guard panel.runModal() == .OK, let destination = panel.url else { return }
+                statusMessage = "Exporting…"
+                if let original {
+                    try ExportService.exportOriginalBytes(original, to: destination, sourceDocumentURL: sourceURL)
+                } else {
+                    let image = try await renderExport(settings)
+                    try ExportService.exportRenderedImage(
+                        image, format: settings.outputFormat, jpegQuality: settings.jpegQuality,
+                        to: destination, sourceDocumentURL: sourceURL
+                    )
+                }
+                persistExportPreferences(settings, directoryURL: destination.deletingLastPathComponent())
+                statusMessage = "Saved to \(destination.lastPathComponent)."
+            } catch is CancellationError {
+                statusMessage = "Export cancelled."
+            } catch {
+                statusMessage = error.localizedDescription
             }
         }
     }
 
     private func runBatchExport() {
+        guard !isExporting else { return }
+        let settings = exportSettings
         let panel = NSOpenPanel()
         configurePanelInitialDirectory(panel)
         panel.canChooseFiles = false
@@ -620,11 +609,6 @@ struct ExportSheetView: View {
         guard panel.runModal() == .OK, let dirURL = panel.url else { return }
 
         let indices = config.batchIndices
-        let op = operation
-        let fmt = format
-        let quality = jpegQuality
-        let dpi = pdfDPI
-        let bg = backgroundChoice.rgba
         let bookTitle = session.metadata.title
         let sourceURL = session.sourceURL
         let activeSession = session
@@ -653,7 +637,7 @@ struct ExportSheetView: View {
                     },
                     itemHandler: { i, folder in
                         let pageIdx = indices[i]
-                        if op == .original, let payload = try await activeSession.originalExportPayload(forPage: pageIdx) {
+                        if settings.operation == .original, let payload = try await activeSession.originalExportPayload(forPage: pageIdx) {
                             try Task.checkCancellation()
                             let name = ExportNaming.singlePageFilename(
                                 bookTitle: bookTitle,
@@ -664,11 +648,11 @@ struct ExportSheetView: View {
                                 payload.data, named: name, in: folder, sourceDocumentURL: sourceURL
                             )
                         } else {
-                            let effectiveFormat = fmt == .original ? .png : fmt
+                            let effectiveFormat = settings.outputFormat
                             let cg = try await activeSession.renderExportImage(
                                 forPage: pageIdx,
-                                pdfDPI: dpi,
-                                backgroundColor: bg
+                                pdfDPI: settings.pdfDPI,
+                                backgroundColor: settings.backgroundColor
                             )
                             try Task.checkCancellation()
                             let name = ExportNaming.singlePageFilename(
@@ -676,14 +660,14 @@ struct ExportSheetView: View {
                                 oneBasedPage: pageIdx + 1,
                                 fileExtension: effectiveFormat.fileExtension
                             )
-                            let encoded = try ExportService.encodeImage(cg, format: effectiveFormat, jpegQuality: quality)
+                            let encoded = try ExportService.encodeImage(cg, format: effectiveFormat, jpegQuality: settings.jpegQuality)
                             return try ExportService.exportNewFile(
                                 encoded, named: name, in: folder, sourceDocumentURL: sourceURL
                             )
                         }
                     }
                 )
-                persistExportPreferences(directoryURL: dirURL)
+                persistExportPreferences(settings, directoryURL: dirURL)
                 statusMessage = "Batch export finished (\(indices.count) files)."
             } catch is CancellationError {
                 statusMessage = "Batch export cancelled."
@@ -693,30 +677,26 @@ struct ExportSheetView: View {
         }
     }
 
+    private func renderExport(_ settings: ExportSettings) async throws -> CGImage {
+        try Task.checkCancellation()
+        let left = try await session.renderExportImage(
+            forPage: settings.leftPageIndex, pdfDPI: settings.pdfDPI, backgroundColor: settings.backgroundColor
+        )
+        try Task.checkCancellation()
+        guard settings.operation == .spread else { return left }
+        let right = try await session.renderExportImage(
+            forPage: settings.rightPageIndex, pdfDPI: settings.pdfDPI, backgroundColor: settings.backgroundColor
+        )
+        try Task.checkCancellation()
+        return try SpreadCompositor.composite(left: left, right: right, options: settings.spreadOptions)
+    }
+
     private func copyResultToClipboard() {
+        let settings = exportSettings
         Task {
             do {
-                let cg: CGImage
-                if operation == .spread {
-                    let leftCG = try await session.renderExportImage(
-                        forPage: leftPageIndex,
-                        pdfDPI: pdfDPI,
-                        backgroundColor: backgroundChoice.rgba
-                    )
-                    let rightCG = try await session.renderExportImage(
-                        forPage: rightPageIndex,
-                        pdfDPI: pdfDPI,
-                        backgroundColor: backgroundChoice.rgba
-                    )
-                    cg = try SpreadCompositor.composite(left: leftCG, right: rightCG, options: currentSpreadOptions())
-                } else {
-                    cg = try await session.renderExportImage(
-                        forPage: leftPageIndex,
-                        pdfDPI: pdfDPI,
-                        backgroundColor: backgroundChoice.rgba
-                    )
-                }
-                let nsImg = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                let image = try await renderExport(settings)
+                let nsImg = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.writeObjects([nsImg])
                 statusMessage = "Copied image to clipboard."

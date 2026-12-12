@@ -190,8 +190,65 @@ struct CoreTests {
         #expect(await store.state(for: id2) == nil)
     }
 
-    @Test("Folder picker lists books in natural order even when cover images are present")
-    func folderBooksIgnoreLooseImages() async throws {
+    @Test("Reading history salvages valid entries and preserves the original corrupt file")
+    func readingStateRecoversValidEntries() async throws {
+        let directory = try TestFixtures.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("reading-state.json")
+        let store = ReadingStateStore(fileURL: file)
+        func identity(_ title: String) -> DocumentIdentity {
+            DocumentIdentity(canonicalPath: "/\(title).pdf", fileSize: 1, modificationTimestamp: 0,
+                             contentFingerprint: title)
+        }
+        func state(_ title: String) -> DocumentReadingState {
+            let id = identity(title)
+            let locator = ReadingLocator.pdf(pageIndex: 2, verticalFraction: nil)
+            return DocumentReadingState(
+                canonicalPath: id.canonicalPath, title: title, format: .pdf,
+                fileSize: id.fileSize, contentFingerprint: id.contentFingerprint,
+                locator: locator, direction: .leftToRight, layout: .singlePage,
+                bookmarks: [BookBookmark(title: "Chapter", locator: locator, createdAt: Date(timeIntervalSince1970: 0))]
+            )
+        }
+        let valid = state("Keep")
+        try await store.saveState(valid)
+        try await store.saveState(state("Broken"))
+        var json = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        var documents = try #require(json["documents"] as? [String: [String: Any]])
+        documents["/Broken.pdf"]?["layout"] = "invalid"
+        json["documents"] = documents
+        let corrupt = try JSONSerialization.data(withJSONObject: json)
+        try corrupt.write(to: file)
+
+        let recoveringStore = ReadingStateStore(fileURL: file)
+        #expect(await recoveringStore.state(for: identity("Keep"))?.bookmarks == valid.bookmarks)
+        #expect(await recoveringStore.state(for: identity("Broken")) == nil)
+        #expect(try Data(contentsOf: file) == corrupt)
+        try await recoveringStore.saveState(state("New"))
+
+        let backups = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("reading-state.recovery-") }
+        let backup = try #require(backups.first)
+        #expect(backups.count == 1)
+        #expect(try Data(contentsOf: backup) == corrupt)
+        let reopened = ReadingStateStore(fileURL: file)
+        #expect(await reopened.state(for: identity("Keep"))?.bookmarks == valid.bookmarks)
+        #expect(await reopened.state(for: identity("New")) != nil)
+        #expect(await reopened.recentDocuments().map(\.title) == ["New", "Broken", "Keep"])
+
+        // An older app must not replace a database written by a future version.
+        json["schemaVersion"] = 2
+        let future = try JSONSerialization.data(withJSONObject: json)
+        try future.write(to: file)
+        let oldAppStore = ReadingStateStore(fileURL: file)
+        await #expect(throws: (any Error).self) {
+            try await oldAppStore.saveState(state("New"))
+        }
+        #expect(try Data(contentsOf: file) == future)
+    }
+
+    @Test("Folder picker reports both books and loose image pages in a mixed folder")
+    func folderBooksAndLooseImages() async throws {
         let parent = try TestFixtures.makeTempDir()
         defer { try? FileManager.default.removeItem(at: parent) }
         let library = parent.appendingPathComponent("Book Library", isDirectory: true)
@@ -205,9 +262,11 @@ struct CoreTests {
         try Data().write(to: outside)
         try FileManager.default.createSymbolicLink(at: library.appendingPathComponent("Alias.epub"), withDestinationURL: outside)
 
-        let books = try await DocumentLoader.books(inFolderAt: library)
-        #expect(books.map(\.relativePath) == ["Series/Volume 2.epub", "Series/Volume 10.PDF"])
-        #expect(books.map(\.title) == ["Volume 2", "Volume 10"])
+        let contents = try await DocumentLoader.folderContents(at: library)
+        #expect(contents.books.map(\.relativePath) == ["Series/Volume 2.epub", "Series/Volume 10.PDF"])
+        #expect(contents.books.map(\.title) == ["Volume 2", "Volume 10"])
+        #expect(contents.hasImages)
+        #expect(try await !DocumentLoader.folderContents(at: series).hasImages)
         #expect(try await DocumentLoader.books(inFolderAt: outside).isEmpty)
 
         let images = parent.appendingPathComponent("Images", isDirectory: true)
@@ -216,6 +275,12 @@ struct CoreTests {
         try TestFixtures.encodePNG(page).write(to: images.appendingPathComponent("1.png"))
         #expect(try await DocumentLoader.books(inFolderAt: images).isEmpty)
         #expect(try await DocumentLoader.open(url: images).metadata.format == .imageFolder)
+
+        try FileManager.default.removeItem(at: library.appendingPathComponent("Alias.epub"))
+        try TestFixtures.encodePNG(page).write(to: series.appendingPathComponent("2.png"))
+        let opened = try await DocumentLoader.open(url: library)
+        #expect(opened.metadata.format == .imageFolder)
+        #expect(opened.metadata.pageCount == 2)
     }
 
     @Test("ReaderSession scroll sync updates spread index without incrementing navigationRequestID")

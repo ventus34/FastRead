@@ -342,10 +342,12 @@ struct EPUBWebReaderView: NSViewRepresentable {
 
         private func scrollTarget() -> [String: Any] {
             let match = session.presentedSearchResult?.epubMatch
+            let textOffset = session.currentEPUBTextOffset
             return [
                 "navigationID": String(session.navigationRequestID),
                 "anchor": session.currentEPUBAnchor ?? "",
-                "offset": session.currentEPUBTextOffset ?? -1,
+                "offset": textOffset ?? -1,
+                "preferTextOffset": textOffset != nil,
                 "progression": session.currentEPUBProgression,
                 "matchText": match?.text ?? "",
                 "matchOccurrence": match?.occurrence ?? 0
