@@ -50,7 +50,7 @@ jobs:
         run: |
           ./scripts/build-app.sh
           app=build/FastRead.app
-          lipo -verify_arch "$ARCH" "$app/Contents/MacOS/FastRead"
+          test "$(lipo -archs "$app/Contents/MacOS/FastRead")" = "$ARCH"
           codesign --verify --strict "$app"
           mkdir -p dist
           ditto -c -k --sequesterRsrc --keepParent "$app" "dist/FastRead-${RELEASE_TAG}-macOS-${ARCH}.zip"
@@ -68,6 +68,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
       - uses: actions/download-artifact@v7
         with:
           pattern: FastRead-macOS-*
