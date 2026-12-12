@@ -21,6 +21,7 @@ export SWIFTPM_MODULECACHE_OVERRIDE="/tmp/swiftpm-module-cache"
 echo "Building ${APP_NAME} (release)..."
 # Note: --build-system native is required on CommandLineTools-only hosts so SwiftPM locates
 # release output at ${SCRATCH_DIR}/release/${APP_NAME} and resolves host macro plugins consistently.
+# Bash 3.2 treats an empty array as unset under set -u.
 swift build \
   -c release \
   --package-path "$ROOT_DIR" \
@@ -30,7 +31,7 @@ swift build \
   --cache-path /tmp/swiftpm-cache \
   --config-path /tmp/swiftpm-config \
   --security-path /tmp/swiftpm-security \
-  "${SDK_FLAGS[@]}" \
+  ${SDK_FLAGS[@]+"${SDK_FLAGS[@]}"} \
   -Xswiftc -module-cache-path -Xswiftc /tmp/clang-module-cache
 
 BIN_PATH="${SCRATCH_DIR}/release/${APP_NAME}"
