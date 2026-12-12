@@ -17,13 +17,14 @@ FastRead is a minimalist, document-first macOS reader for manga, comics, artbook
 ## Key Features
 
 - **Document-First & Non-Destructive**: Open files directly from Finder, Open With, or drag-and-drop without importing into a library or modifying source files.
+- **Book Folders**: Browse and filter EPUB, PDF, and comic archives in a folder before opening a book. Folders containing loose image pages open directly in the reader.
 - **Image & Manga Reading Modes**: Single page, Double page, Continuous scroll, independent LTR/RTL reading direction, standalone cover toggle, pairing shift, automatic wide-spread detection with manual overrides, fit modes (`Fit Page`, `Fit Width`, `Fit Height`, `Original Size`, custom zoom), and non-destructive white-margin preview crop.
 - **Typography (`Aa`)**: Publisher default or any macOS system font, font size, line height, paragraph spacing, margins, max column width, alignment, hyphenation, 1- or 2-column paginated view, and 5 themes (`System`, `Paper`, `Sepia`, `Dark`, `OLED`) with global or per-book scope.
 - **Export Pipeline**:
   - **Export Original**: Extracts untouched source bytes (preserving original JPEG/PNG/WebP/etc. without decoding or recompression).
   - **Export Rendered Page**: Renders PDF pages at configurable DPI (e.g., 72 / 150 / 300 / 600 DPI) or exports decoded/rendered pages in PNG, JPEG, or TIFF (sRGB).
   - **Export Spread**: Combines any two selected pages at source resolution with swap left/right, individual edge crops, gutter spacing, vertical alignment, scaling mode, background fill, clipboard copy, and cancellable batch folder export.
-- **Illustrations Only**: Dedicated EPUB gallery listing embedded illustrations in reading order, with ornament/duplicate filtering, full-resolution preview, jump-to-location, and lossless batch extraction.
+- **Illustrations Only**: Open the `Illustrations` toolbar button in an EPUB to browse one image at a time in book order. Use the arrow keys, switch to thumbnails, or view an image at 100%. The gallery also offers filters and lossless export.
 - **Hardened & Offline**: External EPUB network requests and ebook scripts are blocked; ZIP/CBZ/EPUB archives enforce path-traversal, symlink, CRC-32, and ZIP-bomb resource limits.
 
 ## Keyboard Shortcuts
@@ -32,6 +33,7 @@ FastRead is a minimalist, document-first macOS reader for manga, comics, artbook
 |---|---|
 | `⌘ O` | Open file or folder |
 | `←` / `→` | Spatial page navigation (respects LTR/RTL) |
+| `↑` / `↓` | Smooth scrolling in Scroll mode |
 | `Space` / `⇧ Space` | Next / Previous page |
 | `D` | Toggle Single / Double page |
 | `R` | Toggle LTR / RTL direction |
@@ -43,7 +45,7 @@ FastRead is a minimalist, document-first macOS reader for manga, comics, artbook
 | `⌘ G` | Go to page |
 | `⌘ B` | Toggle bookmark |
 | `⌘ ⇧ T` | Toggle sidebar |
-| `⌘ ⇧ I` | Illustrations Only (EPUB) |
+| `⌘ ⇧ I` | Switch between the EPUB reader and its illustrations |
 | `⌘ \` | Hide / Show toolbar & navigation bar |
 
 ## Building & Testing

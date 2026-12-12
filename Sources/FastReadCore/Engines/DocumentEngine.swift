@@ -16,7 +16,48 @@ public struct LoadedDocument: Sendable {
     public let illustrationsCount: Int
 }
 
+public struct FolderBook: Identifiable, Sendable {
+    public let url: URL
+    public let relativePath: String
+
+    public var id: URL { url }
+    public var title: String { url.deletingPathExtension().lastPathComponent }
+    public var formatLabel: String { url.pathExtension.uppercased() }
+}
+
 public enum DocumentLoader {
+    private enum FileKind: String {
+        case cbz, zip, pdf, epub
+    }
+
+    public static func books(inFolderAt url: URL) async throws -> [FolderBook] {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+
+        let root = url.standardizedFileURL.resolvingSymlinksInPath()
+        guard (try? root.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return [] }
+
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+        guard let files = FileManager.default.enumerator(
+            at: root,
+            includingPropertiesForKeys: Array(keys),
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+        ) else { throw DocumentError.fileNotFound(root.path) }
+
+        let rootPrefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
+        var books: [FolderBook] = []
+        while let file = files.nextObject() as? URL {
+            try Task.checkCancellation()
+            guard FileKind(rawValue: file.pathExtension.lowercased()) != nil,
+                  let values = try? file.resourceValues(forKeys: keys),
+                  values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+            let resolved = file.standardizedFileURL.resolvingSymlinksInPath()
+            guard resolved.path.hasPrefix(rootPrefix) else { continue }
+            books.append(FolderBook(url: resolved, relativePath: String(resolved.path.dropFirst(rootPrefix.count))))
+        }
+        return books.sorted { NaturalSort.compare($0.relativePath, $1.relativePath) == .orderedAscending }
+    }
+
     public static func open(url: URL, includeBookmark: Bool = false) async throws -> LoadedDocument {
         let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
         var isDir: ObjCBool = false
@@ -47,8 +88,8 @@ public enum DocumentLoader {
         let identity = try DocumentIdentity.compute(for: url, includeBookmark: includeBookmark)
 
         let ext = resolved.pathExtension.lowercased()
-        switch ext {
-        case "cbz", "zip":
+        switch FileKind(rawValue: ext) {
+        case .cbz, .zip:
             let engine = try ImageDocumentEngine(url: resolved)
             let wide = await engine.detectWidePages()
             return LoadedDocument(
@@ -61,7 +102,7 @@ public enum DocumentLoader {
                 illustrationsCount: 0
             )
 
-        case "pdf":
+        case .pdf:
             let engine = try PDFDocumentEngine(url: resolved)
             let wide = await engine.detectWidePages()
             let caps = ReaderCapabilities.pdfDocument(hasTOC: !engine.toc.isEmpty)
@@ -75,7 +116,7 @@ public enum DocumentLoader {
                 illustrationsCount: 0
             )
 
-        case "epub":
+        case .epub:
             let engine = try EPUBDocumentEngine(url: resolved)
             let illustrationsCount = await engine.illustrationReferenceCount()
             let hasIllustrations = illustrationsCount > 0
@@ -113,7 +154,7 @@ public enum DocumentLoader {
                 )
             }
 
-        default:
+        case nil:
             throw DocumentError.unsupportedFormat(ext.isEmpty ? resolved.lastPathComponent : ext)
         }
     }

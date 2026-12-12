@@ -47,7 +47,7 @@ struct WelcomeView: View {
                             Image(systemName: "arrow.down.doc")
                                 .font(.title3)
                                 .foregroundStyle(.secondary)
-                            Text("Drop CBZ, PDF, EPUB, or Image Folder here")
+                            Text("Drop a book or folder here")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -158,27 +158,12 @@ struct WelcomeView: View {
                 resolvedURL = restored
             }
         }
-        NSDocumentController.shared.noteNewRecentDocumentURL(resolvedURL)
         openWindow(id: "reader", value: resolvedURL)
     }
 
     private func openFileOrFolder() {
-        let panel = NSOpenPanel()
-        panel.title = "Open Document or Folder"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = true
-        var types: [UTType] = [.pdf, .epub, .folder, .zip]
-        if let cbzType = UTType(filenameExtension: "cbz") {
-            types.append(cbzType)
-        }
-        panel.allowedContentTypes = types
-
-        if panel.runModal() == .OK {
-            for url in panel.urls {
-                NSDocumentController.shared.noteNewRecentDocumentURL(url)
-                openWindow(id: "reader", value: url)
-            }
+        for url in ReaderSourcePicker.choose() {
+            openWindow(id: "reader", value: url)
         }
     }
 
@@ -191,7 +176,6 @@ struct WelcomeView: View {
                     guard let data = item as? Data,
                           let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
                     Task { @MainActor in
-                        NSDocumentController.shared.noteNewRecentDocumentURL(url)
                         openWindow(id: "reader", value: url)
                     }
                 }

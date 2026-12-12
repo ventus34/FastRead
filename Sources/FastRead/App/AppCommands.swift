@@ -9,7 +9,7 @@ struct ReaderWindowActions {
     let toggleJumpToPage: () -> Void
     let openExportPage: () -> Void
     let openExportSpread: () -> Void
-    let openIllustrations: () -> Void
+    let toggleIllustrations: () -> Void
     let nextPage: () -> Void
     let previousPage: () -> Void
     let toggleDoublePage: () -> Void
@@ -22,6 +22,8 @@ struct ReaderWindowActions {
     let zoomOut: () -> Void
     let resetZoom: () -> Void
     let capabilities: ReaderCapabilities
+    let canBrowseIllustrations: Bool
+    let isBrowsingIllustrations: Bool
 }
 
 private struct ActiveReaderActionsKey: FocusedValueKey {
@@ -38,6 +40,8 @@ extension FocusedValues {
 struct FastReadCommands: Commands {
     let openDocument: @MainActor () -> Void
     let activeActions: ReaderWindowActions?
+    private var isReadingBook: Bool { activeActions?.isBrowsingIllustrations == false }
+    private var isBrowsingIllustrations: Bool { activeActions?.isBrowsingIllustrations == true }
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
@@ -53,13 +57,13 @@ struct FastReadCommands: Commands {
                 activeActions?.openExportPage()
             }
             .keyboardShortcut("e", modifiers: .command)
-            .disabled(activeActions == nil)
+            .disabled(!isReadingBook)
 
             Button("Export Spread…") {
                 activeActions?.openExportSpread()
             }
             .keyboardShortcut("e", modifiers: [.command, .shift])
-            .disabled(activeActions?.capabilities.supportsSpreadExport != true)
+            .disabled(!isReadingBook || activeActions?.capabilities.supportsSpreadExport != true)
         }
 
         CommandMenu("View") {
@@ -67,7 +71,7 @@ struct FastReadCommands: Commands {
                 activeActions?.toggleSidebar()
             }
             .keyboardShortcut("t", modifiers: [.command, .shift])
-            .disabled(activeActions == nil)
+            .disabled(!isReadingBook)
 
             Button("Hide / Show Toolbar & Navigation") {
                 activeActions?.toggleChrome()
@@ -75,9 +79,9 @@ struct FastReadCommands: Commands {
             .keyboardShortcut("\\", modifiers: .command)
             .disabled(activeActions == nil)
 
-            if activeActions?.capabilities.supportsIllustrations == true {
-                Button("Illustrations Only") {
-                    activeActions?.openIllustrations()
+            if activeActions?.canBrowseIllustrations == true {
+                Button(isBrowsingIllustrations ? "Back to Book" : "Illustrations Only") {
+                    activeActions?.toggleIllustrations()
                 }
                 .keyboardShortcut("i", modifiers: [.command, .shift])
             }
@@ -88,28 +92,28 @@ struct FastReadCommands: Commands {
                 activeActions?.zoomIn()
             }
             .keyboardShortcut("+", modifiers: .command)
-            .disabled(activeActions == nil)
+            .disabled(!isReadingBook)
 
             Button("Zoom Out / Decrease Text Size") {
                 activeActions?.zoomOut()
             }
             .keyboardShortcut("-", modifiers: .command)
-            .disabled(activeActions == nil)
+            .disabled(!isReadingBook)
 
             Button("Reset Zoom / Text Size") {
                 activeActions?.resetZoom()
             }
             .keyboardShortcut("0", modifiers: .command)
-            .disabled(activeActions == nil)
+            .disabled(!isReadingBook)
         }
 
         CommandMenu("Reading") {
-            Button("Previous Page / Section") {
+            Button(isBrowsingIllustrations ? "Previous Illustration" : "Previous Page / Section") {
                 activeActions?.previousPage()
             }
             .disabled(activeActions == nil)
 
-            Button("Next Page / Section") {
+            Button(isBrowsingIllustrations ? "Next Illustration" : "Next Page / Section") {
                 activeActions?.nextPage()
             }
             .disabled(activeActions == nil)
@@ -118,46 +122,46 @@ struct FastReadCommands: Commands {
                 activeActions?.toggleJumpToPage()
             }
             .keyboardShortcut("g", modifiers: .command)
-            .disabled(activeActions == nil)
+            .disabled(!isReadingBook)
 
             Button("Find in Book…") {
                 activeActions?.toggleSearch()
             }
             .keyboardShortcut("f", modifiers: .command)
-            .disabled(activeActions?.capabilities.supportsSearch != true)
+            .disabled(!isReadingBook || activeActions?.capabilities.supportsSearch != true)
 
             Button("Toggle Bookmark") {
                 activeActions?.toggleBookmark()
             }
             .keyboardShortcut("b", modifiers: .command)
-            .disabled(activeActions == nil)
+            .disabled(!isReadingBook)
 
             Divider()
 
             Button("Toggle Single / Double Page") {
                 activeActions?.toggleDoublePage()
             }
-            .disabled(activeActions?.capabilities.supportsDoublePage != true)
+            .disabled(!isReadingBook || activeActions?.capabilities.supportsDoublePage != true)
 
             Button("Toggle LTR / RTL Direction") {
                 activeActions?.toggleDirection()
             }
-            .disabled(activeActions?.capabilities.supportsReadingDirection != true)
+            .disabled(!isReadingBook || activeActions?.capabilities.supportsReadingDirection != true)
 
             Button("Shift Page Pairing") {
                 activeActions?.togglePairingShift()
             }
-            .disabled(activeActions?.capabilities.supportsSpreadShift != true)
+            .disabled(!isReadingBook || activeActions?.capabilities.supportsSpreadShift != true)
 
             Button("Standalone Cover Page") {
                 activeActions?.toggleCoverStandalone()
             }
-            .disabled(activeActions?.capabilities.supportsDoublePage != true)
+            .disabled(!isReadingBook || activeActions?.capabilities.supportsDoublePage != true)
 
             Button("Crop White Margins") {
                 activeActions?.toggleCropMargins()
             }
-            .disabled(activeActions?.capabilities.supportsMarginCrop != true)
+            .disabled(!isReadingBook || activeActions?.capabilities.supportsMarginCrop != true)
         }
     }
 }

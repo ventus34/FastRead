@@ -43,6 +43,8 @@ struct EPUBEngineTests {
         // Verify Illustrations Only: raw count = 3 (ornament + hero + duplicate hero)
         let allIll = await engine.illustrations(hideSmallOrnaments: false, hideDuplicates: false)
         #expect(allIll.count == 3)
+        #expect(allIll.map(\.occurrenceIndex) == [1, 2, 3])
+        #expect(allIll.map(\.chapterIndex) == [0, 0, 1])
 
         // Filtered count = 1 (ornament hidden, duplicate hero hidden)
         let filtered = await engine.illustrations(hideSmallOrnaments: true, hideDuplicates: true)
@@ -52,6 +54,11 @@ struct EPUBEngineTests {
 
         let extractedBytes = try await engine.rawAssetData(at: filtered[0].archivePath)
         #expect(TestFixtures.sha256Hex(extractedBytes) == heroSHA)
+
+        let illustration = try await engine.decodedIllustration(at: filtered[0].archivePath)
+        #expect(illustration.width == 800 && illustration.height == 1200)
+        let thumbnail = try await engine.illustrationThumbnail(at: filtered[0].archivePath, maxPixelSize: 240)
+        #expect(thumbnail.width == 160 && thumbnail.height == 240)
     }
 
     @Test("Fixed-layout RTL EPUB parses NCX TOC, distinguishes single-image vs composite XHTML pages for Export Original")

@@ -139,11 +139,16 @@ public actor EPUBDocumentEngine {
               let assetPath = package.spine[index].directImageAssetPath else {
             return nil
         }
-        let key = "epub-img:\(url.path)#\(assetPath)"
+        return try decodedIllustration(at: assetPath)
+    }
+
+    public func decodedIllustration(at archivePath: String) throws -> CGImage {
+        try Task.checkCancellation()
+        let key = "epub-img:\(url.path)#\(archivePath)"
         if let cached = cache.fullImage(forKey: key) {
             return cached
         }
-        let raw = try rawAssetData(at: assetPath)
+        let raw = try rawAssetData(at: archivePath)
         let image = try ImageDecoder.decodeImage(data: raw)
         cache.setFullImage(image, forKey: key)
         return image
@@ -154,11 +159,16 @@ public actor EPUBDocumentEngine {
               let assetPath = package.spine[index].directImageAssetPath else {
             return nil
         }
-        let key = "epub-thumb:\(url.path)#\(assetPath)@\(maxPixelSize)"
+        return try illustrationThumbnail(at: assetPath, maxPixelSize: maxPixelSize)
+    }
+
+    public func illustrationThumbnail(at archivePath: String, maxPixelSize: Int) throws -> CGImage {
+        try Task.checkCancellation()
+        let key = "epub-thumb:\(url.path)#\(archivePath)@\(maxPixelSize)"
         if let cached = cache.thumbnail(forKey: key) {
             return cached
         }
-        let raw = try rawAssetData(at: assetPath)
+        let raw = try rawAssetData(at: archivePath)
         let thumb = try ImageDecoder.decodeThumbnail(data: raw, maxPixelSize: maxPixelSize)
         cache.setThumbnail(thumb, forKey: key)
         return thumb

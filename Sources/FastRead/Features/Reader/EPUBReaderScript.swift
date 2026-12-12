@@ -1,0 +1,439 @@
+enum EPUBReaderScript {
+    static let paintPromise = #"""
+    new Promise(resolve => {
+      let firstFrame, secondFrame;
+      const finish = () => {
+        clearTimeout(fallback);
+        cancelAnimationFrame(firstFrame);
+        cancelAnimationFrame(secondFrame);
+        resolve();
+      };
+      // Occluded windows can suspend animation frames. The native snapshot still waits for WebKit updates.
+      const fallback = setTimeout(finish, 72);
+      firstFrame = requestAnimationFrame(() => { secondFrame = requestAnimationFrame(finish); });
+    })
+    """#
+
+    static let install = #"""
+    const root = document.documentElement;
+    const body = document.body || root;
+    const style = document.createElementNS(root.namespaceURI, 'style');
+    (document.head || root).appendChild(style);
+    style.textContent = css;
+
+    let settings, navigationID, lastPosition;
+    let isReporting = false;
+    let page = 0;
+    let pageCount = 1;
+    let columns = 1;
+    let columnStride = 0;
+    let pageStride = 0;
+    let left = 0;
+    let width = 0;
+    let top = 0;
+    let height = 0;
+    let rtl = false;
+    let pageTurn = 0;
+    let layoutRevision = 0;
+    let scrollTimer, resizeTimer, keyboardTarget;
+
+    const rootStyle = root.style;
+    const waitForPaint = () => \#(paintPromise);
+    const px = (value) => value + 'px';
+    const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+    const maxY = () => Math.max(0, document.scrollingElement.scrollHeight - window.innerHeight);
+    const set = (name, value) => rootStyle.setProperty('--fr-' + name, value);
+    const paged = () => settings.mode === 'paged';
+    const scrolling = () => settings.mode === 'scroll';
+    const fixed = () => settings.mode === 'fixed';
+
+    const images = Array.from(document.images || []);
+    function decodeImage(image) {
+      if (image.loading === 'lazy') image.loading = 'eager';
+      return image.decode().catch(() => {});
+    }
+
+    function textWalker() {
+      return document.createTreeWalker(body, NodeFilter.SHOW_TEXT, {
+        acceptNode(node) {
+          return node.data.trim() && !node.parentElement?.closest('style, script, template, title, svg')
+            ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+        }
+      });
+    }
+
+    const media = initialSettings.mode === 'fixed' ? [] :
+      [...body.querySelectorAll('img, svg')].filter(element => !element.parentElement.closest('svg'));
+    const artwork = media.length === 1 && !textWalker().nextNode() &&
+      !body.querySelector('video, audio, object, iframe, canvas, math');
+
+    // Pagination needs dimensions for images in later columns, too.
+    if (initialSettings.mode === 'paged' || artwork) {
+      await Promise.all(images.filter(image => image.loading === 'lazy').map(decodeImage));
+    }
+
+    if (artwork) {
+      root.setAttribute('data-fastread-artwork', '');
+      media[0].setAttribute('data-fastread-artwork-image', '');
+      for (let frame = media[0].parentElement; frame && frame !== body; frame = frame.parentElement) {
+        frame.setAttribute('data-fastread-artwork-frame', '');
+      }
+    }
+
+    if (initialSettings.mode !== 'fixed') {
+      // Inline important declarations win over any stylesheet selector. Keep the rest of the inline style.
+      for (const element of [root, body, ...body.querySelectorAll('[style]')]) {
+        const inlineStyle = element.style;
+        if (!inlineStyle) continue;
+        if (!element.parentElement?.closest('svg, math')) {
+          for (const [property, value] of [['transition-property', 'none'],
+                                           ['animation-duration', '0s'], ['animation-delay', '0s']]) {
+            if (inlineStyle.getPropertyPriority(property) === 'important') {
+              inlineStyle.setProperty(property, value, 'important');
+            }
+          }
+        }
+        if (element.namespaceURI !== 'http://www.w3.org/1999/xhtml' || element.closest('svg, math')) continue;
+        for (const property of ['color', 'background-color', '-webkit-text-fill-color']) {
+          if (inlineStyle.getPropertyPriority(property) === 'important' || property === '-webkit-text-fill-color') {
+            inlineStyle.removeProperty(property);
+          }
+        }
+      }
+    }
+
+    function showPage(index) {
+      page = clamp(index, 0, pageCount - 1);
+      const shift = (rtl ? -1 : 1) * page * pageStride;
+      set('shift', px(shift));
+    }
+
+    function measureLayout() {
+      if (fixed()) return;
+      const viewportWidth = Math.max(1, root.clientWidth);
+      const viewportHeight = window.innerHeight;
+      const insetX = Math.min(settings.horizontalMargin, Math.floor(viewportWidth * 0.17));
+      top = Math.min(settings.verticalMargin, Math.floor(viewportHeight * 0.18));
+      height = Math.max(1, viewportHeight - 2 * top);
+      const usableWidth = Math.max(1, viewportWidth - 2 * insetX);
+      const gap = clamp(Math.round(settings.horizontalMargin * 0.8), 24, 64);
+      columns = paged() && settings.twoColumns && !artwork && usableWidth >= 2 * 280 + gap ? 2 : 1;
+      const columnWidth = Math.max(1, Math.floor(artwork ? usableWidth :
+        Math.min(settings.maxColumnWidth, (usableWidth - (columns - 1) * gap) / columns)));
+      width = columns * columnWidth + (columns - 1) * gap;
+      left = (viewportWidth - width) / 2;
+      columnStride = columnWidth + gap;
+      pageStride = columns * columnStride;
+
+      set('inset-y', px(top));
+      set('height', px(height));
+      set('width', px(width));
+      set('gap', px(gap));
+      set('columns', columns);
+      set('image-space', px(Math.min(42, Math.floor(height * 0.1))));
+      rtl = getComputedStyle(body).direction === 'rtl';
+      const overflow = paged() && !artwork ? body.scrollWidth - body.clientWidth : 0;
+      // WebKit counts full overflow columns in scrollWidth. Ignore sub-column overhang from a glyph or ornament.
+      const overflowColumns = Math.max(0, Math.round(overflow / columnStride));
+      pageCount = 1 + Math.ceil(overflowColumns / columns);
+      showPage(page);
+    }
+
+    function pageOfRect(rect) {
+      const flow = body.getBoundingClientRect();
+      const distance = rtl ? flow.right - rect.right : rect.left - flow.left;
+      // Include part of the gap so that hanging punctuation/negative indents still select their own column.
+      const gap = columnStride * columns - width;
+      return Math.floor((distance + gap / 2) / pageStride);
+    }
+
+    function imagesOnPage(index) {
+      return images.filter(image => {
+        const rect = image.getBoundingClientRect();
+        if (rect.height <= 0 || rect.width <= 0) return false;
+        if (paged()) return pageOfRect(rect) === index;
+        return rect.bottom > 0 && rect.top < window.innerHeight &&
+          rect.right > 0 && rect.left < window.innerWidth;
+      });
+    }
+
+    function revealRect(rect) {
+      if (paged()) {
+        showPage(pageOfRect(rect));
+      } else {
+        window.scrollTo({
+          left: fixed() ? Math.max(0, window.scrollX + rect.left - 24) : 0,
+          top: Math.max(0, window.scrollY + rect.top - Math.max(0, top - 4)),
+          behavior: 'instant'
+        });
+      }
+    }
+
+    function rangeAt(node, offset) {
+      const range = document.createRange();
+      range.setStart(node, Math.min(offset, node.length - 1));
+      range.setEnd(node, Math.min(offset + 1, node.length));
+      return range;
+    }
+
+    function revealRange(node, offset) {
+      const rect = rangeAt(node, offset).getClientRects()[0];
+      if (!rect) return false;
+      revealRect(rect);
+      return true;
+    }
+
+    function isVisible(rect) {
+      if (rect.height <= 0 || rect.width <= 0) return false;
+      if (scrolling()) return rect.bottom > 1 && rect.top < window.innerHeight;
+      return rect.right > left + 0.5 && rect.left < left + width - 0.5 &&
+        rect.bottom > top && rect.top < top + height;
+    }
+
+    function firstVisibleTextOffset() {
+      const walker = textWalker();
+      const range = document.createRange();
+      let total = 0;
+      let node;
+      while ((node = walker.nextNode())) {
+        range.selectNodeContents(node);
+        if (Array.from(range.getClientRects()).some(isVisible)) {
+          // A single text node can span many columns. Find the first visible character, not the start of the node.
+          let low = 1, high = node.length;
+          while (low < high) {
+            const middle = Math.floor((low + high) / 2);
+            range.setEnd(node, middle);
+            if (Array.from(range.getClientRects()).some(isVisible)) high = middle;
+            else low = middle + 1;
+          }
+          return total + low - 1;
+        }
+        total += node.length;
+      }
+      return null;
+    }
+
+    function revealTextOffset(offset) {
+      if (offset < 0) return false;
+      const walker = textWalker();
+      let node;
+      while ((node = walker.nextNode())) {
+        if (offset < node.length) return revealRange(node, offset);
+        offset -= node.length;
+      }
+      return false;
+    }
+
+    function revealMatch(needle, occurrence) {
+      const walker = textWalker();
+      const parts = [];
+      const runs = [];
+      let length = 0;
+      let node;
+      while ((node = walker.nextNode())) {
+        const part = node.data.trim().replace(/\s+/g, ' ');
+        if (parts.length > 0) length += 1;
+        runs.push({ node, start: length, end: length + part.length });
+        parts.push(part);
+        length += part.length;
+      }
+
+      const plain = parts.join(' ');
+      let index = 0;
+      for (let match = 0; match <= occurrence; match++) {
+        index = plain.indexOf(needle, index);
+        if (index < 0) return false;
+        if (match < occurrence) index += needle.length;
+      }
+
+      const run = runs.find(run => run.start <= index && index < run.end);
+      if (!run) return false;
+      let remaining = index - run.start;
+      for (const word of run.node.data.matchAll(/\S+/g)) {
+        if (remaining <= word[0].length) return revealRange(run.node, word.index + remaining);
+        remaining -= word[0].length + 1;
+      }
+      return false;
+    }
+
+    function post(event) {
+      if (!isReporting || navigationID === undefined) return;
+      window.webkit.messageHandlers.fastreadBridge.postMessage({ ...event, navigationID });
+    }
+
+    function reportPosition() {
+      const progression = scrolling() ? clamp(window.scrollY / Math.max(1, maxY()), 0, 1) :
+        (paged() && pageCount > 1 ? page / (pageCount - 1) : 0);
+      const offset = fixed() ? null : firstVisibleTextOffset();
+      lastPosition = {
+        navigationID, progression, offset: offset ?? -1, preferTextOffset: true,
+        mediaIndex: offset === null ? media.findIndex(element => isVisible(element.getBoundingClientRect())) : -1
+      };
+      post({
+        event: 'positionChanged', progression, textOffset: offset,
+        pageLabel: paged() ? 'Page ' + (page + 1) + '/' + pageCount : '',
+        atEnd: paged() ? page + 1 >= pageCount : (scrolling() && window.scrollY >= maxY() - 1)
+      });
+    }
+
+    function revealAnchor(anchor) {
+      if (!anchor) return false;
+      const node = document.getElementById(anchor) ||
+        document.querySelector('[name="' + CSS.escape(anchor) + '"]');
+      const rect = node?.getClientRects()[0];
+      if (!rect) return false;
+      if (fixed()) node.scrollIntoView();
+      else revealRect(rect);
+      return true;
+    }
+
+    function navigate(position) {
+      pageTurn++;
+      clearTimeout(scrollTimer);
+      keyboardTarget = undefined;
+      navigationID = position.navigationID;
+      const progression = position.progression ?? 0;
+      if (scrolling()) {
+        // Cancel an in-flight keyboard animation before restoring an explicit destination.
+        window.scrollTo({ top: window.scrollY, left: 0, behavior: 'instant' });
+      }
+
+      const revealOffset = (position.preferTextOffset || progression === 0) && position.offset >= 0;
+      const visibleImage = media[position.mediaIndex];
+      if (!revealAnchor(position.anchor) &&
+          !(position.matchText && revealMatch(position.matchText, position.matchOccurrence)) &&
+          !(revealOffset && revealTextOffset(position.offset))) {
+        if (visibleImage) revealRect(visibleImage.getBoundingClientRect());
+        else if (paged()) showPage(Math.round(progression * (pageCount - 1)));
+        else window.scrollTo({ top: scrolling() ? maxY() * progression : 0, left: 0, behavior: 'instant' });
+      }
+      reportPosition();
+    }
+
+    function configure(next, target) {
+      const needsLayout = !settings || ['mode', 'font', 'fontSize', 'lineHeight', 'paragraphSpacing',
+        'horizontalMargin', 'verticalMargin', 'maxColumnWidth', 'alignment', 'hyphens',
+        'overridePublisher', 'twoColumns'].some(key => settings[key] !== next[key]);
+      settings = next;
+      set('background', settings.background);
+      set('foreground', settings.foreground);
+      set('link', settings.link);
+      set('scheme', settings.colorScheme);
+      if (!needsLayout) {
+        if (target) navigate(target);
+        return;
+      }
+
+      root.setAttribute('data-fastread-layout', settings.mode);
+      set('font', settings.font);
+      set('font-size', px(settings.fontSize));
+      set('line-height', settings.lineHeight);
+      set('hyphens', settings.hyphens);
+      set('alignment', settings.alignment);
+      set('paragraph-gap', px(settings.paragraphSpacing));
+      root.toggleAttribute('data-fastread-font', !fixed() && Boolean(settings.font));
+      root.toggleAttribute('data-fastread-alignment', !fixed() && Boolean(settings.alignment));
+      root.toggleAttribute('data-fastread-override', !fixed() && settings.overridePublisher);
+      measureLayout();
+      navigate(target || lastPosition);
+    }
+
+    function frameState() {
+      return JSON.stringify([
+        navigationID, layoutRevision, page, pageCount, settings.mode, settings.background,
+        window.innerWidth, window.innerHeight, window.devicePixelRatio, window.scrollX, window.scrollY,
+        root.clientWidth, root.scrollHeight, body.scrollWidth, body.scrollHeight, document.fonts?.status,
+        ...media.map(element => {
+          const box = element.getBoundingClientRect();
+          return [box.x, box.y, box.width, box.height, element.currentSrc, element.naturalWidth, element.complete];
+        })
+      ]);
+    }
+
+    async function prepareFrame(position) {
+      for (;;) {
+        if (!fixed()) {
+          measureLayout();
+          navigate(position);
+        }
+        const state = frameState();
+        await document.fonts?.ready;
+        await Promise.all(imagesOnPage(page).map(decodeImage));
+        await waitForPaint();
+        if (state === frameState()) return state;
+      }
+    }
+
+    async function step(delta, byPage) {
+      if (paged()) {
+        const turn = ++pageTurn;
+        const next = page + delta;
+        if (next < 0 || next >= pageCount) post({ event: 'navigateChapter', delta });
+        else {
+          const nextImages = imagesOnPage(next);
+          if (nextImages.length) {
+            await Promise.all(nextImages.map(decodeImage));
+            if (turn !== pageTurn) return;
+          }
+          showPage(next);
+          reportPosition();
+        }
+      } else if (scrolling()) {
+        const origin = window.scrollY;
+        const limit = maxY();
+        if ((delta > 0 && origin >= limit - 1) || (delta < 0 && origin <= 1)) {
+          post({ event: 'navigateChapter', delta });
+          return;
+        }
+        const distance = Math.max(48, Math.round(window.innerHeight * (byPage ? 0.85 : 0.15)));
+        keyboardTarget = clamp((keyboardTarget ?? origin) + delta * distance, 0, limit);
+        const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+        window.scrollTo({ top: keyboardTarget, left: 0, behavior: reduceMotion ? 'instant' : 'smooth' });
+        if (reduceMotion) reportPosition();
+      }
+    }
+
+    function scheduleRelayout() {
+      if (fixed()) return;
+      layoutRevision++;
+      if (!isReporting || resizeTimer !== undefined) return;
+      resizeTimer = setTimeout(() => {
+        resizeTimer = undefined;
+        measureLayout();
+        navigate(lastPosition);
+      }, 35);
+    }
+
+    window.addEventListener('scroll', () => {
+      if (!scrolling()) return;
+      clearTimeout(scrollTimer);
+      scrollTimer = setTimeout(() => {
+        keyboardTarget = undefined;
+        reportPosition();
+      }, 120);
+    }, { passive: true });
+    window.addEventListener('wheel', () => { keyboardTarget = undefined; }, { passive: true });
+    document.addEventListener('focusin', event => {
+      if (!paged()) return;
+      const rect = event.target.getClientRects?.()[0];
+      if (rect && !isVisible(rect)) {
+        revealRect(rect);
+        reportPosition();
+      }
+    });
+    window.addEventListener('resize', scheduleRelayout);
+    window.addEventListener('load', event => {
+      if (event.target.localName === 'img' || event.target.localName === 'image') scheduleRelayout();
+    }, true);
+    document.fonts?.addEventListener('loadingdone', scheduleRelayout);
+    window.fastreadReader = {
+      configure, navigate, step, prepareFrame, frameState,
+      didBecomeVisible() {
+        isReporting = true;
+        reportPosition();
+      }
+    };
+    configure(initialSettings, initialTarget);
+    return await prepareFrame(initialTarget);
+    """#
+}

@@ -4,165 +4,160 @@ import SwiftUI
 
 struct TypographyPopoverView: View {
     @Bindable var session: ReaderSession
-    private let systemFamilies: [String] = NSFontManager.shared.availableFontFamilies.sorted()
+    @Environment(\.colorScheme) private var colorScheme
+    private static let systemFamilies = NSFontManager.shared.availableFontFamilies.sorted()
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Text("Typography")
-                        .font(.headline)
-                    Spacer()
-                    Picker("Scope", selection: $session.usePerDocumentTypography) {
-                        Text("Global").tag(false)
-                        Text("This Book").tag(true)
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 150)
-                }
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Text("Typography").font(.headline)
+                Spacer(minLength: 0)
+                scopePicker
+            }
+            .padding(16)
 
-                // Theme swatches
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Theme")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    HStack(spacing: 8) {
-                        ForEach(ReaderTheme.allCases) { theme in
-                            Button {
-                                session.typography.theme = theme
-                            } label: {
-                                VStack(spacing: 4) {
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .fill(swatchColor(for: theme))
-                                        .frame(width: 44, height: 28)
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 6)
-                                                .stroke(session.typography.theme == theme ? Color.accentColor : Color.secondary.opacity(0.35), lineWidth: session.typography.theme == theme ? 2 : 1)
-                                        )
-                                    Text(theme.displayName)
-                                        .font(.caption2)
-                                }
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    themePicker
+                    Divider()
+                    fontPicker
 
-                Divider()
+                    slider("Font Size", $session.typography.fontSize, in: 10...40, step: 1,
+                           display: "\(Int(session.typography.fontSize)) pt")
+                    slider("Line Height", $session.typography.lineHeight, in: 1.1...2.2, step: 0.05,
+                           display: session.typography.lineHeight.formatted(.number.precision(.fractionLength(2))))
+                    slider("Paragraph Gap", $session.typography.paragraphSpacing, in: 0...32, step: 2,
+                           display: "\(Int(session.typography.paragraphSpacing)) px")
 
-                // Font family & publisher style override
-                VStack(alignment: .leading, spacing: 8) {
-                    Toggle("Override Publisher Styles", isOn: $session.typography.overridePublisherStyles)
-                    Toggle("Two-Column Paginated View", isOn: $session.typography.twoColumnPaginated)
-                        .disabled(session.layout == .continuous)
+                    Divider()
+                    slider("Side Margins", $session.typography.horizontalMargin, in: 16...120, step: 4,
+                           display: "\(Int(session.typography.horizontalMargin)) px")
+                    slider("Column Width", $session.typography.maxColumnWidth, in: 420...1000, step: 20,
+                           display: "\(Int(session.typography.maxColumnWidth)) px")
 
-                    HStack {
-                        Text("Font")
-                            .frame(width: 90, alignment: .leading)
-                        Picker("Font", selection: Binding(
-                            get: { session.typography.fontFamily ?? "__publisher__" },
-                            set: { session.typography.fontFamily = ($0 == "__publisher__") ? nil : $0 }
-                        )) {
-                            Text("Publisher Default").tag("__publisher__")
-                            Divider()
-                            ForEach(systemFamilies, id: \.self) { family in
-                                Text(family).tag(family)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Alignment").font(.subheadline.weight(.medium))
+                        Picker("Alignment", selection: $session.typography.alignment) {
+                            ForEach(TextAlignmentMode.allCases) { mode in
+                                Text(mode.displayName).tag(mode)
                             }
                         }
                         .labelsHidden()
+                        .pickerStyle(.segmented)
+                        Toggle("Two Columns in Page View", isOn: $session.typography.twoColumnPaginated)
+                            .disabled(session.layout == .continuous)
+                        Toggle("Hyphenation", isOn: $session.typography.hyphenation)
+                        Toggle("Override Publisher Styles", isOn: $session.typography.overridePublisherStyles)
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(16)
+            }
+            .frame(height: 388)
+            Divider()
+            HStack {
+                Spacer()
+                Button("Reset to Defaults") { session.typography = .default }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+        }
+        .frame(width: 356)
+    }
 
-                Divider()
+    private var scopePicker: some View {
+        HStack(spacing: 2) {
+            scopeButton("Global", perBook: false)
+            scopeButton("This Book", perBook: true)
+        }
+        .padding(2)
+        .background(.secondary.opacity(0.14), in: Capsule())
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Settings Scope")
+    }
 
-                sliderRow(
-                    title: "Font Size",
-                    value: $session.typography.fontSize,
-                    range: 12...36,
-                    step: 1,
-                    display: "\(Int(session.typography.fontSize)) pt"
-                )
-                sliderRow(
-                    title: "Line Height",
-                    value: $session.typography.lineHeight,
-                    range: 1.1...2.2,
-                    step: 0.05,
-                    display: String(format: "%.2f", session.typography.lineHeight)
-                )
-                sliderRow(
-                    title: "Paragraph Gap",
-                    value: $session.typography.paragraphSpacing,
-                    range: 0...32,
-                    step: 2,
-                    display: "\(Int(session.typography.paragraphSpacing)) px"
-                )
-                sliderRow(
-                    title: "Margins",
-                    value: $session.typography.horizontalMargin,
-                    range: 16...120,
-                    step: 4,
-                    display: "\(Int(session.typography.horizontalMargin)) px"
-                )
-                sliderRow(
-                    title: "Column Width",
-                    value: $session.typography.maxColumnWidth,
-                    range: 420...1000,
-                    step: 20,
-                    display: "\(Int(session.typography.maxColumnWidth)) px"
-                )
+    private func scopeButton(_ title: LocalizedStringKey, perBook: Bool) -> some View {
+        let selected = session.usePerDocumentTypography == perBook
+        return Button {
+            session.usePerDocumentTypography = perBook
+        } label: {
+            Text(title)
+                .font(.subheadline.weight(selected ? .semibold : .regular))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(selected ? Color.accentColor.opacity(0.25) : .clear, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
 
-                HStack {
-                    Text("Alignment")
-                        .frame(width: 90, alignment: .leading)
-                    Picker("", selection: $session.typography.alignment) {
-                        ForEach(TextAlignmentMode.allCases) { mode in
-                            Text(mode.displayName).tag(mode)
+    private var themePicker: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Theme").font(.subheadline.weight(.medium))
+            HStack(spacing: 8) {
+                ForEach(ReaderTheme.allCases) { theme in
+                    let palette = EPUBReaderPalette(theme: theme, systemIsDark: colorScheme == .dark)
+                    let selected = session.typography.theme == theme
+                    Button {
+                        session.typography.theme = theme
+                    } label: {
+                        VStack(spacing: 5) {
+                            Text("Aa")
+                                .font(.system(.body, design: .serif).weight(.medium))
+                                .foregroundStyle(Color(nsColor: palette.foregroundColor))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 32)
+                                .background(Color(nsColor: palette.backgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .strokeBorder(selected ? Color.accentColor : Color.secondary.opacity(0.35),
+                                                      lineWidth: selected ? 2 : 1)
+                                }
+                            Text(theme.displayName).font(.caption)
                         }
+                        .contentShape(Rectangle())
                     }
-                    .pickerStyle(.segmented)
-                }
-
-                Toggle("Hyphenation", isOn: $session.typography.hyphenation)
-
-                HStack {
-                    Spacer()
-                    Button("Reset to Defaults") {
-                        session.typography = .default
-                    }
-                    .controlSize(.small)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(theme.displayName)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
-            .padding(16)
         }
-        .frame(width: 340, height: 480)
     }
 
-    private func sliderRow(
-        title: String,
-        value: Binding<Double>,
-        range: ClosedRange<Double>,
-        step: Double,
-        display: String
+    private var fontPicker: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text("Font").font(.subheadline.weight(.medium))
+            Picker("Font", selection: $session.typography.fontFamily) {
+                Text("Publisher Default").tag(nil as String?)
+                Divider()
+                ForEach(Self.systemFamilies, id: \.self) { family in
+                    Text(family).tag(Optional(family))
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func slider(
+        _ title: String, _ value: Binding<Double>, in range: ClosedRange<Double>, step: Double, display: String
     ) -> some View {
-        HStack {
-            Text(title)
-                .font(.caption)
-                .frame(width: 90, alignment: .leading)
+        VStack(spacing: 4) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(display)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            .font(.subheadline)
             Slider(value: value, in: range, step: step)
-            Text(display)
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .frame(width: 52, alignment: .trailing)
-        }
-    }
-
-    private func swatchColor(for theme: ReaderTheme) -> Color {
-        switch theme {
-        case .system: return Color(nsColor: .windowBackgroundColor)
-        case .paper: return Color(red: 0.98, green: 0.97, blue: 0.95)
-        case .sepia: return Color(red: 0.96, green: 0.93, blue: 0.85)
-        case .dark: return Color(red: 0.12, green: 0.12, blue: 0.13)
-        case .oled: return .black
+                .accessibilityLabel(title)
+                .accessibilityValue(display)
         }
     }
 }

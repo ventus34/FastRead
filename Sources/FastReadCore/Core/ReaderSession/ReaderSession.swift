@@ -86,6 +86,7 @@ public final class ReaderSession {
     public var currentEPUBTextOffset: Int?
     public var currentEPUBProgression: Double = 0
     public var currentEPUBPageLabel: String = ""
+    public private(set) var currentEPUBAtEnd = false
     public private(set) var currentPDFVerticalFraction: Double?
     /// Incremented exclusively on explicit programmatic navigation (page/chapter jump, TOC/bookmark/search jump,
     /// slider/button step) so scroll/WebKit views know when to scroll programmatically without fighting passive scroll.
@@ -109,6 +110,7 @@ public final class ReaderSession {
     @ObservationIgnored public var captureWebSnapshotHandler: (@MainActor () async throws -> CGImage)?
     /// Closure registered by `EPUBWebReaderView` to step pages/scroll inside the current reflowable chapter.
     @ObservationIgnored public var epubWebStepHandler: (@MainActor (_ delta: Int) -> Bool)?
+    @ObservationIgnored public var continuousKeyboardScrollHandler: (@MainActor (_ delta: Int, _ byPage: Bool) -> Bool)?
 
     @ObservationIgnored private let autoDetectedWidePages: Set<Int>
     @ObservationIgnored private let stateStore: ReadingStateStore
@@ -443,7 +445,8 @@ public final class ReaderSession {
         requestID: UInt64,
         progression: Double,
         textOffset: Int?,
-        pageLabel: String
+        pageLabel: String,
+        atEnd: Bool = false
     ) {
         guard metadata.format.isEPUB, spineIndex == activePageIndex,
               requestID == navigationRequestID, progression.isFinite else { return }
@@ -452,6 +455,7 @@ public final class ReaderSession {
         currentEPUBProgression = min(1, max(0, progression))
         currentEPUBTextOffset = textOffset
         currentEPUBPageLabel = pageLabel
+        currentEPUBAtEnd = atEnd
         scheduleSave()
     }
 
@@ -660,6 +664,7 @@ public final class ReaderSession {
     private func requestNavigation() {
         presentedSearchResult = nil
         currentPDFVerticalFraction = nil
+        currentEPUBAtEnd = false
         navigationRequestID &+= 1
     }
 

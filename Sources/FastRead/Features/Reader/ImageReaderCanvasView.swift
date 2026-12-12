@@ -152,6 +152,11 @@ struct ImageReaderCanvasView: View {
                     }
                 }
                 .padding(.vertical, 12)
+                .background {
+                    ContinuousScrollKeyboardTarget(session: session)
+                        .frame(width: 1, height: 1)
+                        .allowsHitTesting(false)
+                }
             }
             .onAppear {
                 scrollContinuous(proxy: proxy, to: session.currentPageIndex)

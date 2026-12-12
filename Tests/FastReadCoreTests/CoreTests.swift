@@ -190,6 +190,34 @@ struct CoreTests {
         #expect(await store.state(for: id2) == nil)
     }
 
+    @Test("Folder picker lists books in natural order even when cover images are present")
+    func folderBooksIgnoreLooseImages() async throws {
+        let parent = try TestFixtures.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let library = parent.appendingPathComponent("Book Library", isDirectory: true)
+        let series = library.appendingPathComponent("Series", isDirectory: true)
+        try FileManager.default.createDirectory(at: series, withIntermediateDirectories: true)
+
+        for file in ["Series/Volume 10.PDF", "Series/Volume 2.epub", "Cover.jpg", "Notes.txt", ".Hidden.epub"] {
+            try Data().write(to: library.appendingPathComponent(file))
+        }
+        let outside = parent.appendingPathComponent("Outside.epub")
+        try Data().write(to: outside)
+        try FileManager.default.createSymbolicLink(at: library.appendingPathComponent("Alias.epub"), withDestinationURL: outside)
+
+        let books = try await DocumentLoader.books(inFolderAt: library)
+        #expect(books.map(\.relativePath) == ["Series/Volume 2.epub", "Series/Volume 10.PDF"])
+        #expect(books.map(\.title) == ["Volume 2", "Volume 10"])
+        #expect(try await DocumentLoader.books(inFolderAt: outside).isEmpty)
+
+        let images = parent.appendingPathComponent("Images", isDirectory: true)
+        try FileManager.default.createDirectory(at: images, withIntermediateDirectories: true)
+        let page = try TestFixtures.makeSolidCGImage(width: 20, height: 40, red: 0, green: 0, blue: 0)
+        try TestFixtures.encodePNG(page).write(to: images.appendingPathComponent("1.png"))
+        #expect(try await DocumentLoader.books(inFolderAt: images).isEmpty)
+        #expect(try await DocumentLoader.open(url: images).metadata.format == .imageFolder)
+    }
+
     @Test("ReaderSession scroll sync updates spread index without incrementing navigationRequestID")
     @MainActor
     func scrollSyncVsProgrammaticJump() async throws {

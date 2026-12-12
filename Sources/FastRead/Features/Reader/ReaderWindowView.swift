@@ -5,37 +5,52 @@ import UniformTypeIdentifiers
 
 struct ReaderWindowContainer: View {
     let url: URL
-    @State private var session: ReaderSession?
-    @State private var loadError: String?
+    @State private var content: Content = .opening
+
+    private enum Content {
+        case opening
+        case books([FolderBook])
+        case reader(ReaderSession)
+        case failed(String)
+    }
 
     var body: some View {
         Group {
-            if let session {
+            switch content {
+            case .reader(let session):
                 ReaderWindowView(session: session)
-            } else if let loadError {
-                VStack(spacing: 14) {
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.system(size: 36))
-                        .foregroundStyle(.secondary)
-                    Text("Unable to Open Document")
-                        .font(.title3.bold())
-                    Text(loadError)
-                        .font(.body)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 440)
+                    .frame(minWidth: 420, minHeight: 300)
+            case .books(let books):
+                FolderBooksView(folder: url, books: books)
+            case .failed(let loadError):
+                ContentUnavailableView {
+                    Label("Unable to Open Document", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(loadError).frame(maxWidth: 440)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
+            case .opening:
                 ProgressView("Opening \(url.lastPathComponent)…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .task(id: url) {
+            content = .opening
             do {
-                session = try await ReaderSession.open(url: url)
+                let books = try await DocumentLoader.books(inFolderAt: url)
+                try Task.checkCancellation()
+                if books.isEmpty {
+                    let session = try await ReaderSession.open(url: url)
+                    try Task.checkCancellation()
+                    NSDocumentController.shared.noteNewRecentDocumentURL(session.sourceURL)
+                    content = .reader(session)
+                } else {
+                    content = .books(books)
+                }
+            } catch is CancellationError {
+                return
             } catch {
-                loadError = error.localizedDescription
+                content = .failed(error.localizedDescription)
             }
         }
     }
@@ -44,6 +59,7 @@ struct ReaderWindowContainer: View {
 @MainActor
 private final class ReaderWindowBox {
     weak var window: NSWindow?
+    weak var illustrationBrowser: IllustrationBrowserState?
     var isPresentingOverlay: Bool = false
 }
 
@@ -77,6 +93,7 @@ private struct HostingWindowFinder: NSViewRepresentable {
 struct ReaderWindowView: View {
     @Bindable var session: ReaderSession
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var showSidebar = false
     @State private var showChrome = true
@@ -84,7 +101,8 @@ struct ReaderWindowView: View {
     @State private var showTypographyPopover = false
     @State private var showJumpPopover = false
     @State private var jumpPageInput = ""
-    @State private var showIllustrationsSheet = false
+    @State private var isBrowsingIllustrations = false
+    @State private var illustrationBrowser = IllustrationBrowserState()
     @State private var exportSheetConfig: ExportSheetLaunchConfig?
     @State private var keyMonitor: Any?
     @State private var searchTask: Task<Void, Never>?
@@ -119,9 +137,7 @@ struct ReaderWindowView: View {
                                 )
                             }
                         },
-                        onOpenIllustrations: {
-                            showIllustrationsSheet = true
-                        }
+                        onOpenIllustrations: toggleIllustrations
                     )
                     .frame(width: 248)
                     Divider()
@@ -134,6 +150,15 @@ struct ReaderWindowView: View {
             if showChrome {
                 Divider()
                 bottomNavigationBar
+            }
+        }
+        .allowsHitTesting(!isBrowsingIllustrations)
+        .accessibilityHidden(isBrowsingIllustrations)
+        .overlay {
+            if isBrowsingIllustrations, case .epub(let epub) = session.engine {
+                IllustrationsGalleryView(session: session, epub: epub, browser: illustrationBrowser) {
+                    setBrowsingIllustrations(false)
+                }
             }
         }
         .background(HostingWindowFinder(windowBox: windowBox).frame(width: 0, height: 0))
@@ -149,7 +174,6 @@ struct ReaderWindowView: View {
                     guard let data = item as? Data,
                           let droppedURL = URL(dataRepresentation: data, relativeTo: nil) else { return }
                     Task { @MainActor in
-                        NSDocumentController.shared.noteNewRecentDocumentURL(droppedURL)
                         openWindow(id: "reader", value: droppedURL)
                     }
                 }
@@ -161,9 +185,6 @@ struct ReaderWindowView: View {
         .sheet(item: $exportSheetConfig) { config in
             ExportSheetView(session: session, config: config)
         }
-        .sheet(isPresented: $showIllustrationsSheet) {
-            IllustrationsGalleryView(session: session)
-        }
         .alert("Notice", isPresented: Binding(
             get: { session.errorBannerMessage != nil },
             set: { if !$0 { session.errorBannerMessage = nil } }
@@ -174,7 +195,6 @@ struct ReaderWindowView: View {
         }
         .onChange(of: showJumpPopover) { _, _ in syncOverlayFlag() }
         .onChange(of: showTypographyPopover) { _, _ in syncOverlayFlag() }
-        .onChange(of: showIllustrationsSheet) { _, _ in syncOverlayFlag() }
         .onChange(of: exportSheetConfig?.id) { _, _ in syncOverlayFlag() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
             Task { await session.persistNow() }
@@ -225,7 +245,9 @@ struct ReaderWindowView: View {
                     }
                 )
             } else {
-                EPUBWebReaderView(session: session, epubEngine: epubEngine)
+                let palette = EPUBReaderPalette(theme: session.typography.theme, systemIsDark: colorScheme == .dark)
+                EPUBWebReaderView(session: session, epubEngine: epubEngine, palette: palette)
+                    .background(Color(nsColor: palette.backgroundColor))
             }
         }
     }
@@ -238,116 +260,137 @@ struct ReaderWindowView: View {
             }
             .help("Open Document or Folder (⌘O)")
 
-            Button {
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    showSidebar.toggle()
+            if !isBrowsingIllustrations {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showSidebar.toggle()
+                    }
+                } label: {
+                    Label("Sidebar", systemImage: "sidebar.left")
                 }
-            } label: {
-                Label("Sidebar", systemImage: "sidebar.left")
+                .help("Toggle Sidebar (⌘⇧T)")
             }
-            .help("Toggle Sidebar (⌘⇧T)")
         }
 
         ToolbarItemGroup(placement: .principal) {
-            if session.capabilities.supportsDoublePage || session.capabilities.supportsContinuous {
-                Picker("Layout", selection: $session.layout) {
-                    Text("Single").tag(ReadingLayout.singlePage)
-                    if session.capabilities.supportsDoublePage {
-                        Text("Double").tag(ReadingLayout.doublePage)
-                    }
-                    if session.capabilities.supportsContinuous {
-                        Text("Scroll").tag(ReadingLayout.continuous)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .frame(width: session.capabilities.supportsDoublePage ? 190 : 130)
-            }
-
-            if session.capabilities.supportsTypography {
-                Button {
-                    showTypographyPopover.toggle()
-                } label: {
-                    Text("Aa")
-                        .font(.system(size: 13, weight: .semibold))
-                }
-                .help("Typography & Theme")
-                .popover(isPresented: $showTypographyPopover, arrowEdge: .bottom) {
-                    TypographyPopoverView(session: session)
-                }
-            }
-
-            if session.capabilities.supportsZoom {
-                Menu {
-                    Button("Fit Page") { session.zoomMode = .fitPage }
-                    Button("Fit Width") { session.zoomMode = .fitWidth }
-                    Button("Fit Height") { session.zoomMode = .fitHeight }
-                    Button("Original Size (100%)") { session.zoomMode = .originalSize }
-                    Divider()
-                    Button("Zoom In (⌘+)") { session.zoomIn() }
-                    Button("Zoom Out (⌘-)") { session.zoomOut() }
-                    if session.capabilities.supportsMarginCrop {
-                        Divider()
-                        Toggle("Crop White Margins (Preview)", isOn: $session.cropWhiteMargins)
-                    }
-                } label: {
-                    Label(session.zoomMode.displayName, systemImage: "magnifyingglass")
-                }
-            }
-
-            if session.capabilities.supportsReadingDirection {
-                Button {
-                    session.toggleReadingDirection()
-                } label: {
-                    Label(session.direction.displayName, systemImage: session.direction == .rightToLeft ? "arrow.left.to.line" : "arrow.right.to.line")
-                }
-                .help("Reading Direction: \(session.direction.displayName) (R)")
-            }
-
-            if session.capabilities.supportsSpreadShift && session.layout == .doublePage {
-                Button {
-                    session.togglePairingShift()
-                } label: {
-                    Label("Shift", systemImage: "rectangle.split.2x1")
-                }
-                .help("Shift Page Pairing (S)")
+            if isBrowsingIllustrations {
+                Text("Illustrations")
+                    .font(.callout.weight(.medium))
+            } else {
+                bookToolbarControls
             }
         }
 
         ToolbarItemGroup(placement: .primaryAction) {
-            if session.capabilities.supportsIllustrations {
+            if !isBrowsingIllustrations {
                 Button {
-                    showIllustrationsSheet = true
+                    session.toggleBookmark()
                 } label: {
-                    Label("Illustrations", systemImage: "photo.on.rectangle.angled")
+                    Label("Bookmark", systemImage: session.isCurrentLocationBookmarked ? "bookmark.fill" : "bookmark")
                 }
-                .help("Illustrations Only (⌘⇧I)")
-            }
+                .help("Toggle Bookmark (⌘B)")
 
-            Button {
-                session.toggleBookmark()
-            } label: {
-                Label("Bookmark", systemImage: session.isCurrentLocationBookmarked ? "bookmark.fill" : "bookmark")
+                Button {
+                    openDefaultExport()
+                } label: {
+                    Label("Export", systemImage: "square.and.arrow.up")
+                }
+                .help("Export Page or Spread (⌘E)")
             }
-            .help("Toggle Bookmark (⌘B)")
+        }
+    }
 
-            Button {
-                openDefaultExport()
-            } label: {
-                Label("Export", systemImage: "square.and.arrow.up")
+    @ViewBuilder
+    private var bookToolbarControls: some View {
+        if session.capabilities.supportsDoublePage || session.capabilities.supportsContinuous {
+            Picker("Layout", selection: $session.layout) {
+                Text("Single").tag(ReadingLayout.singlePage)
+                if session.capabilities.supportsDoublePage {
+                    Text("Double").tag(ReadingLayout.doublePage)
+                }
+                if session.capabilities.supportsContinuous {
+                    Text("Scroll").tag(ReadingLayout.continuous)
+                }
             }
-            .help("Export Page or Spread (⌘E)")
+            .pickerStyle(.segmented)
+            .frame(width: session.capabilities.supportsDoublePage ? 190 : 130)
+            .help(session.layout == .continuous ? "Scroll with ↑ and ↓" : "Reading Layout")
+        }
+
+        if session.capabilities.supportsTypography {
+            Button {
+                showTypographyPopover.toggle()
+            } label: {
+                Text("Aa")
+                    .font(.system(size: 13, weight: .semibold))
+            }
+            .accessibilityLabel("Typography & Theme")
+            .help("Typography & Theme")
+            .popover(isPresented: $showTypographyPopover, arrowEdge: .bottom) {
+                TypographyPopoverView(session: session)
+            }
+        }
+
+        if session.capabilities.supportsZoom {
+            Menu {
+                Button("Fit Page") { session.zoomMode = .fitPage }
+                Button("Fit Width") { session.zoomMode = .fitWidth }
+                Button("Fit Height") { session.zoomMode = .fitHeight }
+                Button("Original Size (100%)") { session.zoomMode = .originalSize }
+                Divider()
+                Button("Zoom In (⌘+)") { session.zoomIn() }
+                Button("Zoom Out (⌘-)") { session.zoomOut() }
+                if session.capabilities.supportsMarginCrop {
+                    Divider()
+                    Toggle("Crop White Margins (Preview)", isOn: $session.cropWhiteMargins)
+                }
+            } label: {
+                Label(session.zoomMode.displayName, systemImage: "magnifyingglass")
+            }
+        }
+
+        if session.capabilities.supportsReadingDirection {
+            Button {
+                session.toggleReadingDirection()
+            } label: {
+                Label(session.direction.displayName, systemImage: session.direction == .rightToLeft ? "arrow.left.to.line" : "arrow.right.to.line")
+            }
+            .help("Reading Direction: \(session.direction.displayName) (R)")
+        }
+
+        if session.capabilities.supportsSpreadShift && session.layout == .doublePage {
+            Button {
+                session.togglePairingShift()
+            } label: {
+                Label("Shift", systemImage: "rectangle.split.2x1")
+            }
+            .help("Shift Page Pairing (S)")
+        }
+        if session.metadata.format.isEPUB {
+            Button(action: toggleIllustrations) {
+                HStack(spacing: 5) {
+                    Image(systemName: "photo.on.rectangle.angled")
+                    Text("Illustrations")
+                }
+                .fixedSize()
+            }
+            .accessibilityLabel("Illustrations")
+            .help("Browse Illustrations (⌘⇧I)")
         }
     }
 
     private var bottomNavigationBar: some View {
-        HStack(spacing: 12) {
+        let isReflowable = session.metadata.format == .epubReflowable
+        let jumpLabel = isReflowable ? "Section" : "Page"
+        return HStack(spacing: 12) {
             Button {
                 session.previousPage()
             } label: {
                 Image(systemName: "chevron.left")
             }
+            .accessibilityLabel("Previous Page")
             .buttonStyle(.borderless)
-            .disabled(session.metadata.format == .epubReflowable
+            .disabled(isReflowable
                       ? (session.currentEPUBSpineIndex == 0 && session.currentEPUBProgression <= 0.001)
                       : session.currentSpreadIndex == 0)
 
@@ -364,9 +407,10 @@ struct ReaderWindowView: View {
             } label: {
                 Image(systemName: "chevron.right")
             }
+            .accessibilityLabel("Next Page")
             .buttonStyle(.borderless)
-            .disabled(session.metadata.format == .epubReflowable
-                      ? (session.currentEPUBSpineIndex + 1 >= session.totalPages && session.currentEPUBProgression >= 0.999)
+            .disabled(isReflowable
+                      ? (session.currentEPUBSpineIndex + 1 >= session.totalPages && session.currentEPUBAtEnd)
                       : session.currentSpreadIndex + 1 >= session.spreads.count)
 
             Button {
@@ -381,10 +425,10 @@ struct ReaderWindowView: View {
             .buttonStyle(.plain)
             .popover(isPresented: $showJumpPopover, arrowEdge: .top) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Go to Page (1–\(max(1, session.totalPages)))")
+                    Text("Go to \(jumpLabel) (1–\(max(1, session.totalPages)))")
                         .font(.caption.weight(.semibold))
                     HStack {
-                        TextField("Page", text: $jumpPageInput)
+                        TextField(jumpLabel, text: $jumpPageInput)
                             .frame(width: 80)
                             .onSubmit { submitJumpToPage() }
                         Button("Go") { submitJumpToPage() }
@@ -449,8 +493,21 @@ struct ReaderWindowView: View {
     private func syncOverlayFlag() {
         windowBox.isPresentingOverlay = showJumpPopover
             || showTypographyPopover
-            || showIllustrationsSheet
             || (exportSheetConfig != nil)
+        windowBox.illustrationBrowser = isBrowsingIllustrations ? illustrationBrowser : nil
+    }
+
+    private func toggleIllustrations() {
+        setBrowsingIllustrations(!isBrowsingIllustrations)
+    }
+
+    private func setBrowsingIllustrations(_ showing: Bool) {
+        guard session.metadata.format.isEPUB else { return }
+        showJumpPopover = false
+        showTypographyPopover = false
+        isBrowsingIllustrations = showing
+        if showing { windowBox.window?.makeFirstResponder(nil) }
+        syncOverlayFlag()
     }
 
     private func triggerSearch() {
@@ -527,9 +584,9 @@ struct ReaderWindowView: View {
             },
             openExportPage: { openDefaultExport() },
             openExportSpread: { openCurrentSpreadExport() },
-            openIllustrations: { showIllustrationsSheet = true },
-            nextPage: { session.nextPage() },
-            previousPage: { session.previousPage() },
+            toggleIllustrations: toggleIllustrations,
+            nextPage: { if isBrowsingIllustrations { illustrationBrowser.step(1) } else { session.nextPage() } },
+            previousPage: { if isBrowsingIllustrations { illustrationBrowser.step(-1) } else { session.previousPage() } },
             toggleDoublePage: { session.toggleDoublePage() },
             toggleDirection: { session.toggleReadingDirection() },
             togglePairingShift: { session.togglePairingShift() },
@@ -539,22 +596,16 @@ struct ReaderWindowView: View {
             zoomIn: { session.zoomIn() },
             zoomOut: { session.zoomOut() },
             resetZoom: { session.resetZoom() },
-            capabilities: session.capabilities
+            capabilities: session.capabilities,
+            canBrowseIllustrations: session.metadata.format.isEPUB,
+            isBrowsingIllustrations: isBrowsingIllustrations
         )
     }
 
     @MainActor
     private func openFileOrFolderPanel() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = true
-        panel.allowedContentTypes = [.pdf, .epub, .folder, .zip, .cbz]
-        if panel.runModal() == .OK {
-            for url in panel.urls {
-                NSDocumentController.shared.noteNewRecentDocumentURL(url)
-                openWindow(id: "reader", value: url)
-            }
+        for url in ReaderSourcePicker.choose() {
+            openWindow(id: "reader", value: url)
         }
     }
 
@@ -570,12 +621,39 @@ struct ReaderWindowView: View {
                 return event
             }
             if let responder = hostWindow.firstResponder,
-               responder is NSText || responder is NSTextField {
+               responder is NSText || responder is NSTextField || responder is NSTableView ||
+               responder is NSSegmentedControl || responder is NSSlider {
                 return event
             }
             let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             if modifiers.contains(.command) || modifiers.contains(.control) || modifiers.contains(.option) {
                 return event
+            }
+
+            if let browser = box.illustrationBrowser {
+                guard !browser.showsGrid else { return event }
+                switch event.keyCode {
+                case 123: browser.step(-1)
+                case 124: browser.step(1)
+                case 49: browser.step(modifiers.contains(.shift) ? -1 : 1)
+                default: return event
+                }
+                return nil
+            }
+
+            if session.layout == .continuous {
+                let backwardIsLeft = session.metadata.format == .epubReflowable || session.direction == .leftToRight
+                let step: (delta: Int, byPage: Bool)? = switch event.keyCode {
+                case 123: (backwardIsLeft ? -1 : 1, true)
+                case 124: (backwardIsLeft ? 1 : -1, true)
+                case 125: (1, false)
+                case 126: (-1, false)
+                case 49: (modifiers.contains(.shift) ? -1 : 1, true)
+                default: nil
+                }
+                if let step, session.continuousKeyboardScrollHandler?(step.delta, step.byPage) == true {
+                    return nil
+                }
             }
 
             switch event.keyCode {

@@ -3,273 +3,335 @@ import FastReadCore
 import SwiftUI
 
 struct IllustrationsGalleryView: View {
-    @Bindable var session: ReaderSession
-    @Environment(\.dismiss) private var dismiss
+    let session: ReaderSession
+    let epub: EPUBDocumentEngine
+    @Bindable var browser: IllustrationBrowserState
+    let onClose: () -> Void
 
-    @State private var items: [IllustrationItem] = []
-    @State private var thumbnails: [String: NSImage] = [:]
-    @State private var inFlightThumbIDs: Set<String> = []
-    @State private var visibleThumbIDs: Set<String> = []
+    @Environment(\.displayScale) private var displayScale
+    @State private var preview: Preview?
+    @State private var failedPreviewPath: String?
+    @State private var showsActualSize = false
+    @State private var isSelecting = false
     @State private var selectedIDs: Set<String> = []
-    @State private var hideSmallOrnaments = true
-    @State private var hideDuplicates = true
-    @State private var previewItem: IllustrationItem?
-    @State private var previewFullImage: NSImage?
-    @State private var exportProgressText: String?
+    @State private var isExporting = false
+    @State private var exportStatus: String?
 
-    private let columns = [GridItem(.adaptive(minimum: 150, maximum: 200), spacing: 14)]
+    private struct Preview {
+        let path: String
+        let image: NSImage
+
+        var filename: String { (path as NSString).lastPathComponent }
+    }
+
+    private let columns = [GridItem(.adaptive(minimum: 146, maximum: 224), spacing: 14)]
+
+    private var previewPath: String? { browser.showsGrid ? nil : browser.current?.archivePath }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Illustrations Only")
-                        .font(.headline)
-                    Text("\(items.count) image\(items.count == 1 ? "" : "s") extracted losslessly from EPUB")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Toggle("Hide Ornaments", isOn: $hideSmallOrnaments)
-                Toggle("Hide Duplicates", isOn: $hideDuplicates)
-                Button("Done") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-            }
-            .padding()
-
+            controls
             Divider()
 
-            if items.isEmpty {
-                VStack(spacing: 10) {
-                    Spacer()
-                    Image(systemName: "photo.on.rectangle.angled")
-                        .font(.system(size: 36))
-                        .foregroundStyle(.tertiary)
-                    Text("No illustrations match the current filters")
-                        .foregroundStyle(.secondary)
-                    Spacer()
+            Group {
+                if let items = browser.items {
+                    if items.isEmpty {
+                        emptyGallery
+                    } else if browser.showsGrid {
+                        thumbnailGrid(items)
+                    } else if let item = browser.current {
+                        previewPane(item)
+                    }
+                } else {
+                    ProgressView("Finding illustrations…")
                 }
-            } else {
-                ScrollView {
-                    LazyVGrid(columns: columns, spacing: 14) {
-                        ForEach(items) { item in
-                            let isSelected = selectedIDs.contains(item.id)
-                            VStack(alignment: .leading, spacing: 6) {
-                                ZStack(alignment: .topTrailing) {
-                                    if let thumb = thumbnails[item.id] {
-                                        Image(nsImage: thumb)
-                                            .resizable()
-                                            .aspectRatio(contentMode: .fit)
-                                            .frame(height: 150)
-                                            .frame(maxWidth: .infinity)
-                                            .background(Color.secondary.opacity(0.08))
-                                            .clipShape(RoundedRectangle(cornerRadius: 6))
-                                    } else {
-                                        RoundedRectangle(cornerRadius: 6)
-                                            .fill(Color.secondary.opacity(0.1))
-                                            .frame(height: 150)
-                                            .onAppear { loadThumb(for: item) }
-                                    }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                                    HStack(spacing: 4) {
-                                        Button {
-                                            openPreview(item)
-                                        } label: {
-                                            Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                                .font(.caption2.weight(.semibold))
-                                                .padding(4)
-                                                .background(.ultraThinMaterial, in: Circle())
-                                        }
-                                        .buttonStyle(.plain)
-                                        .help("Preview Full Resolution")
+            if let items = browser.items, !items.isEmpty {
+                Divider()
+                if browser.showsGrid {
+                    gridFooter(items)
+                } else if let item = browser.current {
+                    previewFooter(item, count: items.count)
+                }
+            }
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .task { await browser.load(from: epub) }
+        .task(id: previewPath) {
+            if let previewPath { await loadPreview(at: previewPath) }
+        }
+        .onChange(of: browser.items) { _, items in
+            selectedIDs.formIntersection((items ?? []).map(\.id))
+        }
+        .onChange(of: browser.showsGrid) { _, showsGrid in
+            if !showsGrid { finishSelecting() }
+        }
+    }
 
-                                        Text(item.fileExtension.uppercased())
-                                            .font(.caption2.weight(.semibold))
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 2)
-                                            .background(.ultraThinMaterial, in: Capsule())
-                                    }
-                                    .padding(6)
-                                }
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .stroke(isSelected ? Color.accentColor : Color.clear, lineWidth: 2.5)
-                                )
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    if NSEvent.modifierFlags.contains(.option) {
-                                        openPreview(item)
-                                    } else if isSelected {
-                                        selectedIDs.remove(item.id)
-                                    } else {
-                                        selectedIDs.insert(item.id)
-                                    }
-                                }
-                                .onAppear {
-                                    visibleThumbIDs.insert(item.id)
-                                    loadThumb(for: item)
-                                }
-                                .onDisappear {
-                                    visibleThumbIDs.remove(item.id)
-                                    pruneOffscreenThumbnailsIfNeeded()
-                                }
-                                .contextMenu {
-                                    Button("Preview Full Resolution") { openPreview(item) }
-                                    Button("Go to Location in Book") {
-                                        session.applyLocator(item.locator)
-                                        dismiss()
-                                    }
-                                    Divider()
-                                    Button("Export Original File…") { exportSingleOriginal(item) }
-                                }
+    private var controls: some View {
+        HStack(spacing: 10) {
+            Button(action: onClose) {
+                Label("Back to Book", systemImage: "chevron.left")
+            }
+            .keyboardShortcut(.cancelAction)
 
-                                Text(item.filename)
-                                    .font(.caption)
-                                    .lineLimit(1)
-                                Text("\(item.pixelWidth) × \(item.pixelHeight) · \(item.chapterTitle)")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
+            Spacer(minLength: 4)
+
+            Button {
+                browser.showsGrid.toggle()
+            } label: {
+                Label(browser.showsGrid ? "Single Image" : "Thumbnails",
+                      systemImage: browser.showsGrid ? "photo" : "square.grid.2x2")
+            }
+            .disabled(browser.current == nil)
+
+            Menu {
+                Toggle("Hide Small Images", isOn: $browser.hidesSmallImages)
+                Toggle("Hide Duplicates", isOn: $browser.hidesDuplicates)
+            } label: {
+                Label("Filter Illustrations", systemImage: "line.3.horizontal.decrease")
+                    .labelStyle(.iconOnly)
+            }
+            .menuIndicator(.hidden)
+            .help("Filter Illustrations")
+            .disabled(browser.items == nil)
+
+            Menu {
+                if browser.showsGrid {
+                    Button(isSelecting ? "Done Selecting" : "Select Images for Export") {
+                        if isSelecting {
+                            finishSelecting()
+                        } else {
+                            isSelecting = true
                         }
                     }
-                    .padding()
+                } else if let item = browser.current {
+                    Toggle("Actual Size (100%)", isOn: $showsActualSize)
+                    Button("Read This Section") { openInBook(item) }
+                    Divider()
+                    Button("Export Original…") { exportOriginal(item) }
                 }
+            } label: {
+                Label("Illustration Actions", systemImage: "ellipsis.circle")
+                    .labelStyle(.iconOnly)
             }
-
-            Divider()
-
-            HStack {
-                if let progress = exportProgressText {
-                    Text(progress)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("\(selectedIDs.count) selected")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("Select All") {
-                    selectedIDs = Set(items.map(\.id))
-                }
-                Button("Export Selected (Original)…") {
-                    exportSelectedToFolder()
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(selectedIDs.isEmpty)
-            }
-            .padding()
+            .menuIndicator(.hidden)
+            .help("Illustration Actions")
+            .disabled(browser.current == nil)
         }
-        .frame(width: 780, height: 600)
-        .onChange(of: hideSmallOrnaments) { _, _ in reloadItems() }
-        .onChange(of: hideDuplicates) { _, _ in reloadItems() }
-        .task { reloadItems() }
-        .sheet(item: $previewItem) { item in
-            VStack(spacing: 12) {
-                HStack {
-                    VStack(alignment: .leading) {
-                        Text(item.filename).font(.headline)
-                        Text("\(item.pixelWidth) × \(item.pixelHeight) · \(ByteCountFormatter.string(fromByteCount: Int64(item.byteSize), countStyle: .file)) · Original \(item.fileExtension.uppercased())")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("Go to Book Location") {
-                        session.applyLocator(item.locator)
-                        previewItem = nil
-                        dismiss()
-                    }
-                    Button("Export Original…") { exportSingleOriginal(item) }
-                        .buttonStyle(.borderedProminent)
-                    Button("Close") { previewItem = nil }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(.bar)
+    }
+
+    private var emptyGallery: some View {
+        ContentUnavailableView {
+            Label("No Illustrations", systemImage: "photo.on.rectangle")
+        } description: {
+            Text(browser.hidesSmallImages || browser.hidesDuplicates
+                 ? "No images match the current filters."
+                 : "FastRead found no images to display in this EPUB.")
+        } actions: {
+            if browser.hidesSmallImages || browser.hidesDuplicates {
+                Button("Show All Images") {
+                    browser.hidesSmallImages = false
+                    browser.hidesDuplicates = false
                 }
-                if let img = previewFullImage {
-                    Image(nsImage: img)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+
+    private func previewPane(_ item: IllustrationItem) -> some View {
+        GeometryReader { geometry in
+            let isLoading = preview?.path != item.archivePath && failedPreviewPath != item.archivePath
+            Group {
+                if failedPreviewPath == item.archivePath {
+                    ContentUnavailableView("Unable to Display Image", systemImage: "photo.badge.exclamationmark")
+                } else if let preview {
+                    if showsActualSize {
+                        ScrollView([.horizontal, .vertical]) {
+                            Image(nsImage: preview.image)
+                                .resizable()
+                                .interpolation(.high)
+                                .frame(width: preview.image.size.width / displayScale,
+                                       height: preview.image.size.height / displayScale)
+                                .accessibilityLabel(preview.filename)
+                                .padding(16)
+                                .frame(minWidth: geometry.size.width, minHeight: geometry.size.height)
+                        }
+                        .id(preview.path)
+                    } else {
+                        Image(nsImage: preview.image)
+                            .resizable()
+                            .interpolation(.high)
+                            .scaledToFit()
+                            .accessibilityLabel(preview.filename)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .padding(20)
+                    }
                 } else {
+                    ProgressView("Loading illustration…")
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .topTrailing) {
+                if isLoading, preview != nil {
                     ProgressView()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .controlSize(.small)
+                        .accessibilityLabel("Loading illustration")
+                        .padding(12)
                 }
             }
-            .padding()
-            .frame(width: 720, height: 560)
-        }
-    }
-
-    private func reloadItems() {
-        guard case .epub(let epub) = session.engine else { return }
-        Task {
-            items = await epub.illustrations(
-                hideSmallOrnaments: hideSmallOrnaments,
-                hideDuplicates: hideDuplicates
-            )
-            selectedIDs = selectedIDs.intersection(Set(items.map(\.id)))
-        }
-    }
-
-    private func pruneOffscreenThumbnailsIfNeeded() {
-        let maxResident = 120
-        guard thumbnails.count > maxResident else { return }
-        for key in Array(thumbnails.keys) where !visibleThumbIDs.contains(key) {
-            thumbnails.removeValue(forKey: key)
-            if thumbnails.count <= maxResident / 2 {
-                break
+            .contextMenu {
+                Button(showsActualSize ? "Fit Image" : "Actual Size (100%)") {
+                    showsActualSize.toggle()
+                }
+                Button("Read This Section") { openInBook(item) }
+                Button("Export Original…") { exportOriginal(item) }
             }
         }
     }
 
-    private func loadThumb(for item: IllustrationItem) {
-        guard thumbnails[item.id] == nil,
-              !inFlightThumbIDs.contains(item.id),
-              case .epub(let epub) = session.engine else { return }
-        inFlightThumbIDs.insert(item.id)
-        Task {
-            defer { inFlightThumbIDs.remove(item.id) }
-            if let raw = try? await epub.rawAssetData(at: item.archivePath),
-               let cg = try? ImageDecoder.decodeThumbnail(data: raw, maxPixelSize: 280) {
-                thumbnails[item.id] = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-                pruneOffscreenThumbnailsIfNeeded()
+    private func previewFooter(_ item: IllustrationItem, count: Int) -> some View {
+        HStack(spacing: 14) {
+            Button {
+                browser.step(-1)
+            } label: {
+                Label("Previous Illustration", systemImage: "chevron.left")
+                    .labelStyle(.iconOnly)
+            }
+            .help("Previous Illustration (←)")
+            .disabled(!browser.hasPrevious)
+
+            VStack(spacing: 2) {
+                Text("\(browser.index + 1) of \(count)")
+                    .font(.callout.monospacedDigit())
+                    .accessibilityIdentifier("illustration-position")
+                Text(item.chapterTitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+
+            Button {
+                browser.step(1)
+            } label: {
+                Label("Next Illustration", systemImage: "chevron.right")
+                    .labelStyle(.iconOnly)
+            }
+            .help("Next Illustration (→)")
+            .disabled(!browser.hasNext)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.bar)
+    }
+
+    private func thumbnailGrid(_ items: [IllustrationItem]) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVGrid(columns: columns, spacing: 14) {
+                    ForEach(items) { item in
+                        let selected = isSelecting ? selectedIDs.contains(item.id) : browser.current?.id == item.id
+                        Button {
+                            if isSelecting {
+                                if !selectedIDs.insert(item.id).inserted { selectedIDs.remove(item.id) }
+                            } else {
+                                browser.show(item)
+                            }
+                        } label: {
+                            IllustrationThumbnail(epub: epub, item: item, selected: selected)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .id(item.id)
+                        .contextMenu {
+                            Button("Open Illustration") { browser.show(item) }
+                            Button("Read This Section") { openInBook(item) }
+                            Button("Export Original…") { exportOriginal(item) }
+                        }
+                    }
+                }
+                .padding(14)
+            }
+            .onAppear {
+                if let id = browser.current?.id { proxy.scrollTo(id, anchor: .center) }
             }
         }
     }
 
-    private func openPreview(_ item: IllustrationItem) {
-        previewFullImage = nil
-        previewItem = item
-        guard case .epub(let epub) = session.engine else { return }
-        Task {
-            if let raw = try? await epub.rawAssetData(at: item.archivePath),
-               let cg = try? ImageDecoder.decodeImage(data: raw) {
-                previewFullImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+    private func gridFooter(_ items: [IllustrationItem]) -> some View {
+        HStack(spacing: 12) {
+            Group {
+                if let exportStatus {
+                    Text(exportStatus)
+                } else if isSelecting {
+                    Text("\(selectedIDs.count) selected")
+                } else {
+                    Text("^[\(items.count) illustration](inflect: true)")
+                }
             }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            Spacer()
+            if isSelecting {
+                Button("Select All") { selectedIDs = Set(items.map(\.id)) }
+                    .disabled(isExporting)
+                Button("Export Selected…") { exportSelected() }
+                    .disabled(selectedIDs.isEmpty || isExporting)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(.bar)
+    }
+
+    private func loadPreview(at path: String) async {
+        guard preview?.path != path else { return }
+        failedPreviewPath = nil
+        do {
+            let image = try await epub.decodedIllustration(at: path)
+            guard !Task.isCancelled, previewPath == path else { return }
+            preview = Preview(path: path, image: NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height)))
+        } catch {
+            if !Task.isCancelled, previewPath == path { failedPreviewPath = path }
         }
     }
 
-    private func exportSingleOriginal(_ item: IllustrationItem) {
-        guard case .epub(let epub) = session.engine else { return }
+    private func openInBook(_ item: IllustrationItem) {
+        session.applyLocator(item.locator)
+        onClose()
+    }
+
+    private func finishSelecting() {
+        isSelecting = false
+        selectedIDs.removeAll()
+        if !isExporting { exportStatus = nil }
+    }
+
+    private func exportOriginal(_ item: IllustrationItem) {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = ExportNaming.illustrationFilename(
             bookTitle: session.metadata.title,
             oneBasedIndex: item.occurrenceIndex,
             fileExtension: item.fileExtension
         )
-        guard panel.runModal() == .OK, let destURL = panel.url else { return }
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
         Task {
             do {
                 let raw = try await epub.rawAssetData(at: item.archivePath)
-                try ExportService.exportOriginalBytes(raw, to: destURL, sourceDocumentURL: session.sourceURL)
+                try ExportService.exportOriginalBytes(raw, to: destination, sourceDocumentURL: session.sourceURL)
             } catch {
                 session.errorBannerMessage = error.localizedDescription
             }
         }
     }
 
-    private func exportSelectedToFolder() {
-        guard case .epub(let epub) = session.engine else { return }
-        let chosen = items.filter { selectedIDs.contains($0.id) }
+    private func exportSelected() {
+        let chosen = (browser.items ?? []).filter { selectedIDs.contains($0.id) }
         guard !chosen.isEmpty else { return }
 
         let panel = NSOpenPanel()
@@ -277,24 +339,26 @@ struct IllustrationsGalleryView: View {
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
         panel.prompt = "Export Here"
-        guard panel.runModal() == .OK, let folderURL = panel.url else { return }
+        guard panel.runModal() == .OK, let directory = panel.url else { return }
 
         let bookTitle = session.metadata.title
         let sourceURL = session.sourceURL
-
+        isExporting = true
+        exportStatus = "Exporting illustrations…"
         Task {
+            defer { isExporting = false }
             do {
                 _ = try await ExportService.batchExport(
                     itemCount: chosen.count,
-                    destinationDirectory: folderURL,
+                    destinationDirectory: directory,
                     sourceDocumentURL: sourceURL,
                     progress: { done, total in
                         Task { @MainActor in
-                            exportProgressText = "Exported \(done) of \(total)…"
+                            if isExporting { exportStatus = "Exported \(done) of \(total)…" }
                         }
                     },
-                    itemHandler: { idx, dir in
-                        let item = chosen[idx]
+                    itemHandler: { index, directory in
+                        let item = chosen[index]
                         let raw = try await epub.rawAssetData(at: item.archivePath)
                         let name = ExportNaming.illustrationFilename(
                             bookTitle: bookTitle,
@@ -302,14 +366,69 @@ struct IllustrationsGalleryView: View {
                             fileExtension: item.fileExtension
                         )
                         return try ExportService.exportNewFile(
-                            raw, named: name, in: dir, sourceDocumentURL: sourceURL
+                            raw, named: name, in: directory, sourceDocumentURL: sourceURL
                         )
                     }
                 )
-                exportProgressText = "Exported \(chosen.count) original files."
+                exportStatus = "Exported \(chosen.count) original files."
             } catch {
-                exportProgressText = error.localizedDescription
+                exportStatus = error.localizedDescription
             }
         }
+    }
+}
+
+private struct IllustrationThumbnail: View {
+    let epub: EPUBDocumentEngine
+    let item: IllustrationItem
+    let selected: Bool
+
+    @State private var image: NSImage?
+    @State private var failed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.10))
+                if let image {
+                    Image(nsImage: image)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFit()
+                        .padding(6)
+                } else if failed {
+                    Image(systemName: "photo.badge.exclamationmark")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+            }
+            .frame(height: 154)
+            .overlay {
+                if selected {
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(Color.accentColor, lineWidth: 2)
+                }
+            }
+            Text(item.filename)
+                .font(.caption)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(item.filename)
+        .accessibilityHint(item.chapterTitle)
+        .task(id: item.archivePath, priority: .utility) {
+            guard image == nil, !failed else { return }
+            do {
+                let pixels = try await epub.illustrationThumbnail(at: item.archivePath, maxPixelSize: 420)
+                guard !Task.isCancelled else { return }
+                image = NSImage(cgImage: pixels, size: NSSize(width: pixels.width, height: pixels.height))
+            } catch {
+                if !Task.isCancelled { failed = true }
+            }
+        }
+        .onDisappear { image = nil }
     }
 }

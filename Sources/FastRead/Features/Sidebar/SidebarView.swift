@@ -55,12 +55,12 @@ struct SidebarView: View {
                 bookmarksView
             }
 
-            if session.capabilities.supportsIllustrations {
+            if session.metadata.format.isEPUB {
                 Divider()
                 Button {
                     onOpenIllustrations()
                 } label: {
-                    Label("Illustrations Only…", systemImage: "photo.on.rectangle.angled")
+                    Label("Illustrations", systemImage: "photo.on.rectangle.angled")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)

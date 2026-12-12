@@ -14,7 +14,6 @@ struct FastReadApp: App {
             WelcomeView()
                 .onAppear {
                     appDelegate.openDocumentHandler = { url in
-                        NSDocumentController.shared.noteNewRecentDocumentURL(url)
                         openWindow(id: "reader", value: url)
                     }
                     appDelegate.flushPendingURLs()
@@ -41,22 +40,8 @@ struct FastReadApp: App {
 
     @MainActor
     private func openFileOrFolderPanel() {
-        let panel = NSOpenPanel()
-        panel.title = "Open Book, Comic, PDF, or Image Folder"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = true
-        var types: [UTType] = [.pdf, .epub, .folder, .zip]
-        if let cbzType = UTType(filenameExtension: "cbz") {
-            types.append(cbzType)
-        }
-        panel.allowedContentTypes = types
-
-        if panel.runModal() == .OK {
-            for url in panel.urls {
-                NSDocumentController.shared.noteNewRecentDocumentURL(url)
-                openWindow(id: "reader", value: url)
-            }
+        for url in ReaderSourcePicker.choose() {
+            openWindow(id: "reader", value: url)
         }
     }
 }
@@ -90,6 +75,15 @@ final class FastReadAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-extension UTType {
-    static let cbz = UTType(filenameExtension: "cbz") ?? .zip
+@MainActor
+enum ReaderSourcePicker {
+    static func choose() -> [URL] {
+        let panel = NSOpenPanel()
+        panel.title = "Open Book or Folder"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.pdf, .epub, .folder, .zip, UTType(filenameExtension: "cbz") ?? .zip]
+        return panel.runModal() == .OK ? panel.urls : []
+    }
 }
