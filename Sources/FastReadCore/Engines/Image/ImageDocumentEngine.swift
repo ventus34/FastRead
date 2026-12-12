@@ -5,6 +5,9 @@ public actor ImageDocumentEngine {
     public let metadata: DocumentMetadata
     public let provider: AssetProvider
     public let cache: ImageCache
+    public let toc: [TOCItem]
+    public let comicInfo: ComicInfo?
+    public let comicInfoWidePages: Set<Int>
 
     private var dimensionsCache: [Int: PixelDimensions] = [:]
     private var widePageIndicesCache: Set<Int>?
@@ -22,24 +25,79 @@ public actor ImageDocumentEngine {
 
         let provider: AssetProvider
         let format: DocumentFormat
+        let comicInfo: ComicInfo?
+
         if isDir.boolValue {
-            provider = try FolderAssetProvider(folderURL: resolved, preScanned: preScannedFolderImages)
+            let folderProvider = try FolderAssetProvider(folderURL: resolved, preScanned: preScannedFolderImages)
+            provider = folderProvider
             format = .imageFolder
+            comicInfo = folderProvider.comicInfo
         } else {
-            provider = try CBZAssetProvider(cbzURL: resolved)
-            format = .cbz
+            let ext = resolved.pathExtension.lowercased()
+            switch ext {
+            case "cbr", "rar":
+                let libProvider = try LibArchiveAssetProvider(url: resolved)
+                provider = libProvider
+                format = .cbr
+                comicInfo = libProvider.comicInfo
+            case "cb7", "7z":
+                let libProvider = try LibArchiveAssetProvider(url: resolved)
+                provider = libProvider
+                format = .cb7
+                comicInfo = libProvider.comicInfo
+            default:
+                let cbzProvider = try CBZAssetProvider(cbzURL: resolved)
+                provider = cbzProvider
+                format = .cbz
+                comicInfo = cbzProvider.comicInfo
+            }
         }
 
         self.provider = provider
         self.cache = cache
-        let title = resolved.deletingPathExtension().lastPathComponent
+        self.comicInfo = comicInfo
+
+        let fallbackTitle = resolved.deletingPathExtension().lastPathComponent
+        let title = (comicInfo?.title?.isEmpty == false)
+            ? comicInfo!.title!
+            : (fallbackTitle.isEmpty ? resolved.lastPathComponent : fallbackTitle)
+
         self.metadata = DocumentMetadata(
-            title: title.isEmpty ? resolved.lastPathComponent : title,
+            title: title,
+            author: comicInfo?.author,
+            language: comicInfo?.language,
+            series: comicInfo?.series,
+            volume: comicInfo?.volume ?? comicInfo?.number,
+            summary: comicInfo?.summary,
             format: format,
             pageCount: provider.entries.count,
-            defaultDirection: .leftToRight,
+            defaultDirection: comicInfo?.isMangaRTL == true ? .rightToLeft : .leftToRight,
             defaultLayout: .singlePage
         )
+
+        let pageCount = provider.entries.count
+        var validWide = Set<Int>()
+        if let rawWide = comicInfo?.widePageIndices {
+            for idx in rawWide where idx >= 0 && idx < pageCount {
+                validWide.insert(idx)
+            }
+        }
+        self.comicInfoWidePages = validWide
+
+        var tocItems: [TOCItem] = []
+        if let bookmarks = comicInfo?.bookmarks {
+            for bm in bookmarks where bm.pageIndex >= 0 && bm.pageIndex < pageCount {
+                let assetID = provider.entries[bm.pageIndex].relativePath
+                tocItems.append(
+                    TOCItem(
+                        id: "comicinfo-\(bm.pageIndex)-\(bm.title)",
+                        title: bm.title,
+                        locator: .image(assetID: assetID, fallbackIndex: bm.pageIndex)
+                    )
+                )
+            }
+        }
+        self.toc = tocItems
     }
 
     public nonisolated var pageCount: Int {
@@ -77,14 +135,30 @@ public actor ImageDocumentEngine {
         if let cached = dimensionsCache[index] {
             return cached
         }
-        let raw = try provider.readRawData(at: index)
-        let dims = try ImageDecoder.readImageSize(data: raw)
+        let dims: PixelDimensions
+        if let folderProvider = provider as? FolderAssetProvider,
+           let fileURL = folderProvider.fileURL(at: index) {
+            dims = try ImageDecoder.readImageSize(url: fileURL)
+        } else {
+            let raw = try provider.readRawData(at: index)
+            dims = try ImageDecoder.readImageSize(data: raw)
+        }
         dimensionsCache[index] = dims
         return dims
     }
 
+    public func technicalInfo(at index: Int) -> ImageTechnicalInfo? {
+        if let folderProvider = provider as? FolderAssetProvider,
+           let fileURL = folderProvider.fileURL(at: index) {
+            return ImageDecoder.inspectImageInfo(url: fileURL)
+        }
+        guard let raw = try? provider.readRawData(at: index) else { return nil }
+        return ImageDecoder.inspectImageInfo(data: raw)
+    }
+
     public func isWideSpread(at index: Int) -> Bool {
-        (try? dimensions(at: index).isWideSpread) ?? false
+        if comicInfoWidePages.contains(index) { return true }
+        return (try? dimensions(at: index).isWideSpread) ?? false
     }
 
     /// Scans image headers lazily (without full decoding) to identify wide double-page spreads.
@@ -92,14 +166,28 @@ public actor ImageDocumentEngine {
         if let widePageIndicesCache {
             return widePageIndicesCache
         }
-        var wide = Set<Int>()
+        var wide = comicInfoWidePages
         for idx in 0..<pageCount {
+            if Task.isCancelled { return wide }
             if let dims = try? dimensions(at: idx), dims.isWideSpread {
                 wide.insert(idx)
             }
         }
-        widePageIndicesCache = wide
+        if !Task.isCancelled {
+            widePageIndicesCache = wide
+        }
         return wide
+    }
+
+    public func computeUniformWhiteMarginCropRect(sampleIndices: [Int]) -> CGRect? {
+        var unionRect: CGRect?
+        for idx in sampleIndices where idx >= 0 && idx < pageCount {
+            if Task.isCancelled { return nil }
+            guard let img = try? decodedImage(at: idx) else { continue }
+            let rect = ImageDecoder.detectWhiteMarginCropRect(for: img)
+            unionRect = unionRect.map { $0.union(rect) } ?? rect
+        }
+        return unionRect?.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
     }
 
     public func decodedImage(at index: Int) throws -> CGImage {

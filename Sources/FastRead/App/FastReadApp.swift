@@ -13,38 +13,65 @@ struct FastReadApp: App {
         WindowGroup(id: "welcome") {
             WelcomeView()
                 .onAppear {
-                    appDelegate.openDocumentHandler = { url in
-                        openWindow(id: "reader", value: url)
-                    }
-                    appDelegate.flushPendingURLs()
+                    registerHandlers()
                 }
         }
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 680, height: 480)
+        .defaultSize(width: 720, height: 500)
         .commands {
             FastReadCommands(
                 openDocument: { openFileOrFolderPanel() },
+                openWelcomeWindow: { openWindow(id: "welcome") },
                 activeActions: activeActions
             )
         }
 
         WindowGroup(id: "reader", for: URL.self) { $documentURL in
-            if let url = documentURL {
-                ReaderWindowContainer(url: url)
-            } else {
-                WelcomeView()
+            Group {
+                if let url = documentURL {
+                    ReaderWindowContainer(url: url)
+                } else {
+                    WelcomeView()
+                }
+            }
+            .onAppear {
+                registerHandlers()
             }
         }
         .defaultSize(width: 1180, height: 820)
 
         WindowGroup(id: "image-folder", for: URL.self) { $folderURL in
-            if let folderURL {
-                ReaderWindowContainer(url: folderURL, browseFolder: false)
-            } else {
-                WelcomeView()
+            Group {
+                if let folderURL {
+                    ReaderWindowContainer(url: folderURL, browseFolder: false)
+                } else {
+                    WelcomeView()
+                }
+            }
+            .onAppear {
+                registerHandlers()
             }
         }
         .defaultSize(width: 1180, height: 820)
+
+        Settings {
+            SettingsView()
+        }
+    }
+
+    @MainActor
+    private func registerHandlers() {
+        appDelegate.openDocumentHandler = { url, formatHint in
+            if formatHint == .imageFolder {
+                openWindow(id: "image-folder", value: url)
+            } else {
+                openWindow(id: "reader", value: url)
+            }
+        }
+        appDelegate.openWelcomeHandler = {
+            openWindow(id: "welcome")
+        }
+        appDelegate.flushPendingURLs()
     }
 
     @MainActor
@@ -57,30 +84,110 @@ struct FastReadApp: App {
 
 @MainActor
 final class FastReadAppDelegate: NSObject, NSApplicationDelegate {
-    var openDocumentHandler: ((URL) -> Void)?
-    private var pendingURLs: [URL] = []
+    var openDocumentHandler: ((URL, DocumentFormat?) -> Void)?
+    var openWelcomeHandler: (() -> Void)?
+    private var pendingURLs: [(URL, DocumentFormat?)] = []
+    private var didLaunchWithExternalURLs = false
 
-    func application(_ application: NSApplication, open urls: [URL]) {
-        for url in urls {
-            if let handler = openDocumentHandler {
-                handler(url)
-            } else {
-                pendingURLs.append(url)
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSWindow.allowsAutomaticWindowTabbing = true
+
+        // Support CLI invocations like `fastread book.pdf`
+        let cliArgs = CommandLine.arguments.dropFirst()
+        var cliURLs: [URL] = []
+        for arg in cliArgs where !arg.hasPrefix("-") {
+            let expanded = (arg as NSString).expandingTildeInPath
+            let url = URL(fileURLWithPath: expanded).standardizedFileURL
+            if FileManager.default.fileExists(atPath: url.path) {
+                cliURLs.append(url)
             }
         }
+
+        if !cliURLs.isEmpty {
+            didLaunchWithExternalURLs = true
+            for url in cliURLs {
+                enqueueOpen(url, formatHint: nil)
+            }
+        } else if AppPreferences.shared.data.reopenLastSession && !didLaunchWithExternalURLs {
+            let prefs = AppPreferences.shared.data
+            for path in prefs.lastOpenDocumentPaths {
+                var targetURL = URL(fileURLWithPath: path)
+                if let bookmark = prefs.lastOpenDocumentBookmarks[path] {
+                    var stale = false
+                    if let resolved = try? URL(
+                        resolvingBookmarkData: bookmark,
+                        options: [.withSecurityScope],
+                        relativeTo: nil,
+                        bookmarkDataIsStale: &stale
+                    ) {
+                        targetURL = resolved
+                    }
+                }
+                if FileManager.default.fileExists(atPath: targetURL.path) {
+                    enqueueOpen(targetURL, formatHint: nil)
+                }
+            }
+        }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        didLaunchWithExternalURLs = true
+        for url in urls {
+            enqueueOpen(url, formatHint: nil)
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            openWelcomeHandler?()
+        }
+        return true
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let activeSessions = ActiveSessionRegistry.shared.activeSessions()
+        var paths: [String] = []
+        var bookmarks: [String: Data] = [:]
+        for session in activeSessions {
+            let path = session.identity.canonicalPath
+            if !paths.contains(path) {
+                paths.append(path)
+            }
+            if let bm = session.identity.securityScopedBookmark {
+                bookmarks[path] = bm
+            }
+        }
+        var prefs = AppPreferences.shared.data
+        prefs.lastOpenDocumentPaths = paths
+        prefs.lastOpenDocumentBookmarks = bookmarks
+        AppPreferences.shared.data = prefs
+
+        Task { @MainActor in
+            await ActiveSessionRegistry.shared.flushAllNow()
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     func flushPendingURLs() {
         guard let handler = openDocumentHandler, !pendingURLs.isEmpty else { return }
         let copy = pendingURLs
         pendingURLs.removeAll()
-        for url in copy {
-            handler(url)
+        for item in copy {
+            handler(item.0, item.1)
         }
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        false
+    private func enqueueOpen(_ url: URL, formatHint: DocumentFormat?) {
+        if let handler = openDocumentHandler {
+            handler(url, formatHint)
+        } else {
+            pendingURLs.append((url, formatHint))
+        }
     }
 }
 
@@ -92,7 +199,13 @@ enum ReaderSourcePicker {
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
-        panel.allowedContentTypes = [.pdf, .epub, .folder, .zip, UTType(filenameExtension: "cbz") ?? .zip]
+        var types: [UTType] = [.pdf, .epub, .folder, .zip]
+        for ext in ["cbz", "cbr", "rar", "cb7", "7z"] {
+            if let ut = UTType(filenameExtension: ext) {
+                types.append(ut)
+            }
+        }
+        panel.allowedContentTypes = types
         return panel.runModal() == .OK ? panel.urls : []
     }
 }

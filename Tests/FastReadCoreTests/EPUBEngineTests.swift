@@ -472,4 +472,126 @@ struct EPUBEngineTests {
         #expect(engine.toc[1].title == "Chapter Two")
         #expect(engine.toc[0].locator == .epub(resourceHref: "OEBPS/ch1.xhtml", anchor: "sec 1", textOffset: nil, progression: nil))
     }
+
+    @Test("EPUBSanitizer preserves prose after commented script tags, strips base tags, and keeps inline-split words intact")
+    func sanitizerCommentsInlineTagsAndEntities() {
+        let html = """
+        <html xmlns="http://www.w3.org/1999/xhtml">
+        <head><base href="https://evil.example/"/></head>
+        <body>
+          <!-- legacy <script src="old.js"> unclosed inside comment -->
+          <p><span>T</span>he quick&rsquo;s &mdash; caf&eacute;.</p>
+        </body>
+        </html>
+        """
+        let clean = EPUBSanitizer.sanitizeHTML(html)
+        #expect(clean.contains("<span>T</span>he"))
+        #expect(!clean.contains("<base"))
+        #expect(EPUBSanitizer.resolvePath("/../../etc/passwd", relativeTo: "OEBPS/ch1.xhtml") == nil)
+
+        let plain = EPUBSanitizer.extractPlainText(fromHTML: html)
+        #expect(plain.contains("The quick’s — café."))
+    }
+
+    @Test("EPUB de-obfuscates IDPF and Adobe embedded fonts and extracts footnote popovers")
+    func fontDeobfuscationAndFootnotes() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "EPUBFontFootnote")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let uid = "urn:uuid:12345678-1234-5678-1234-56789abcdef0"
+        let originalFont = Data((0..<1200).map { UInt8($0 % 251) })
+        // XOR once to obfuscate (same symmetric XOR operation!)
+        let idpfObfuscated = EPUBDocumentEngine.deobfuscateFont(originalFont, method: .idpf, uniqueIdentifier: uid)
+        let adobeObfuscated = EPUBDocumentEngine.deobfuscateFont(originalFont, method: .adobe, uniqueIdentifier: uid)
+        #expect(idpfObfuscated != originalFont)
+        #expect(adobeObfuscated != originalFont)
+
+        let encXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+          <enc:EncryptedData>
+            <enc:EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/>
+            <enc:CipherData><enc:CipherReference URI="OEBPS/fonts/a.woff2"/></enc:CipherData>
+          </enc:EncryptedData>
+          <enc:EncryptedData>
+            <enc:EncryptionMethod Algorithm="http://ns.adobe.com/pdf/enc#RC"/>
+            <enc:CipherData><enc:CipherReference URI="OEBPS/fonts/b.otf"/></enc:CipherData>
+          </enc:EncryptedData>
+        </encryption>
+        """
+        let opfXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid">
+          <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <dc:title>Fonts &amp; Notes</dc:title>
+            <dc:identifier id="bookid">\(uid)</dc:identifier>
+          </metadata>
+          <manifest>
+            <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+            <item id="f1" href="fonts/a.woff2" media-type="font/woff2"/>
+            <item id="f2" href="fonts/b.otf" media-type="font/otf"/>
+          </manifest>
+          <spine><itemref idref="ch1"/></spine>
+        </package>
+        """
+        let ch1 = """
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+        <body>
+          <p>Main prose<a epub:type="noteref" href="ch1.xhtml#fn1">1</a>.</p>
+          <aside id="fn1" epub:type="footnote"><p>Historical citation note.</p></aside>
+        </body>
+        </html>
+        """
+        let epubURL = dir.appendingPathComponent("fonts.epub")
+        try TestFixtures.buildZIP(items: [
+            .init(path: "META-INF/container.xml", data: Data("<container><rootfiles><rootfile full-path=\"OEBPS/content.opf\"/></rootfiles></container>".utf8)),
+            .init(path: "META-INF/encryption.xml", data: Data(encXML.utf8)),
+            .init(path: "OEBPS/content.opf", data: Data(opfXML.utf8)),
+            .init(path: "OEBPS/ch1.xhtml", data: Data(ch1.utf8)),
+            .init(path: "OEBPS/fonts/a.woff2", data: idpfObfuscated),
+            .init(path: "OEBPS/fonts/b.otf", data: adobeObfuscated)
+        ], to: epubURL)
+
+        let engine = try EPUBDocumentEngine(url: epubURL)
+        #expect(engine.embeddedFonts() == ["a.woff2", "b.otf"])
+        let fontA = try await engine.webResource(at: "OEBPS/fonts/a.woff2").data
+        let fontB = try await engine.webResource(at: "OEBPS/fonts/b.otf").data
+        #expect(fontA == originalFont)
+        #expect(fontB == originalFont)
+
+        let note = await engine.extractFootnoteText(archivePath: "OEBPS/ch1.xhtml", fragment: "fn1")
+        #expect(note?.text == "Historical citation note.")
+    }
+
+    @Test("ReaderSession resetZoom restores default font size in Global mode and EPUBPresentation generates highlight CSS")
+    @MainActor
+    func resetZoomInGlobalModeAndPresentation() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "GlobalZoom")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let img = try TestFixtures.makeSolidCGImage(width: 40, height: 40, red: 50, green: 50, blue: 50)
+        let epubURL = dir.appendingPathComponent("book.epub")
+        try TestFixtures.makeReflowableEPUB3(
+            to: epubURL, largeImgData: try TestFixtures.encodeJPEG(img), smallOrnamentData: try TestFixtures.encodePNG(img)
+        )
+
+        let defaults = UserDefaults(suiteName: "FastReadTests.\(UUID().uuidString)")!
+        let prefs = AppPreferences(defaults: defaults)
+        let store = ReadingStateStore(fileURL: dir.appendingPathComponent("state.json"))
+        let session = try await ReaderSession.open(url: epubURL, stateStore: store, preferences: prefs)
+        #expect(session.usePerDocumentTypography == false)
+
+        let defaultSize = TypographySettings.default.fontSize
+        session.zoomIn()
+        session.zoomIn()
+        #expect(session.typography.fontSize == defaultSize + 2)
+        session.resetZoom()
+        #expect(session.typography.fontSize == defaultSize)
+
+        let palette = EPUBReaderPalette(theme: .system, systemIsDark: true)
+        #expect(palette.theme == .dark)
+        #expect(EPUBReaderPresentation.stylesheet.contains("::highlight(fastread-search)"))
+        let pres = EPUBReaderPresentation(typography: .default, palette: palette, layout: .singlePage, isFixed: false)
+        #expect((pres.settings["surface"] as? String) == ReaderTheme.dark.surfaceHex)
+    }
 }

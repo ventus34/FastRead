@@ -4,10 +4,12 @@ public struct ReaderCapabilities: Sendable, Equatable {
     public var supportsTypography: Bool
     public var supportsDoublePage: Bool
     public var supportsContinuous: Bool
+    public var supportsWebtoon: Bool
     public var supportsReadingDirection: Bool
     public var supportsSpreadShift: Bool
     public var supportsZoom: Bool
     public var supportsMarginCrop: Bool
+    public var supportsImageFilters: Bool
     public var supportsTOC: Bool
     public var supportsSearch: Bool
     public var supportsIllustrations: Bool
@@ -22,10 +24,12 @@ public struct ReaderCapabilities: Sendable, Equatable {
         supportsTypography: Bool = false,
         supportsDoublePage: Bool = false,
         supportsContinuous: Bool = false,
+        supportsWebtoon: Bool = false,
         supportsReadingDirection: Bool = false,
         supportsSpreadShift: Bool = false,
         supportsZoom: Bool = false,
         supportsMarginCrop: Bool = false,
+        supportsImageFilters: Bool = false,
         supportsTOC: Bool = false,
         supportsSearch: Bool = false,
         supportsIllustrations: Bool = false,
@@ -39,10 +43,12 @@ public struct ReaderCapabilities: Sendable, Equatable {
         self.supportsTypography = supportsTypography
         self.supportsDoublePage = supportsDoublePage
         self.supportsContinuous = supportsContinuous
+        self.supportsWebtoon = supportsWebtoon
         self.supportsReadingDirection = supportsReadingDirection
         self.supportsSpreadShift = supportsSpreadShift
         self.supportsZoom = supportsZoom
         self.supportsMarginCrop = supportsMarginCrop
+        self.supportsImageFilters = supportsImageFilters
         self.supportsTOC = supportsTOC
         self.supportsSearch = supportsSearch
         self.supportsIllustrations = supportsIllustrations
@@ -54,37 +60,45 @@ public struct ReaderCapabilities: Sendable, Equatable {
         self.supportsPDFDPIExport = supportsPDFDPIExport
     }
 
-    public static let imageDocument = ReaderCapabilities(
-        supportsTypography: false,
-        supportsDoublePage: true,
-        supportsContinuous: true,
-        supportsReadingDirection: true,
-        supportsSpreadShift: true,
-        supportsZoom: true,
-        supportsMarginCrop: true,
-        supportsTOC: false,
-        supportsSearch: false,
-        supportsIllustrations: false,
-        supportsOriginalExport: true,
-        supportsRenderedExport: true,
-        supportsSpreadExport: true,
-        supportsThumbnails: true,
-        supportsBookmarks: true,
-        supportsPDFDPIExport: false
-    )
+    public static func imageDocument(hasTOC: Bool = false) -> ReaderCapabilities {
+        ReaderCapabilities(
+            supportsTypography: false,
+            supportsDoublePage: true,
+            supportsContinuous: true,
+            supportsWebtoon: true,
+            supportsReadingDirection: true,
+            supportsSpreadShift: true,
+            supportsZoom: true,
+            supportsMarginCrop: true,
+            supportsImageFilters: true,
+            supportsTOC: hasTOC,
+            supportsSearch: false,
+            supportsIllustrations: false,
+            supportsOriginalExport: true,
+            supportsRenderedExport: true,
+            supportsSpreadExport: true,
+            supportsThumbnails: true,
+            supportsBookmarks: true,
+            supportsPDFDPIExport: false
+        )
+    }
+
+    public static let imageDocument = imageDocument(hasTOC: false)
 
     public static func pdfDocument(hasTOC: Bool) -> ReaderCapabilities {
         ReaderCapabilities(
             supportsTypography: false,
             supportsDoublePage: true,
             supportsContinuous: true,
+            supportsWebtoon: true,
             supportsReadingDirection: true,
             supportsSpreadShift: true,
             supportsZoom: true,
-            supportsMarginCrop: false,
+            supportsMarginCrop: true,
+            supportsImageFilters: true,
             supportsTOC: hasTOC,
             supportsSearch: true,
-            supportsIllustrations: false,
+            supportsIllustrations: true,
             supportsOriginalExport: false,
             supportsRenderedExport: true,
             supportsSpreadExport: true,
@@ -96,7 +110,7 @@ public struct ReaderCapabilities: Sendable, Equatable {
 
     public static func epubFixed(
         hasTOC: Bool,
-        hasIllustrations: Bool,
+        hasIllustrations: Bool = true,
         allPagesArePureImages: Bool = true,
         hasAnyDirectImagePage: Bool = true
     ) -> ReaderCapabilities {
@@ -104,10 +118,12 @@ public struct ReaderCapabilities: Sendable, Equatable {
             supportsTypography: false,
             supportsDoublePage: allPagesArePureImages,
             supportsContinuous: allPagesArePureImages,
+            supportsWebtoon: allPagesArePureImages,
             supportsReadingDirection: true,
             supportsSpreadShift: allPagesArePureImages,
             supportsZoom: allPagesArePureImages,
             supportsMarginCrop: false,
+            supportsImageFilters: allPagesArePureImages,
             supportsTOC: hasTOC,
             supportsSearch: true,
             supportsIllustrations: hasIllustrations,
@@ -120,15 +136,17 @@ public struct ReaderCapabilities: Sendable, Equatable {
         )
     }
 
-    public static func epubReflowable(hasTOC: Bool, hasIllustrations: Bool) -> ReaderCapabilities {
+    public static func epubReflowable(hasTOC: Bool, hasIllustrations: Bool = true) -> ReaderCapabilities {
         ReaderCapabilities(
             supportsTypography: true,
             supportsDoublePage: false,
             supportsContinuous: true,
+            supportsWebtoon: false,
             supportsReadingDirection: false,
             supportsSpreadShift: false,
             supportsZoom: false,
             supportsMarginCrop: false,
+            supportsImageFilters: false,
             supportsTOC: hasTOC,
             supportsSearch: true,
             supportsIllustrations: hasIllustrations,

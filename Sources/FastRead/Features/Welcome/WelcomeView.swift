@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 struct WelcomeView: View {
     @Environment(\.openWindow) private var openWindow
     @State private var recentDocs: [RecentDocumentEntry] = []
+    @State private var covers: [String: NSImage] = [:]
     @State private var isDropTargeted = false
 
     var body: some View {
@@ -17,7 +18,7 @@ struct WelcomeView: View {
                     Text("Open. Read. Extract.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    Text("Native, offline, non-destructive reader for CBZ, image folders, PDF, and EPUB.")
+                    Text("Native, offline, non-destructive reader for CBZ, CBR, CB7, image folders, PDF, and EPUB.")
                         .font(.callout)
                         .foregroundStyle(.tertiary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -47,7 +48,7 @@ struct WelcomeView: View {
                             Image(systemName: "arrow.down.doc")
                                 .font(.title3)
                                 .foregroundStyle(.secondary)
-                            Text("Drop a book or folder here")
+                            Text("Drop books or folders here")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -93,22 +94,44 @@ struct WelcomeView: View {
                     .frame(maxWidth: .infinity)
                 } else {
                     List(recentDocs) { entry in
+                        let exists = FileManager.default.fileExists(atPath: entry.canonicalPath)
                         Button {
                             openRecent(entry)
                         } label: {
                             HStack(spacing: 10) {
-                                Image(systemName: iconName(for: entry.format))
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 20)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(entry.title)
-                                        .font(.body)
-                                        .lineLimit(1)
-                                    Text(entry.canonicalPath)
+                                coverThumb(for: entry)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(entry.title)
+                                            .font(.body)
+                                            .lineLimit(1)
+                                        if !exists {
+                                            Text("Missing")
+                                                .font(.caption2)
+                                                .foregroundStyle(.orange)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.orange.opacity(0.14), in: Capsule())
+                                        }
+                                    }
+                                    Text((entry.canonicalPath as NSString).abbreviatingWithTildeInPath)
                                         .font(.caption2)
                                         .foregroundStyle(.tertiary)
                                         .lineLimit(1)
                                         .truncationMode(.middle)
+                                    if let fraction = entry.progressFraction {
+                                        HStack(spacing: 6) {
+                                            ProgressView(value: min(1, max(0, fraction)))
+                                                .controlSize(.mini)
+                                                .frame(width: 72)
+                                            if let summary = entry.positionSummary {
+                                                Text(summary)
+                                                    .font(.caption2.monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                    }
                                 }
                                 Spacer()
                                 Text(entry.format.displayName)
@@ -120,6 +143,28 @@ struct WelcomeView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .opacity(exists ? 1.0 : 0.65)
+                        .contextMenu {
+                            Button("Open") { openRecent(entry) }
+                            Button("Reveal in Finder") {
+                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.canonicalPath)])
+                            }
+                            .disabled(!exists)
+                            Button("Copy Path") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(entry.canonicalPath, forType: .string)
+                            }
+                            Divider()
+                            Button("Remove from Recent", role: .destructive) {
+                                Task {
+                                    try? await ReadingStateStore.shared.removeRecentDocument(canonicalPath: entry.canonicalPath)
+                                    recentDocs = await ReadingStateStore.shared.recentDocuments()
+                                }
+                            }
+                        }
+                        .task(id: entry.canonicalPath) {
+                            await loadCoverIfNeeded(for: entry)
+                        }
                     }
                     .listStyle(.plain)
                 }
@@ -145,7 +190,40 @@ struct WelcomeView: View {
         }
     }
 
-    private func openRecent(_ entry: RecentDocumentEntry) {
+    @ViewBuilder
+    private func coverThumb(for entry: RecentDocumentEntry) -> some View {
+        if let nsImg = covers[entry.canonicalPath] {
+            Image(nsImage: nsImg)
+                .resizable()
+                .aspectRatio(contentMode: .fill)
+                .frame(width: 30, height: 40)
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4)
+                        .strokeBorder(Color.secondary.opacity(0.2), lineWidth: 0.5)
+                )
+        } else {
+            ZStack {
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(Color.secondary.opacity(0.1))
+                Image(systemName: iconName(for: entry.format))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(width: 30, height: 40)
+        }
+    }
+
+    private func loadCoverIfNeeded(for entry: RecentDocumentEntry) async {
+        guard covers[entry.canonicalPath] == nil else { return }
+        let url = resolveURL(for: entry)
+        if let data = await CoverThumbnailService.shared.coverImageData(for: url, maxPixelSize: 120),
+           let nsImg = NSImage(data: data) {
+            covers[entry.canonicalPath] = nsImg
+        }
+    }
+
+    private func resolveURL(for entry: RecentDocumentEntry) -> URL {
         var resolvedURL = URL(fileURLWithPath: entry.canonicalPath)
         if let bookmark = entry.securityScopedBookmark {
             var isStale = false
@@ -158,7 +236,16 @@ struct WelcomeView: View {
                 resolvedURL = restored
             }
         }
-        openWindow(id: "reader", value: resolvedURL)
+        return resolvedURL
+    }
+
+    private func openRecent(_ entry: RecentDocumentEntry) {
+        let resolvedURL = resolveURL(for: entry)
+        if entry.format == .imageFolder {
+            openWindow(id: "image-folder", value: resolvedURL)
+        } else {
+            openWindow(id: "reader", value: resolvedURL)
+        }
     }
 
     private func openFileOrFolder() {
@@ -186,7 +273,7 @@ struct WelcomeView: View {
 
     private func iconName(for format: DocumentFormat) -> String {
         switch format {
-        case .cbz: return "doc.zipper"
+        case .cbz, .cbr, .cb7: return "doc.zipper"
         case .imageFolder: return "folder"
         case .pdf: return "doc.richtext"
         case .epubFixed, .epubReflowable: return "book"

@@ -28,12 +28,14 @@ public enum EPUBSanitizer {
             return nil
         }
 
+        let combined: String
         if decoded.hasPrefix("/") {
-            return ZIPArchive.normalizeLookupPath(String(decoded.dropFirst()))
+            combined = String(decoded.dropFirst())
+        } else {
+            let baseDir = (baseArchivePath as NSString).deletingLastPathComponent
+            combined = baseDir.isEmpty ? decoded : "\(baseDir)/\(decoded)"
         }
 
-        let baseDir = (baseArchivePath as NSString).deletingLastPathComponent
-        let combined = baseDir.isEmpty ? decoded : "\(baseDir)/\(decoded)"
         var stack: [String] = []
         for part in combined.split(separator: "/", omittingEmptySubsequences: true) {
             let s = String(part)
@@ -51,29 +53,11 @@ public enum EPUBSanitizer {
         return stack.joined(separator: "/")
     }
 
-    /// Strips `<script>` elements, inline `on*` event handler attributes, `srcdoc`, and dangerous `javascript:`/`vbscript:`/`data:text/html` URLs
-    /// strictly inside HTML/XHTML markup tags so book prose text is never altered and duplicate XML attributes are never emitted.
+    /// Strips `<script>` elements, `<base>` elements, inline `on*` event handler attributes, `srcdoc`,
+    /// and dangerous `javascript:`/`vbscript:`/`data:text/html` URLs strictly inside HTML/XHTML markup tags,
+    /// while leaving comments (`<!-- ... -->`) and CDATA sections untouched so comments containing `<script>` never truncate prose.
     public static func sanitizeHTML(_ html: String) -> String {
-        var output = html
-        // Remove <script ...>...</script> (case-insensitive, dot matches newline)
-        output = output.replacingOccurrences(
-            of: "(?is)<script\\b[^>]*>.*?</script\\s*>",
-            with: "",
-            options: .regularExpression
-        )
-        // Remove self-closing <script .../>
-        output = output.replacingOccurrences(
-            of: "(?is)<script\\b[^>]*/>",
-            with: "",
-            options: .regularExpression
-        )
-        // Remove unclosed <script ...> through EOF in malformed HTML
-        output = output.replacingOccurrences(
-            of: "(?is)<script\\b[^>]*>.*$",
-            with: "",
-            options: .regularExpression
-        )
-        return sanitizeMarkupTags(output)
+        sanitizeMarkupTags(html)
     }
 
     private static func sanitizeMarkupTags(_ html: String) -> String {
@@ -150,8 +134,21 @@ public enum EPUBSanitizer {
             while cursor < end && isTagNameChar(html[cursor]) {
                 cursor = html.index(after: cursor)
             }
+            let tagName = String(html[afterLT..<cursor])
+            let tagLower = tagName.lowercased()
+
+            if tagLower == "script" {
+                idx = skipScriptElement(in: html, fromAttributesAt: cursor)
+                continue
+            }
+
+            if tagLower == "base" {
+                idx = skipTagEnd(in: html, from: cursor)
+                continue
+            }
+
             result.append("<")
-            result.append(contentsOf: html[afterLT..<cursor])
+            result.append(tagName)
 
             while cursor < end {
                 let ch = html[cursor]
@@ -258,6 +255,68 @@ public enum EPUBSanitizer {
         return result
     }
 
+    private static func skipTagEnd(in html: String, from start: String.Index) -> String.Index {
+        var cursor = start
+        let end = html.endIndex
+        var activeQuote: Character?
+        while cursor < end {
+            let ch = html[cursor]
+            if let q = activeQuote {
+                if ch == q { activeQuote = nil }
+            } else {
+                if ch == "\"" || ch == "'" {
+                    activeQuote = ch
+                } else if ch == ">" {
+                    return html.index(after: cursor)
+                }
+            }
+            cursor = html.index(after: cursor)
+        }
+        return end
+    }
+
+    private static func skipScriptElement(in html: String, fromAttributesAt start: String.Index) -> String.Index {
+        var cursor = start
+        let end = html.endIndex
+        var activeQuote: Character?
+        var prevNonWS: Character = " "
+        var foundEndOfOpeningTag = false
+
+        while cursor < end {
+            let ch = html[cursor]
+            if let q = activeQuote {
+                if ch == q { activeQuote = nil }
+            } else {
+                if ch == "\"" || ch == "'" {
+                    activeQuote = ch
+                } else if ch == ">" {
+                    let afterGT = html.index(after: cursor)
+                    if prevNonWS == "/" {
+                        return afterGT
+                    }
+                    cursor = afterGT
+                    foundEndOfOpeningTag = true
+                    break
+                }
+            }
+            if !ch.isWhitespace {
+                prevNonWS = ch
+            }
+            cursor = html.index(after: cursor)
+        }
+
+        guard foundEndOfOpeningTag else { return end }
+
+        if let closeRange = html.range(
+            of: "</script\\s*>",
+            options: [.regularExpression, .caseInsensitive],
+            range: cursor..<end
+        ) {
+            return closeRange.upperBound
+        }
+        return end
+    }
+
     private static func isTagNameStart(_ ch: Character) -> Bool {
         guard let scalar = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else { return false }
         let v = scalar.value
@@ -321,11 +380,15 @@ public enum EPUBSanitizer {
         }
     }
 
-    /// Extracts visible plain text from XHTML/HTML for search indexing.
+    private static let inlineTagPattern = #"</?(?:span|em|strong|i|b|u|s|sub|sup|small|mark|abbr|cite|code|a|ruby|rb|rt|rp|bdi|bdo|wbr|font|ins|del|q|dfn|var|kbd|samp)\b(?:[^>"']|"[^"]*"|'[^']*')*>"#
+
+    /// Extracts visible plain text from XHTML/HTML for search indexing, keeping inline-wrapped words intact.
     public static func extractPlainText(fromHTML html: String) -> String {
         var text = html
         text = text.replacingOccurrences(of: "(?s)<!--.*?-->", with: " ", options: .regularExpression)
         text = text.replacingOccurrences(of: "(?is)<(script|style|head|template|title)\\b[^>]*>.*?</\\1\\s*>", with: " ", options: .regularExpression)
+        // Strip inline formatting tags without inserting spaces so words like `<span>T</span>he` stay `The`.
+        text = text.replacingOccurrences(of: inlineTagPattern, with: "", options: [.regularExpression, .caseInsensitive])
         text = text.replacingOccurrences(of: #"<(?:[^>"']|"[^"]*"|'[^']*')+>"#, with: " ", options: .regularExpression)
         text = decodeBasicEntities(text)
         text = text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
@@ -365,6 +428,31 @@ public enum EPUBSanitizer {
         return result
     }
 
+    private static let namedEntities: [String: Character] = [
+        "nbsp": " ", "amp": "&", "lt": "<", "gt": ">", "quot": "\"", "apos": "'",
+        "colon": ":", "tab": "\t", "newline": "\n",
+        "ndash": "–", "mdash": "—", "hellip": "…", "lsquo": "‘", "rsquo": "’",
+        "ldquo": "“", "rdquo": "”", "sbquo": "‚", "bdquo": "„", "laquo": "«", "raquo": "»",
+        "lsaquo": "‹", "rsaquo": "›", "bull": "•", "middot": "·", "deg": "°",
+        "copy": "©", "reg": "®", "trade": "™", "sect": "§", "para": "¶",
+        "plusmn": "±", "times": "×", "divide": "÷", "minus": "−",
+        "frac12": "½", "frac14": "¼", "frac34": "¾",
+        "shy": "\u{00AD}", "ensp": " ", "emsp": " ", "thinsp": " ",
+        "zwnj": "\u{200C}", "zwj": "\u{200D}", "prime": "′", "Prime": "″",
+        "euro": "€", "pound": "£", "yen": "¥", "cent": "¢",
+        "Agrave": "À", "Aacute": "Á", "Acirc": "Â", "Atilde": "Ã", "Auml": "Ä", "Aring": "Å", "AElig": "Æ",
+        "Ccedil": "Ç", "Egrave": "È", "Eacute": "É", "Ecirc": "Ê", "Euml": "Ë",
+        "Igrave": "Ì", "Iacute": "Í", "Icirc": "Î", "Iuml": "Ï", "Ntilde": "Ñ",
+        "Ograve": "Ò", "Oacute": "Ó", "Ocirc": "Ô", "Otilde": "Õ", "Ouml": "Ö", "Oslash": "Ø",
+        "Ugrave": "Ù", "Uacute": "Ú", "Ucirc": "Û", "Uuml": "Ü", "Yacute": "Ý",
+        "agrave": "à", "aacute": "á", "acirc": "â", "atilde": "ã", "auml": "ä", "aring": "å", "aelig": "æ",
+        "ccedil": "ç", "egrave": "è", "eacute": "é", "ecirc": "ê", "euml": "ë",
+        "igrave": "ì", "iacute": "í", "icirc": "î", "iuml": "ï", "ntilde": "ñ",
+        "ograve": "ò", "oacute": "ó", "ocirc": "ô", "otilde": "õ", "ouml": "ö", "oslash": "ø",
+        "ugrave": "ù", "uacute": "ú", "ucirc": "û", "uuml": "ü", "yacute": "ý", "yuml": "ÿ", "szlig": "ß",
+        "OElig": "Œ", "oelig": "œ", "Scaron": "Š", "scaron": "š", "Yuml": "Ÿ"
+    ]
+
     private static func decodeEntityToken(_ token: String) -> Character? {
         if token.hasPrefix("#x") || token.hasPrefix("#X") {
             let hex = token.dropFirst(2)
@@ -380,17 +468,6 @@ public enum EPUBSanitizer {
             }
             return nil
         }
-        switch token.lowercased() {
-        case "nbsp": return " "
-        case "amp": return "&"
-        case "lt": return "<"
-        case "gt": return ">"
-        case "quot": return "\""
-        case "apos": return "'"
-        case "colon": return ":"
-        case "tab": return "\t"
-        case "newline": return "\n"
-        default: return nil
-        }
+        return namedEntities[token] ?? namedEntities[token.lowercased()]
     }
 }

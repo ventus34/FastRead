@@ -1,4 +1,5 @@
 import CoreGraphics
+import CryptoKit
 import Foundation
 
 public actor EPUBDocumentEngine {
@@ -24,7 +25,7 @@ public actor EPUBDocumentEngine {
         self.cache = cache
 
         let format: DocumentFormat = package.isFixedLayout ? .epubFixed : .epubReflowable
-        let layout: ReadingLayout = package.isFixedLayout ? .singlePage : .singlePage
+        let layout: ReadingLayout = .singlePage
 
         self.metadata = DocumentMetadata(
             title: package.title,
@@ -62,6 +63,18 @@ public actor EPUBDocumentEngine {
     /// True if every spine page in a fixed-layout EPUB is a pure single-image page.
     public nonisolated var allFixedPagesArePureImages: Bool {
         package.isFixedLayout && package.spine.allSatisfy { $0.directImageAssetPath != nil }
+    }
+
+    public nonisolated func embeddedFonts() -> [String] {
+        let fontExtensions: Set<String> = ["ttf", "otf", "woff", "woff2"]
+        var names: [String] = []
+        for item in package.manifestByID.values {
+            let ext = (item.href as NSString).pathExtension.lowercased()
+            if item.mediaType.lowercased().contains("font") || fontExtensions.contains(ext) {
+                names.append((item.href as NSString).lastPathComponent)
+            }
+        }
+        return names.sorted { NaturalSort.compare($0, $1) == .orderedAscending }
     }
 
     public func illustrationReferenceCount() -> Int {
@@ -104,13 +117,17 @@ public actor EPUBDocumentEngine {
         return try archive.readEntryData(entry)
     }
 
-    /// Serves a resource for WebKit (`fastread://`) with HTML/XHTML script stripping enabled.
+    /// Serves a resource for WebKit (`fastread://`) with HTML/XHTML script stripping and font de-obfuscation enabled.
     public func webResource(at archivePath: String) throws -> (data: Data, mimeType: String) {
         let normalized = ZIPArchive.normalizeLookupPath(archivePath)
         guard let entry = archive.entry(for: normalized) else {
             throw DocumentError.missingResource(normalized)
         }
-        let raw = try archive.readEntryData(entry)
+        var raw = try archive.readEntryData(entry)
+        if let obfuscation = package.obfuscatedResources[entry.path],
+           let uid = package.uniqueIdentifier {
+            raw = Self.deobfuscateFont(raw, method: obfuscation, uniqueIdentifier: uid)
+        }
         let manifestType = package.manifestByHref[entry.path]?.mediaType
         let mime = EPUBSanitizer.mimeType(forPath: entry.path, manifestType: manifestType)
 
@@ -120,6 +137,106 @@ public actor EPUBDocumentEngine {
             return (Data(sanitized.utf8), mime)
         }
         return (raw, mime)
+    }
+
+    /// Extracts plain text of a targeted footnote/endnote element by `id` for inline popover preview.
+    public func extractFootnoteText(archivePath: String, fragment: String) -> (title: String?, text: String)? {
+        let normalized = ZIPArchive.normalizeLookupPath(archivePath)
+        guard !fragment.isEmpty,
+              let entry = archive.entry(for: normalized),
+              let raw = try? archive.readEntryData(entry),
+              let html = String(data: raw, encoding: .utf8) ?? String(data: raw, encoding: .isoLatin1) else {
+            return nil
+        }
+
+        let escapedID = NSRegularExpression.escapedPattern(for: fragment)
+        let openPattern = #"(?is)<([a-z0-9:_-]+)\b[^>]*\b(?:id|name)\s*=\s*(["'])"# + escapedID + #"\2[^>]*>"#
+        guard let regex = try? NSRegularExpression(pattern: openPattern, options: []),
+              let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..<html.endIndex, in: html)),
+              let tagRange = Range(match.range(at: 1), in: html),
+              let fullOpenRange = Range(match.range, in: html) else {
+            return nil
+        }
+
+        let tagName = String(html[tagRange])
+        if html[fullOpenRange].hasSuffix("/>") {
+            return nil
+        }
+
+        let slice = Self.extractBalancedElementSlice(html: html, tagName: tagName, afterOpenTag: fullOpenRange.upperBound)
+        let plain = EPUBSanitizer.extractPlainText(fromHTML: slice)
+        guard !plain.isEmpty else { return nil }
+        let title = buildTOCTitleMap()[normalized]
+        return (title: title, text: plain)
+    }
+
+    private static func extractBalancedElementSlice(html: String, tagName: String, afterOpenTag: String.Index) -> String {
+        let escapedTag = NSRegularExpression.escapedPattern(for: tagName)
+        let tokenPattern = "(?is)</?\(escapedTag)\\b[^>]*>"
+        guard let regex = try? NSRegularExpression(pattern: tokenPattern, options: []) else {
+            return String(html[afterOpenTag...].prefix(1200))
+        }
+        let searchRange = NSRange(afterOpenTag..<html.endIndex, in: html)
+        var depth = 1
+        var endIndex = html.endIndex
+        for m in regex.matches(in: html, range: searchRange) {
+            guard let r = Range(m.range, in: html) else { continue }
+            let token = html[r]
+            if token.hasPrefix("</") {
+                depth -= 1
+                if depth == 0 {
+                    endIndex = r.lowerBound
+                    break
+                }
+            } else if !token.hasSuffix("/>") {
+                depth += 1
+            }
+        }
+        return String(html[afterOpenTag..<endIndex])
+    }
+
+    public static func deobfuscateFont(
+        _ data: Data,
+        method: EPUBFontObfuscation,
+        uniqueIdentifier: String
+    ) -> Data {
+        let key: [UInt8]
+        let prefixLength: Int
+        switch method {
+        case .idpf:
+            let stripped = uniqueIdentifier.components(separatedBy: .whitespacesAndNewlines).joined()
+            key = Array(Insecure.SHA1.hash(data: Data(stripped.utf8)))
+            prefixLength = 1040
+        case .adobe:
+            var cleaned = uniqueIdentifier
+                .replacingOccurrences(of: "urn:uuid:", with: "", options: .caseInsensitive)
+                .replacingOccurrences(of: "-", with: "")
+                .components(separatedBy: .whitespacesAndNewlines)
+                .joined()
+            if cleaned.count > 32 {
+                cleaned = String(cleaned.prefix(32))
+            }
+            var bytes: [UInt8] = []
+            bytes.reserveCapacity(16)
+            var idx = cleaned.startIndex
+            while bytes.count < 16, let next = cleaned.index(idx, offsetBy: 2, limitedBy: cleaned.endIndex) {
+                if let byte = UInt8(cleaned[idx..<next], radix: 16) {
+                    bytes.append(byte)
+                }
+                idx = next
+            }
+            guard !bytes.isEmpty else { return data }
+            key = bytes
+            prefixLength = 1024
+        }
+
+        guard !key.isEmpty else { return data }
+        var out = data
+        let count = min(prefixLength, out.count)
+        for i in 0..<count {
+            out[i] ^= key[i % key.count]
+        }
+        return out
     }
 
     /// Extracts original image bytes for a fixed-layout spine page ONLY if that page is a pure single-image page.
@@ -140,6 +257,33 @@ public actor EPUBDocumentEngine {
             return nil
         }
         return try decodedIllustration(at: assetPath)
+    }
+
+    public func prefetchFixedImageIfNeeded(atSpineIndex index: Int) {
+        guard package.spine.indices.contains(index),
+              let assetPath = package.spine[index].directImageAssetPath else {
+            return
+        }
+        let key = "epub-img:\(url.path)#\(assetPath)"
+        if cache.fullImage(forKey: key) != nil { return }
+        if let raw = try? rawAssetData(at: assetPath),
+           let image = try? ImageDecoder.decodeImage(data: raw) {
+            cache.setFullImage(image, forKey: key)
+        }
+    }
+
+    public func fixedImageDimensions(atSpineIndex index: Int) -> PixelDimensions? {
+        if let cached = dimensionsCache[index] {
+            return cached
+        }
+        guard package.spine.indices.contains(index),
+              let assetPath = package.spine[index].directImageAssetPath,
+              let raw = try? rawAssetData(at: assetPath),
+              let dims = try? ImageDecoder.readImageSize(data: raw) else {
+            return nil
+        }
+        dimensionsCache[index] = dims
+        return dims
     }
 
     public func decodedIllustration(at archivePath: String) throws -> CGImage {
@@ -177,6 +321,7 @@ public actor EPUBDocumentEngine {
     public func detectWideFixedPages() -> Set<Int> {
         var wide = Set<Int>()
         for item in package.spine where item.layoutMode == .prePaginated {
+            if Task.isCancelled { return wide }
             if let assetPath = item.directImageAssetPath {
                 if let cached = dimensionsCache[item.index] {
                     if cached.isWideSpread { wide.insert(item.index) }
@@ -199,6 +344,7 @@ public actor EPUBDocumentEngine {
         var results: [SearchResult] = []
 
         for spineItem in package.spine {
+            if Task.isCancelled { break }
             guard let entry = archive.entry(for: spineItem.href),
                   let data = try? archive.readEntryData(entry),
                   let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
@@ -212,6 +358,7 @@ public actor EPUBDocumentEngine {
             var occurrences: [Data: Int] = [:]
             var searchStart = plain.startIndex
             while let range = plain.range(of: trimmed, options: [.caseInsensitive, .diacriticInsensitive], range: searchStart..<plain.endIndex) {
+                if Task.isCancelled { return results }
                 let match = String(plain[range])
                 let literal = Data(match.utf8)
                 let occurrence = occurrences[literal, default: 0]

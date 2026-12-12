@@ -208,4 +208,82 @@ struct ExportTests {
         }
         #expect(!FileManager.default.fileExists(atPath: dest.path))
     }
+
+    @Test("PageRangeParser validates and formats page ranges cleanly")
+    func pageRangeParsingAndFormatting() throws {
+        #expect(try PageRangeParser.parse("1-3, 5, 2-4", totalPages: 10) == [0, 1, 2, 3, 4])
+        #expect(PageRangeParser.format([0, 1, 2, 4, 6, 7]) == "1-3, 5, 7-8")
+        #expect(throws: (any Error).self) {
+            _ = try PageRangeParser.parse("5-2", totalPages: 10)
+        }
+        #expect(throws: (any Error).self) {
+            _ = try PageRangeParser.parse("11", totalPages: 10)
+        }
+    }
+
+    @Test("DocumentSubsetExporter exports lossless subset CBZ and vector subset PDF")
+    @MainActor
+    func subsetCBZAndPDFExport() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "SubsetExport")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let img1 = try TestFixtures.makeSolidCGImage(width: 100, height: 150, red: 220, green: 20, blue: 20)
+        let jpg1 = try TestFixtures.encodeJPEG(img1, quality: 0.9)
+        let img2 = try TestFixtures.makeSolidCGImage(width: 100, height: 150, red: 20, green: 220, blue: 20)
+        let jpg2 = try TestFixtures.encodeJPEG(img2, quality: 0.9)
+
+        let cbzURL = dir.appendingPathComponent("src.cbz")
+        try TestFixtures.buildZIP(items: [
+            .init(path: "01.jpg", data: jpg1),
+            .init(path: "02.jpg", data: jpg2)
+        ], to: cbzURL)
+
+        let store = ReadingStateStore(fileURL: dir.appendingPathComponent("state.json"))
+        let session = try await ReaderSession.open(url: cbzURL, stateStore: store)
+
+        let outCBZ = dir.appendingPathComponent("subset.cbz")
+        try await DocumentSubsetExporter.exportSubsetCBZ(
+            pageIndices: [1],
+            sourceURL: cbzURL,
+            destinationURL: outCBZ,
+            format: .png,
+            jpegQuality: 0.9,
+            preferOriginal: true,
+            originalPayload: { idx in try await session.originalExportPayload(forPage: idx) },
+            renderPage: { idx in try await session.renderExportImage(forPage: idx) }
+        )
+        let subsetProvider = try CBZAssetProvider(cbzURL: outCBZ)
+        #expect(subsetProvider.entries.count == 1)
+        #expect(try subsetProvider.readRawData(at: 0) == jpg2)
+
+        let outPDF = dir.appendingPathComponent("subset.pdf")
+        try await DocumentSubsetExporter.exportSubsetPDF(
+            pageIndices: [0, 1],
+            engine: session.engine,
+            sourceURL: cbzURL,
+            destinationURL: outPDF,
+            renderPage: { idx in try await session.renderExportImage(forPage: idx) }
+        )
+        let pdfCheck = try PDFDocumentEngine(url: outPDF)
+        #expect(await pdfCheck.pageCount == 2)
+    }
+
+    @Test("AnnotationExporter formats highlights and bookmarks to Markdown")
+    func annotationMarkdownExport() {
+        let meta = DocumentMetadata(title: "Test Book", author: "Author", series: "Series", volume: "2", format: .epubReflowable)
+        let ann = BookAnnotation(
+            locator: .epub(resourceHref: "ch1.xhtml", anchor: nil, textOffset: 10, progression: 0.5),
+            quote: "Important line",
+            note: "My thought",
+            color: .yellow,
+            chapterTitle: "Chapter 1"
+        )
+        let bm = BookBookmark(title: "Key Spot", note: "Revisit", locator: .pdf(pageIndex: 3, verticalFraction: nil))
+        let md = AnnotationExporter.exportMarkdown(metadata: meta, annotations: [ann], bookmarks: [bm])
+        #expect(md.contains("# Test Book"))
+        #expect(md.contains("**Author:** Author"))
+        #expect(md.contains("> Important line"))
+        #expect(md.contains("My thought"))
+        #expect(md.contains("- **Key Spot** (Page 4) — Revisit"))
+    }
 }

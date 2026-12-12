@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP_PATH="${FASTREAD_APP_PATH:-}"
+if [[ -z "$APP_PATH" ]]; then
+  if [[ -d "/Applications/FastRead.app" ]]; then
+    APP_PATH="/Applications/FastRead.app"
+  else
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    LOCAL_APP="${SCRIPT_DIR}/../build/FastRead.app"
+    if [[ -d "$LOCAL_APP" ]]; then
+      APP_PATH="$LOCAL_APP"
+    fi
+  fi
+fi
+
+if [[ -z "$APP_PATH" || ! -d "$APP_PATH" ]]; then
+  echo "FastRead.app not found. Build it with ./scripts/build-app.sh or install to /Applications." >&2
+  exit 1
+fi
+
+if [[ $# -eq 0 ]]; then
+  open -a "$APP_PATH"
+  exit 0
+fi
+
+RESOLVED_ARGS=()
+for arg in "$@"; do
+  if [[ -e "$arg" ]]; then
+    RESOLVED_ARGS+=("$(cd "$(dirname "$arg")" && pwd)/$(basename "$arg")")
+  else
+    echo "Warning: path not found: $arg" >&2
+  fi
+done
+
+if [[ ${#RESOLVED_ARGS[@]} -gt 0 ]]; then
+  open -a "$APP_PATH" "${RESOLVED_ARGS[@]}"
+fi

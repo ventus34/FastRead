@@ -180,4 +180,117 @@ struct ArchiveSecurityTests {
             return false
         }
     }
+
+    @Test("CB7 (7-Zip via libarchive) reads sorted images and blocks traversal, symlinks, and oversized entries")
+    func cb7ReadsAndEnforcesSecurityLimits() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "CB7Sec")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let img1 = try TestFixtures.makeSolidCGImage(width: 60, height: 90, red: 200, green: 50, blue: 50)
+        let img2 = try TestFixtures.makeSolidCGImage(width: 60, height: 90, red: 50, green: 200, blue: 50)
+        let comicXML = """
+        <ComicInfo>
+          <Title>7z Manga</Title>
+          <Series>Test Series</Series>
+          <Writer>Author One</Writer>
+          <Manga>YesAndRightToLeft</Manga>
+          <Pages>
+            <Page Image="1" Type="DoublePage" Bookmark="Spread Chapter"/>
+          </Pages>
+        </ComicInfo>
+        """
+        let validCB7 = dir.appendingPathComponent("valid.cb7")
+        try TestFixtures.buildCB7(items: [
+            .init(path: "10.png", data: try TestFixtures.encodePNG(img2)),
+            .init(path: "2.png", data: try TestFixtures.encodePNG(img1)),
+            .init(path: "ComicInfo.xml", data: Data(comicXML.utf8))
+        ], to: validCB7)
+
+        let loaded = try await DocumentLoader.open(url: validCB7)
+        #expect(loaded.metadata.format == .cb7)
+        #expect(loaded.metadata.title == "7z Manga")
+        #expect(loaded.metadata.series == "Test Series")
+        #expect(loaded.metadata.author == "Author One")
+        #expect(loaded.metadata.defaultDirection == .rightToLeft)
+        #expect(loaded.widePageIndices == [1])
+        #expect(loaded.toc.first?.title == "Spread Chapter")
+        if case .image(let engine) = loaded.engine {
+            #expect(engine.entry(at: 0)?.relativePath == "2.png")
+            #expect(engine.entry(at: 1)?.relativePath == "10.png")
+        } else {
+            Issue.record("Expected ImageDocumentEngine for CB7")
+        }
+
+        // Traversal blocked
+        let travCB7 = dir.appendingPathComponent("trav.cb7")
+        try TestFixtures.buildCB7(items: [
+            .init(path: "../evil.png", data: try TestFixtures.encodePNG(img1))
+        ], to: travCB7)
+        #expect(throws: DocumentError.pathTraversalDetected("../evil.png")) {
+            _ = try LibArchiveAssetProvider(url: travCB7)
+        }
+
+        // Symlink blocked
+        let symCB7 = dir.appendingPathComponent("sym.cb7")
+        try TestFixtures.buildCB7(items: [
+            .init(path: "01.png", data: Data(), isSymlink: true)
+        ], to: symCB7)
+        #expect(throws: DocumentError.symlinkRejected("01.png")) {
+            _ = try LibArchiveAssetProvider(url: symCB7)
+        }
+
+        // Size limit enforced
+        let bigCB7 = dir.appendingPathComponent("big.cb7")
+        try TestFixtures.buildCB7(items: [
+            .init(path: "01.png", data: Data(repeating: 0x55, count: 64 * 1024))
+        ], to: bigCB7)
+        let smallLimit = ZIPSecurityLimits(maxUncompressedEntrySize: 1024)
+        #expect {
+            _ = try LibArchiveAssetProvider(url: bigCB7, limits: smallLimit)
+        } throws: { error in
+            if case DocumentError.resourceLimitExceeded = error { return true }
+            return false
+        }
+    }
+
+    @Test("FolderAssetProvider ignores non-image external symlinks and deduplicates internal image symlinks")
+    func folderNonImageAndInternalSymlinks() throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "FolderSymEdge")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sub = dir.appendingPathComponent("book", isDirectory: true)
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+
+        let outsideNote = dir.appendingPathComponent("notes.txt")
+        try Data("outside note".utf8).write(to: outsideNote)
+        try FileManager.default.createSymbolicLink(at: sub.appendingPathComponent("notes.txt"), withDestinationURL: outsideNote)
+
+        let img = try TestFixtures.makeSolidCGImage(width: 40, height: 60, red: 10, green: 20, blue: 30)
+        let pageURL = sub.appendingPathComponent("01.png")
+        try TestFixtures.encodePNG(img).write(to: pageURL)
+        try FileManager.default.createSymbolicLink(at: sub.appendingPathComponent("01_alias.png"), withDestinationURL: pageURL)
+
+        let provider = try FolderAssetProvider(folderURL: sub)
+        #expect(provider.entries.count == 1)
+        #expect(provider.entries[0].relativePath == "01.png")
+    }
+
+    @Test("CBZ deduplicates duplicate normalized image paths and parses ComicInfo.xml")
+    func cbzDeduplicationAndComicInfo() throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "CBZDedup")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let img = try TestFixtures.makeSolidCGImage(width: 40, height: 60, red: 200, green: 100, blue: 50)
+        let png = try TestFixtures.encodePNG(img)
+        let cbzURL = dir.appendingPathComponent("dup.cbz")
+        try TestFixtures.buildZIP(items: [
+            .init(path: "./01.png", data: png),
+            .init(path: "01.png", data: png),
+            .init(path: "ComicInfo.xml", data: Data("<ComicInfo><Manga>Yes</Manga></ComicInfo>".utf8))
+        ], to: cbzURL)
+
+        let provider = try CBZAssetProvider(cbzURL: cbzURL)
+        #expect(provider.entries.count == 1)
+        #expect(provider.comicInfo?.isMangaRTL == true)
+    }
 }

@@ -18,7 +18,16 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "CLibArchive",
+            path: "Sources/CLibArchive",
+            publicHeadersPath: "include",
+            linkerSettings: [
+                .linkedLibrary("archive.2")
+            ]
+        ),
+        .target(
             name: "FastReadCore",
+            dependencies: ["CLibArchive"],
             path: "Sources/FastReadCore"
         ),
         .executableTarget(
@@ -28,7 +37,7 @@ let package = Package(
         ),
         .testTarget(
             name: "FastReadCoreTests",
-            dependencies: ["FastReadCore"],
+            dependencies: ["FastReadCore", "CLibArchive"],
             path: "Tests/FastReadCoreTests"
         )
     ]

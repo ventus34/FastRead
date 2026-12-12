@@ -3,6 +3,8 @@ import Foundation
 
 public enum DocumentFormat: String, Codable, Sendable, CaseIterable {
     case cbz
+    case cbr
+    case cb7
     case imageFolder
     case pdf
     case epubFixed
@@ -11,6 +13,8 @@ public enum DocumentFormat: String, Codable, Sendable, CaseIterable {
     public var displayName: String {
         switch self {
         case .cbz: return "CBZ"
+        case .cbr: return "CBR"
+        case .cb7: return "CB7"
         case .imageFolder: return "Image Folder"
         case .pdf: return "PDF"
         case .epubFixed: return "EPUB (Fixed)"
@@ -31,6 +35,9 @@ public struct DocumentMetadata: Codable, Sendable, Equatable {
     public var title: String
     public var author: String?
     public var language: String?
+    public var series: String?
+    public var volume: String?
+    public var summary: String?
     public var format: DocumentFormat
     public var pageCount: Int?
     public var defaultDirection: ReadingDirection
@@ -40,6 +47,9 @@ public struct DocumentMetadata: Codable, Sendable, Equatable {
         title: String,
         author: String? = nil,
         language: String? = nil,
+        series: String? = nil,
+        volume: String? = nil,
+        summary: String? = nil,
         format: DocumentFormat,
         pageCount: Int? = nil,
         defaultDirection: ReadingDirection = .leftToRight,
@@ -48,6 +58,9 @@ public struct DocumentMetadata: Codable, Sendable, Equatable {
         self.title = title
         self.author = author
         self.language = language
+        self.series = series
+        self.volume = volume
+        self.summary = summary
         self.format = format
         self.pageCount = pageCount
         self.defaultDirection = defaultDirection
@@ -134,6 +147,14 @@ public struct DocumentIdentity: Codable, Sendable, Equatable {
                 options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
                 includingResourceValuesForKeys: nil,
                 relativeTo: nil
+            )) ?? (try? url.bookmarkData(
+                options: [],
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )) ?? (try? resolved.bookmarkData(
+                options: [],
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
             ))
         }
 
@@ -176,6 +197,7 @@ public enum DocumentError: LocalizedError, Sendable, Equatable {
     case fileNotFound(String)
     case unsupportedFormat(String)
     case drmProtected(String)
+    case passwordRequired(String)
     case corruptedArchive(String)
     case corruptedDocument(String)
     case missingResource(String)
@@ -194,6 +216,8 @@ public enum DocumentError: LocalizedError, Sendable, Equatable {
             return "Unsupported document format: \(ext)"
         case .drmProtected(let detail):
             return "This document is protected by DRM or encryption and cannot be opened (\(detail))."
+        case .passwordRequired(let name):
+            return "This PDF is password-protected: \(name)"
         case .corruptedArchive(let detail):
             return "The archive appears corrupted or invalid: \(detail)"
         case .corruptedDocument(let detail):
@@ -233,12 +257,14 @@ public struct TOCItem: Identifiable, Codable, Sendable, Equatable, Hashable {
 public struct BookBookmark: Identifiable, Codable, Sendable, Equatable {
     public let id: UUID
     public var title: String
+    public var note: String?
     public let locator: ReadingLocator
     public let createdAt: Date
 
-    public init(id: UUID = UUID(), title: String, locator: ReadingLocator, createdAt: Date = Date()) {
+    public init(id: UUID = UUID(), title: String, note: String? = nil, locator: ReadingLocator, createdAt: Date = Date()) {
         self.id = id
         self.title = title
+        self.note = note
         self.locator = locator
         self.createdAt = createdAt
     }
@@ -283,6 +309,9 @@ public struct IllustrationItem: Identifiable, Sendable, Equatable {
     public let byteSize: UInt64
     public let sha256: String
     public let locator: ReadingLocator
+    public let pdfObjectRef: String?
+
+    public var pageIndex: Int { chapterIndex }
 
     public init(
         id: String,
@@ -296,7 +325,8 @@ public struct IllustrationItem: Identifiable, Sendable, Equatable {
         pixelHeight: Int,
         byteSize: UInt64,
         sha256: String,
-        locator: ReadingLocator
+        locator: ReadingLocator,
+        pdfObjectRef: String? = nil
     ) {
         self.id = id
         self.archivePath = archivePath
@@ -310,6 +340,7 @@ public struct IllustrationItem: Identifiable, Sendable, Equatable {
         self.byteSize = byteSize
         self.sha256 = sha256
         self.locator = locator
+        self.pdfObjectRef = pdfObjectRef
     }
 
     public var isSmallOrnament: Bool {
@@ -317,5 +348,66 @@ public struct IllustrationItem: Identifiable, Sendable, Equatable {
             return (pixelWidth < 200 && pixelHeight < 200) || (pixelWidth * pixelHeight < 40_000)
         }
         return byteSize < 4_096
+    }
+}
+
+public struct DocumentTechnicalInfo: Sendable, Equatable {
+    public let title: String
+    public let author: String?
+    public let series: String?
+    public let volume: String?
+    public let language: String?
+    public let format: DocumentFormat
+    public let canonicalPath: String
+    public let fileSizeBytes: UInt64
+    public let modificationTimestamp: TimeInterval
+    public let pageCount: Int
+    public let currentPageLabel: String
+    public let currentPageDimensions: String?
+    public let currentPageColorSpace: String?
+    public let currentPageCodec: String?
+    public let currentPageByteSize: UInt64?
+    public let isCurrentPageWide: Bool?
+    public let epubVersion: String?
+    public let epubEmbeddedFonts: [String]
+
+    public init(
+        title: String,
+        author: String? = nil,
+        series: String? = nil,
+        volume: String? = nil,
+        language: String? = nil,
+        format: DocumentFormat,
+        canonicalPath: String,
+        fileSizeBytes: UInt64,
+        modificationTimestamp: TimeInterval,
+        pageCount: Int,
+        currentPageLabel: String,
+        currentPageDimensions: String? = nil,
+        currentPageColorSpace: String? = nil,
+        currentPageCodec: String? = nil,
+        currentPageByteSize: UInt64? = nil,
+        isCurrentPageWide: Bool? = nil,
+        epubVersion: String? = nil,
+        epubEmbeddedFonts: [String] = []
+    ) {
+        self.title = title
+        self.author = author
+        self.series = series
+        self.volume = volume
+        self.language = language
+        self.format = format
+        self.canonicalPath = canonicalPath
+        self.fileSizeBytes = fileSizeBytes
+        self.modificationTimestamp = modificationTimestamp
+        self.pageCount = pageCount
+        self.currentPageLabel = currentPageLabel
+        self.currentPageDimensions = currentPageDimensions
+        self.currentPageColorSpace = currentPageColorSpace
+        self.currentPageCodec = currentPageCodec
+        self.currentPageByteSize = currentPageByteSize
+        self.isCurrentPageWide = isCurrentPageWide
+        self.epubVersion = epubVersion
+        self.epubEmbeddedFonts = epubEmbeddedFonts
     }
 }

@@ -1,4 +1,5 @@
 @preconcurrency import AppKit
+import CLibArchive
 import CoreGraphics
 import CryptoKit
 import FastReadCore
@@ -257,6 +258,92 @@ enum TestFixtures {
         ctx.closePDF()
 
         try (pdfData as Data).write(to: url, options: .atomic)
+    }
+
+    @MainActor
+    static func makeEncryptedPDF(to url: URL, userPassword: String, ownerPassword: String) throws {
+        let pdfData = NSMutableData()
+        var mediaBox = CGRect(x: 0, y: 0, width: 612, height: 792)
+        let auxInfo: [CFString: Any] = [
+            kCGPDFContextUserPassword: userPassword,
+            kCGPDFContextOwnerPassword: ownerPassword
+        ]
+        guard let consumer = CGDataConsumer(data: pdfData),
+              let ctx = CGContext(consumer: consumer, mediaBox: &mediaBox, auxInfo as CFDictionary) else {
+            throw DocumentError.corruptedDocument("Cannot create encrypted PDF context")
+        }
+        ctx.beginPDFPage(nil)
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ctx.fill(mediaBox)
+        let attr = NSAttributedString(string: "Secret PDF Content", attributes: [.font: NSFont.systemFont(ofSize: 20)])
+        ctx.textPosition = CGPoint(x: 72, y: 700)
+        CTLineDraw(CTLineCreateWithAttributedString(attr), ctx)
+        ctx.endPDFPage()
+        ctx.closePDF()
+        try (pdfData as Data).write(to: url, options: .atomic)
+    }
+
+    static func makePDFWithEmbeddedImage(to url: URL, image: CGImage) throws {
+        let pdfData = NSMutableData()
+        var mediaBox = CGRect(x: 0, y: 0, width: 612, height: 792)
+        guard let consumer = CGDataConsumer(data: pdfData),
+              let ctx = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
+            throw DocumentError.corruptedDocument("Cannot create PDF context")
+        }
+        ctx.beginPDFPage(nil)
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ctx.fill(mediaBox)
+        ctx.draw(image, in: CGRect(x: 100, y: 200, width: 300, height: 300))
+        ctx.endPDFPage()
+        ctx.closePDF()
+        try (pdfData as Data).write(to: url, options: .atomic)
+    }
+
+    static func buildCB7(items: [ZIPBuildItem], to destinationURL: URL) throws {
+        guard let archive = archive_write_new() else {
+            throw DocumentError.corruptedArchive("Unable to allocate 7z writer")
+        }
+        defer {
+            _ = archive_write_close(archive)
+            _ = archive_write_free(archive)
+        }
+        guard archive_write_set_format_7zip(archive) == FR_ARCHIVE_OK else {
+            throw DocumentError.corruptedArchive("Unable to set 7z format")
+        }
+        let rc = destinationURL.path.withCString { cPath in
+            archive_write_open_filename(archive, cPath)
+        }
+        guard rc == FR_ARCHIVE_OK else {
+            throw DocumentError.corruptedArchive("Unable to open 7z output")
+        }
+        for item in items {
+            guard let entry = archive_entry_new() else { continue }
+            defer { archive_entry_free(entry) }
+            item.path.withCString { cPath in
+                archive_entry_set_pathname(entry, cPath)
+            }
+            if item.isSymlink {
+                archive_entry_set_filetype(entry, UInt32(FR_AE_IFLNK))
+                archive_entry_set_perm(entry, 0o777)
+                "/etc/passwd".withCString { target in
+                    archive_entry_set_symlink(entry, target)
+                }
+                archive_entry_set_size(entry, 0)
+                _ = archive_write_header(archive, entry)
+            } else {
+                archive_entry_set_filetype(entry, UInt32(FR_AE_IFREG))
+                archive_entry_set_perm(entry, 0o644)
+                archive_entry_set_size(entry, Int64(item.data.count))
+                guard archive_write_header(archive, entry) == FR_ARCHIVE_OK else {
+                    throw DocumentError.corruptedArchive("Failed writing 7z header")
+                }
+                if !item.data.isEmpty {
+                    _ = item.data.withUnsafeBytes { raw in
+                        archive_write_data(archive, raw.baseAddress, raw.count)
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Synthetic EPUB 3 Fixed-Layout & Reflowable + EPUB 2 NCX

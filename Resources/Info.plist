@@ -42,6 +42,33 @@
             <key>LSItemContentTypes</key>
             <array>
                 <string>com.fastread.cbz</string>
+                <string>public.zip-archive</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Comic Book RAR Archive</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Default</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>com.fastread.cbr</string>
+                <string>com.rarlab.rar-archive</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Comic Book 7-Zip Archive</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Default</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>com.fastread.cb7</string>
+                <string>org.7-zip.7-zip-archive</string>
             </array>
         </dict>
         <dict>
@@ -97,6 +124,40 @@
                 <key>public.filename-extension</key>
                 <array>
                     <string>cbz</string>
+                </array>
+            </dict>
+        </dict>
+        <dict>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.archive</string>
+            </array>
+            <key>UTTypeDescription</key>
+            <string>Comic Book RAR Archive</string>
+            <key>UTTypeIdentifier</key>
+            <string>com.fastread.cbr</string>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array>
+                    <string>cbr</string>
+                </array>
+            </dict>
+        </dict>
+        <dict>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.archive</string>
+            </array>
+            <key>UTTypeDescription</key>
+            <string>Comic Book 7-Zip Archive</string>
+            <key>UTTypeIdentifier</key>
+            <string>com.fastread.cb7</string>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array>
+                    <string>cb7</string>
                 </array>
             </dict>
         </dict>

@@ -1,12 +1,24 @@
-import FastReadCore
+import Foundation
 
-struct EPUBReaderPresentation: Equatable {
-    let typography: TypographySettings
-    let palette: EPUBReaderPalette
-    let layout: ReadingLayout
-    let isFixed: Bool
+public struct EPUBReaderPresentation: Equatable, Sendable {
+    public let typography: TypographySettings
+    public let palette: EPUBReaderPalette
+    public let layout: ReadingLayout
+    public let isFixed: Bool
 
-    var settings: [String: Any] {
+    public init(
+        typography: TypographySettings,
+        palette: EPUBReaderPalette,
+        layout: ReadingLayout,
+        isFixed: Bool
+    ) {
+        self.typography = typography
+        self.palette = palette
+        self.layout = layout
+        self.isFixed = isFixed
+    }
+
+    public var settings: [String: Any] {
         let font = typography.fontFamily?.replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
         return [
@@ -14,6 +26,7 @@ struct EPUBReaderPresentation: Equatable {
             "background": palette.theme.backgroundHex,
             "foreground": palette.theme.textHex,
             "link": palette.theme.linkHex,
+            "surface": palette.theme.surfaceHex,
             "colorScheme": palette.isDark ? "dark" : "light",
             "font": font.map { "\"\($0)\", serif" } ?? "",
             "fontSize": typography.fontSize,
@@ -29,7 +42,7 @@ struct EPUBReaderPresentation: Equatable {
         ]
     }
 
-    static let stylesheet = """
+    public static let stylesheet = """
     :where(html[data-fastread-layout="fixed"], html[data-fastread-layout="fixed"] body) {
       margin: 0;
       background: var(--fr-background);
@@ -110,9 +123,15 @@ struct EPUBReaderPresentation: Equatable {
     :is(#fastread-palette, html[data-fastread-layout]:not([data-fastread-layout="fixed"])) body
       :not(svg, svg *, math, math *) {
       color: var(--fr-foreground) !important;
-      background-color: transparent !important;
       -webkit-text-fill-color: currentColor !important;
-      overflow-wrap: anywhere !important;
+      overflow-wrap: break-word !important;
+    }
+    :is(#fastread-palette, html[data-fastread-layout]:not([data-fastread-layout="fixed"])) body
+      :not(svg, svg *, math, math *, pre, pre *, code, kbd, samp, blockquote, th) {
+      background-color: transparent !important;
+    }
+    html[data-fastread-layout]:not([data-fastread-layout="fixed"]) body :is(pre, code, kbd, samp, blockquote) {
+      background-color: var(--fr-surface) !important;
     }
     :is(#fastread-palette, html[data-fastread-layout]:not([data-fastread-layout="fixed"])) body
       :is(a:any-link, a:any-link :not(svg, svg *, math, math *)) {
@@ -176,6 +195,23 @@ struct EPUBReaderPresentation: Equatable {
       max-height: var(--fr-height) !important;
       margin: 0 !important;
       padding: 0 !important;
+    }
+
+    ::highlight(fastread-search) {
+      background-color: rgba(255, 212, 59, 0.58);
+      color: inherit;
+    }
+    ::highlight(fastread-hl-yellow) {
+      background-color: rgba(255, 224, 102, 0.45);
+    }
+    ::highlight(fastread-hl-green) {
+      background-color: rgba(116, 214, 128, 0.40);
+    }
+    ::highlight(fastread-hl-blue) {
+      background-color: rgba(110, 168, 254, 0.40);
+    }
+    ::highlight(fastread-hl-pink) {
+      background-color: rgba(247, 131, 172, 0.42);
     }
     """
 }

@@ -214,6 +214,51 @@ enum EPUBReaderScript {
       return null;
     }
 
+    function rangeForTextOffset(offset, length) {
+      if (offset < 0) return null;
+      const walker = textWalker();
+      let node;
+      let remaining = offset;
+      let startNode = null, startOff = 0;
+      let endNode = null, endOff = 0;
+      let need = Math.max(1, length);
+
+      while ((node = walker.nextNode())) {
+        if (!startNode) {
+          if (remaining < node.length) {
+            startNode = node;
+            startOff = remaining;
+            const take = Math.min(need, node.length - startOff);
+            need -= take;
+            if (need <= 0) {
+              endNode = node;
+              endOff = startOff + take;
+              break;
+            }
+          } else {
+            remaining -= node.length;
+          }
+        } else {
+          const take = Math.min(need, node.length);
+          need -= take;
+          if (need <= 0) {
+            endNode = node;
+            endOff = take;
+            break;
+          }
+        }
+      }
+      if (!startNode) return null;
+      if (!endNode) {
+        endNode = startNode;
+        endOff = startNode.length;
+      }
+      const range = document.createRange();
+      range.setStart(startNode, startOff);
+      range.setEnd(endNode, endOff);
+      return range;
+    }
+
     function revealTextOffset(offset) {
       if (offset < 0) return false;
       const walker = textWalker();
@@ -225,7 +270,50 @@ enum EPUBReaderScript {
       return false;
     }
 
+    function clearSearchHighlight() {
+      if (window.CSS && CSS.highlights) {
+        CSS.highlights.delete('fastread-search');
+      }
+    }
+
+    function highlightSearchRange(range) {
+      if (!range) return;
+      if (window.CSS && CSS.highlights && typeof Highlight !== 'undefined') {
+        CSS.highlights.set('fastread-search', new Highlight(range));
+      } else {
+        const sel = window.getSelection();
+        if (sel) {
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+      }
+    }
+
+    function mapNormalizedOffsetInNode(rawData, normOffset) {
+      // Map an offset in whitespace-collapsed trimmed string back into rawData index
+      let rawIdx = 0;
+      while (rawIdx < rawData.length && /\s/.test(rawData[rawIdx])) rawIdx++;
+      let normCount = 0;
+      let inSpace = false;
+      while (rawIdx < rawData.length && normCount < normOffset) {
+        if (/\s/.test(rawData[rawIdx])) {
+          if (!inSpace) {
+            normCount++;
+            inSpace = true;
+          }
+        } else {
+          normCount++;
+          inSpace = false;
+        }
+        rawIdx++;
+      }
+      return rawIdx;
+    }
+
     function revealMatch(needle, occurrence) {
+      clearSearchHighlight();
+      if (!needle) return false;
+
       const walker = textWalker(true);
       const parts = [];
       const runs = [];
@@ -233,6 +321,7 @@ enum EPUBReaderScript {
       let node;
       while ((node = walker.nextNode())) {
         const part = node.data.trim().replace(/\s+/g, ' ');
+        if (!part) continue;
         if (parts.length > 0) length += 1;
         runs.push({ node, start: length, end: length + part.length });
         parts.push(part);
@@ -247,14 +336,87 @@ enum EPUBReaderScript {
         if (match < occurrence) index += needle.length;
       }
 
-      const run = runs.find(run => run.start <= index && index < run.end);
-      if (!run) return false;
-      let remaining = index - run.start;
-      for (const word of run.node.data.matchAll(/\S+/g)) {
-        if (remaining <= word[0].length) return revealRange(run.node, word.index + remaining);
-        remaining -= word[0].length + 1;
+      const endIndex = index + needle.length;
+      const startRun = runs.find(r => r.start <= index && index < r.end);
+      const endRun = runs.find(r => r.start < endIndex && endIndex <= r.end) || startRun;
+      if (!startRun || !endRun) return false;
+
+      const startRawOff = mapNormalizedOffsetInNode(startRun.node.data, index - startRun.start);
+      const endRawOff = mapNormalizedOffsetInNode(endRun.node.data, Math.min(endRun.end - endRun.start, endIndex - endRun.start));
+
+      const range = document.createRange();
+      range.setStart(startRun.node, clamp(startRawOff, 0, startRun.node.length));
+      range.setEnd(endRun.node, clamp(endRawOff, 0, endRun.node.length));
+      const rect = range.getClientRects()[0];
+      if (!rect) return false;
+      revealRect(rect);
+      highlightSearchRange(range);
+      return true;
+    }
+
+    function setAnnotations(list) {
+      if (!window.CSS || !CSS.highlights || typeof Highlight === 'undefined') return;
+      const colors = ['yellow', 'green', 'blue', 'pink'];
+      for (const c of colors) CSS.highlights.delete('fastread-hl-' + c);
+      if (!Array.isArray(list) || list.length === 0) return;
+
+      const byColor = { yellow: [], green: [], blue: [], pink: [] };
+      for (const item of list) {
+        let range = null;
+        if (typeof item.textOffset === 'number' && item.textOffset >= 0 && typeof item.textLength === 'number' && item.textLength > 0) {
+          range = rangeForTextOffset(item.textOffset, item.textLength);
+        }
+        if (!range && item.quote) {
+          // Fallback quote search across text nodes
+          const walker = textWalker();
+          let node;
+          const q = item.quote.trim();
+          while ((node = walker.nextNode())) {
+            const idx = node.data.indexOf(q);
+            if (idx >= 0) {
+              range = document.createRange();
+              range.setStart(node, idx);
+              range.setEnd(node, idx + q.length);
+              break;
+            }
+          }
+        }
+        if (range) {
+          const c = colors.includes(item.color) ? item.color : 'yellow';
+          byColor[c].push(range);
+        }
       }
-      return false;
+      for (const c of colors) {
+        if (byColor[c].length > 0) {
+          CSS.highlights.set('fastread-hl-' + c, new Highlight(...byColor[c]));
+        }
+      }
+    }
+
+    function captureSelection() {
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
+      const range = sel.getRangeAt(0);
+      const quote = sel.toString().trim();
+      if (!quote) return null;
+
+      let textOffset = null;
+      let textLength = quote.length;
+      const walker = textWalker();
+      let node;
+      let total = 0;
+      while ((node = walker.nextNode())) {
+        if (node === range.startContainer) {
+          textOffset = total + range.startOffset;
+          break;
+        }
+        total += node.length;
+      }
+      if (textOffset !== null) {
+        const rawSel = range.toString();
+        textLength = rawSel.length;
+      }
+      return { quote, textOffset: textOffset ?? -1, textLength };
     }
 
     function post(event) {
@@ -294,6 +456,7 @@ enum EPUBReaderScript {
       keyboardTarget = undefined;
       navigationID = position.navigationID;
       const progression = position.progression ?? 0;
+      if (!position.matchText) clearSearchHighlight();
       if (scrolling()) {
         // Cancel an in-flight keyboard animation before restoring an explicit destination.
         window.scrollTo({ top: window.scrollY, left: 0, behavior: 'instant' });
@@ -319,6 +482,7 @@ enum EPUBReaderScript {
       set('background', settings.background);
       set('foreground', settings.foreground);
       set('link', settings.link);
+      set('surface', settings.surface);
       set('scheme', settings.colorScheme);
       if (!needsLayout) {
         if (target) navigate(target);
@@ -352,7 +516,8 @@ enum EPUBReaderScript {
     }
 
     async function prepareFrame(position) {
-      for (;;) {
+      const maxAttempts = 8;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
         if (!fixed()) {
           measureLayout();
           navigate(position);
@@ -361,8 +526,9 @@ enum EPUBReaderScript {
         await document.fonts?.ready;
         await Promise.all(imagesOnPage(page).map(decodeImage));
         await waitForPaint();
-        if (state === frameState()) return state;
+        if (state === frameState() || attempt + 1 >= maxAttempts) return state;
       }
+      return frameState();
     }
 
     async function step(delta, byPage) {
@@ -376,6 +542,7 @@ enum EPUBReaderScript {
             await Promise.all(nextImages.map(decodeImage));
             if (turn !== pageTurn) return;
           }
+          clearSearchHighlight();
           showPage(next);
           reportPosition();
         }
@@ -405,6 +572,42 @@ enum EPUBReaderScript {
       }, 35);
     }
 
+    document.addEventListener('click', event => {
+      const anchor = event.target?.closest?.('a[href]');
+      if (!anchor) return;
+      const href = anchor.getAttribute('href') || '';
+      const epubType = (anchor.getAttribute('epub:type') || '').toLowerCase();
+      const role = (anchor.getAttribute('role') || '').toLowerCase();
+      const cls = (anchor.className || '').toString().toLowerCase();
+      let isFootnote = epubType.includes('noteref') || role === 'doc-noteref' ||
+        /footnote|endnote|noteref/.test(cls);
+
+      let inlineText = '';
+      const hashIdx = href.indexOf('#');
+      const frag = hashIdx >= 0 ? decodeURIComponent(href.slice(hashIdx + 1)) : '';
+      if (frag) {
+        const targetEl = document.getElementById(frag);
+        if (targetEl) {
+          const tType = (targetEl.getAttribute('epub:type') || '').toLowerCase();
+          const tRole = (targetEl.getAttribute('role') || '').toLowerCase();
+          if (tType.includes('footnote') || tType.includes('endnote') || tRole === 'doc-footnote') {
+            isFootnote = true;
+          }
+          if (isFootnote) {
+            inlineText = (targetEl.innerText || targetEl.textContent || '').trim().replace(/\s+/g, ' ');
+          }
+        }
+      }
+      if (!isFootnote) return;
+      event.preventDefault();
+      event.stopPropagation();
+      post({
+        event: 'footnoteClicked',
+        href: anchor.href,
+        inlineText
+      });
+    }, true);
+
     window.addEventListener('scroll', () => {
       if (!scrolling()) return;
       clearTimeout(scrollTimer);
@@ -428,7 +631,7 @@ enum EPUBReaderScript {
     }, true);
     document.fonts?.addEventListener('loadingdone', scheduleRelayout);
     window.fastreadReader = {
-      configure, navigate, step, prepareFrame, frameState,
+      configure, navigate, step, prepareFrame, frameState, setAnnotations, captureSelection,
       didBecomeVisible() {
         isReporting = true;
         reportPosition();

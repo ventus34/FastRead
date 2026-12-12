@@ -23,9 +23,15 @@ final class IllustrationBrowserState {
     var hasPrevious: Bool { index > 0 }
     var hasNext: Bool { index + 1 < (items?.count ?? 0) }
 
-    func load(from epub: EPUBDocumentEngine) async {
+    func load(from source: IllustrationSource) async {
         guard items == nil else { return }
-        let loaded = await epub.illustrations()
+        let loaded: [IllustrationItem]
+        switch source {
+        case .epub(let epub):
+            loaded = await epub.illustrations()
+        case .pdf(let pdf):
+            loaded = await pdf.illustrations()
+        }
         guard !Task.isCancelled else { return }
         allItems = loaded
         items = []

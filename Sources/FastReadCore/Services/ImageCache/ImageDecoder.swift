@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import UniformTypeIdentifiers
 
 public struct PixelDimensions: Sendable, Equatable, Codable {
     public let width: Int
@@ -21,14 +22,90 @@ public struct PixelDimensions: Sendable, Equatable, Codable {
     }
 }
 
+public struct ImageTechnicalInfo: Sendable, Equatable {
+    public let dimensions: PixelDimensions
+    public let colorSpaceName: String?
+    public let codecName: String?
+    public let bitsPerPixel: Int?
+
+    public init(
+        dimensions: PixelDimensions,
+        colorSpaceName: String?,
+        codecName: String?,
+        bitsPerPixel: Int?
+    ) {
+        self.dimensions = dimensions
+        self.colorSpaceName = colorSpaceName
+        self.codecName = codecName
+        self.bitsPerPixel = bitsPerPixel
+    }
+}
+
 public enum ImageDecoder {
     public static let maxPixelDimension = 32_768
     public static let maxTotalPixels = 250_000_000
 
+    /// Reads oriented pixel dimensions directly from file URL header without mapping or decoding pixels.
+    public static func readImageSize(url: URL) throws -> PixelDimensions {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            throw DocumentError.invalidImage("Unable to open image header at \(url.lastPathComponent)")
+        }
+        return try readImageSize(from: source)
+    }
+
     /// Reads oriented pixel dimensions from image header without decoding full pixel buffer.
     public static func readImageSize(data: Data) throws -> PixelDimensions {
-        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            throw DocumentError.invalidImage("Unable to inspect image dimensions")
+        }
+        return try readImageSize(from: source)
+    }
+
+    public static func inspectImageInfo(data: Data) -> ImageTechnicalInfo? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return nil
+        }
+        return inspectImageInfo(from: source)
+    }
+
+    public static func inspectImageInfo(url: URL) -> ImageTechnicalInfo? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return nil
+        }
+        return inspectImageInfo(from: source)
+    }
+
+    private static func inspectImageInfo(from source: CGImageSource) -> ImageTechnicalInfo? {
+        guard let dims = try? readImageSize(from: source),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return nil
+        }
+        let colorModel = props[kCGImagePropertyColorModel] as? String
+        let profile = props[kCGImagePropertyProfileName] as? String
+        let colorSpace: String?
+        if let profile, let colorModel {
+            colorSpace = "\(colorModel) (\(profile))"
+        } else {
+            colorSpace = profile ?? colorModel
+        }
+        let depth = props[kCGImagePropertyDepth] as? Int
+        let rawUTI = CGImageSourceGetType(source) as String?
+        let codecName: String?
+        if let rawUTI, let ut = UTType(rawUTI) {
+            codecName = ut.localizedDescription ?? ut.preferredFilenameExtension?.uppercased() ?? rawUTI
+        } else {
+            codecName = rawUTI
+        }
+        return ImageTechnicalInfo(
+            dimensions: dims,
+            colorSpaceName: colorSpace,
+            codecName: codecName,
+            bitsPerPixel: depth
+        )
+    }
+
+    private static func readImageSize(from source: CGImageSource) throws -> PixelDimensions {
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let rawW = props[kCGImagePropertyPixelWidth] as? Int,
               let rawH = props[kCGImagePropertyPixelHeight] as? Int,
               rawW > 0, rawH > 0 else {

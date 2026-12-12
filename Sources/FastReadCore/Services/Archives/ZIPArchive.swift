@@ -123,6 +123,21 @@ public final class ZIPArchive: @unchecked Sendable {
         return entryByLowerPath[normalized.lowercased()]
     }
 
+    /// Finds an entry by filename (case-insensitive) at the archive root or inside a single top-level directory.
+    public func entry(matchingFilenameCaseInsensitive filename: String) -> ZIPEntry? {
+        let targetLower = filename.lowercased()
+        if let rootMatch = entryByLowerPath[targetLower], !rootMatch.isDirectory {
+            return rootMatch
+        }
+        return entries.first { entry in
+            guard !entry.isDirectory,
+                  !SupportedImageFormats.shouldIgnoreEntryPath(entry.path) else { return false }
+            let components = entry.path.split(separator: "/")
+            guard components.count <= 2, let last = components.last else { return false }
+            return last.lowercased() == targetLower
+        }
+    }
+
     public func readEntryData(_ entry: ZIPEntry) throws -> Data {
         if entry.isDirectory {
             return Data()
@@ -150,7 +165,12 @@ public final class ZIPArchive: @unchecked Sendable {
 
         let nameLen = UInt64(lfh.readUInt16LE(at: 26))
         let extraLen = UInt64(lfh.readUInt16LE(at: 28))
-        let dataOffset = entry.localHeaderOffset &+ 30 &+ nameLen &+ extraLen
+        let (step1, ov1) = entry.localHeaderOffset.addingReportingOverflow(30)
+        let (step2, ov2) = step1.addingReportingOverflow(nameLen)
+        let (dataOffset, ov3) = step2.addingReportingOverflow(extraLen)
+        guard !ov1, !ov2, !ov3 else {
+            throw DocumentError.corruptedArchive("Local file header offset overflow for '\(entry.path)'")
+        }
 
         guard dataOffset <= fileSize, entry.compressedSize <= fileSize - dataOffset else {
             throw DocumentError.corruptedArchive("Entry '\(entry.path)' payload extends beyond archive end")

@@ -1,16 +1,19 @@
 import Foundation
 
 public enum EPUBParser {
+    private static let idpfFontAlgorithm = "http://www.idpf.org/2008/embedding"
+    private static let adobeFontAlgorithm = "http://ns.adobe.com/pdf/enc#RC"
     private static let allowedFontObfuscationAlgorithms: Set<String> = [
-        "http://www.idpf.org/2008/embedding",
-        "http://ns.adobe.com/pdf/enc#RC"
+        idpfFontAlgorithm,
+        adobeFontAlgorithm
     ]
 
     public static func parse(archive: ZIPArchive, fallbackTitle: String) throws -> EPUBPackage {
         // 1. Check DRM via META-INF/encryption.xml
+        var obfuscatedResources: [String: EPUBFontObfuscation] = [:]
         if let encEntry = archive.entry(for: "META-INF/encryption.xml") {
             let encData = try archive.readEntryData(encEntry)
-            try validateNoDRM(encryptionXMLData: encData)
+            obfuscatedResources = try validateNoDRMAndCollectObfuscation(encryptionXMLData: encData)
         }
 
         // 2. Parse META-INF/container.xml
@@ -113,6 +116,8 @@ public enum EPUBParser {
             title: opfParsed.title,
             author: opfParsed.author,
             language: opfParsed.language,
+            uniqueIdentifier: opfParsed.uniqueIdentifier,
+            epubVersion: opfParsed.epubVersion,
             direction: opfParsed.direction,
             defaultLayout: opfParsed.defaultLayout,
             isFixedLayout: isFixedLayout,
@@ -120,7 +125,8 @@ public enum EPUBParser {
             manifestByID: opfParsed.manifestByID,
             manifestByHref: opfParsed.manifestByHref,
             spine: spine,
-            toc: toc
+            toc: toc,
+            obfuscatedResources: obfuscatedResources
         )
     }
 
@@ -191,20 +197,29 @@ public enum EPUBParser {
         return parser
     }
 
-    private static func validateNoDRM(encryptionXMLData: Data) throws {
+    private static func validateNoDRMAndCollectObfuscation(encryptionXMLData: Data) throws -> [String: EPUBFontObfuscation] {
         let delegate = EncryptionXMLDelegate()
         let parser = makeSafeXMLParser(data: encryptionXMLData)
         parser.delegate = delegate
         _ = parser.parse()
 
-        for alg in delegate.algorithms {
+        var map: [String: EPUBFontObfuscation] = [:]
+        for entry in delegate.entries {
+            guard let alg = entry.algorithm else {
+                throw DocumentError.drmProtected("Encrypted EPUB payload")
+            }
             if !allowedFontObfuscationAlgorithms.contains(alg) {
                 throw DocumentError.drmProtected("Unsupported encryption algorithm: \(alg)")
             }
+            if let uri = entry.cipherURI {
+                let normalized = ZIPArchive.normalizeLookupPath(uri.removingPercentEncoding ?? uri)
+                map[normalized] = (alg == adobeFontAlgorithm) ? .adobe : .idpf
+            }
         }
-        if delegate.hasEncryptedData && delegate.algorithms.isEmpty {
+        if delegate.hasEncryptedData && delegate.entries.allSatisfy({ $0.algorithm == nil }) {
             throw DocumentError.drmProtected("Encrypted EPUB payload")
         }
+        return map
     }
 
     private static func parseContainerOPFPath(data: Data) throws -> String {
@@ -221,6 +236,8 @@ public enum EPUBParser {
         let title: String
         let author: String?
         let language: String?
+        let uniqueIdentifier: String?
+        let epubVersion: String?
         let direction: ReadingDirection
         let defaultLayout: EPUBLayoutMode
         let coverHref: String?
@@ -251,6 +268,8 @@ public enum EPUBParser {
             title: title.isEmpty ? fallbackTitle : title,
             author: author.isEmpty ? nil : author,
             language: lang.isEmpty ? nil : lang,
+            uniqueIdentifier: delegate.resolvedUniqueIdentifier,
+            epubVersion: delegate.epubVersion,
             direction: delegate.direction,
             defaultLayout: delegate.defaultLayout,
             coverHref: coverHref,
@@ -421,8 +440,14 @@ private final class SingleImagePageDelegate: NSObject, XMLParserDelegate {
 }
 
 private final class EncryptionXMLDelegate: NSObject, XMLParserDelegate {
+    struct Entry {
+        var algorithm: String?
+        var cipherURI: String?
+    }
+
     var hasEncryptedData = false
-    var algorithms: [String] = []
+    var entries: [Entry] = []
+    private var currentEntry: Entry?
 
     func parser(
         _ parser: XMLParser,
@@ -432,10 +457,33 @@ private final class EncryptionXMLDelegate: NSObject, XMLParserDelegate {
         attributes attributeDict: [String: String] = [:]
     ) {
         let local = elementName.components(separatedBy: ":").last?.lowercased() ?? elementName.lowercased()
-        if local == "encrypteddata" {
+        switch local {
+        case "encrypteddata":
             hasEncryptedData = true
-        } else if local == "encryptionmethod", let alg = attributeDict["Algorithm"], !alg.isEmpty {
-            algorithms.append(alg)
+            currentEntry = Entry()
+        case "encryptionmethod":
+            if let alg = attributeDict["Algorithm"], !alg.isEmpty {
+                currentEntry?.algorithm = alg
+            }
+        case "cipherreference":
+            if let uri = attributeDict["URI"], !uri.isEmpty {
+                currentEntry?.cipherURI = uri
+            }
+        default:
+            break
+        }
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didEndElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?
+    ) {
+        let local = elementName.components(separatedBy: ":").last?.lowercased() ?? elementName.lowercased()
+        if local == "encrypteddata", let finished = currentEntry {
+            entries.append(finished)
+            currentEntry = nil
         }
     }
 }
@@ -462,6 +510,10 @@ private final class OPFXMLDelegate: NSObject, XMLParserDelegate {
     var title = ""
     var author = ""
     var language = ""
+    var epubVersion: String?
+    var uniqueIdentifierAttr: String?
+    var primaryIdentifier: String?
+    var fallbackIdentifier: String?
     var direction: ReadingDirection = .leftToRight
     var defaultLayout: EPUBLayoutMode = .reflowable
     var coverMetaID: String?
@@ -470,7 +522,12 @@ private final class OPFXMLDelegate: NSObject, XMLParserDelegate {
     var manifestByHref: [String: EPUBManifestItem] = [:]
     var spineRefs: [(idref: String, linear: Bool, properties: Set<String>)] = []
 
+    var resolvedUniqueIdentifier: String? {
+        primaryIdentifier ?? fallbackIdentifier
+    }
+
     private var currentElement = ""
+    private var currentElementID: String?
     private var currentMetaProperty: String?
     private var buffer = ""
 
@@ -487,9 +544,13 @@ private final class OPFXMLDelegate: NSObject, XMLParserDelegate {
     ) {
         let local = elementName.components(separatedBy: ":").last?.lowercased() ?? elementName.lowercased()
         currentElement = local
+        currentElementID = attributeDict["id"]
         buffer = ""
 
         switch local {
+        case "package":
+            epubVersion = attributeDict["version"]
+            uniqueIdentifierAttr = attributeDict["unique-identifier"]
         case "meta":
             currentMetaProperty = attributeDict["property"]?.lowercased()
             if attributeDict["name"]?.lowercased() == "cover", let content = attributeDict["content"] {
@@ -551,6 +612,14 @@ private final class OPFXMLDelegate: NSObject, XMLParserDelegate {
             if author.isEmpty && !text.isEmpty { author = text }
         case "language":
             if language.isEmpty && !text.isEmpty { language = text }
+        case "identifier":
+            if !text.isEmpty {
+                if let uniqueIdentifierAttr, currentElementID == uniqueIdentifierAttr {
+                    primaryIdentifier = text
+                } else if fallbackIdentifier == nil {
+                    fallbackIdentifier = text
+                }
+            }
         case "meta":
             if currentMetaProperty == "rendition:layout", text.lowercased() == "pre-paginated" {
                 defaultLayout = .prePaginated

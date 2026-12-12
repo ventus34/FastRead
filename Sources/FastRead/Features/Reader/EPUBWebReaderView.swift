@@ -3,6 +3,29 @@ import FastReadCore
 import SwiftUI
 @preconcurrency import WebKit
 
+final class FastReadWKWebView: WKWebView {
+    var onContextMenuHighlight: ((_ withNote: Bool) -> Void)?
+
+    override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
+        super.willOpenMenu(menu, with: event)
+        let highlightItem = NSMenuItem(title: "Highlight Selection", action: #selector(handleHighlightAction(_:)), keyEquivalent: "")
+        highlightItem.target = self
+        let noteItem = NSMenuItem(title: "Add Note for Selection…", action: #selector(handleAddNoteAction(_:)), keyEquivalent: "")
+        noteItem.target = self
+        menu.insertItem(NSMenuItem.separator(), at: 0)
+        menu.insertItem(noteItem, at: 0)
+        menu.insertItem(highlightItem, at: 0)
+    }
+
+    @objc private func handleHighlightAction(_ sender: Any?) {
+        onContextMenuHighlight?(false)
+    }
+
+    @objc private func handleAddNoteAction(_ sender: Any?) {
+        onContextMenuHighlight?(true)
+    }
+}
+
 @MainActor
 final class FastReadURLSchemeHandler: NSObject, WKURLSchemeHandler {
     private let epubEngine: EPUBDocumentEngine
@@ -55,14 +78,14 @@ final class EPUBWebCanvas: NSView {
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 
-    let webViews: [WKWebView]
-    private(set) var displayedWebView: WKWebView?
+    let webViews: [FastReadWKWebView]
+    private(set) var displayedWebView: FastReadWKWebView?
     private let frameCover = FrameCover()
 
     init(configuration: WKWebViewConfiguration) {
         webViews = [
-            WKWebView(frame: .zero, configuration: configuration),
-            WKWebView(frame: .zero, configuration: configuration)
+            FastReadWKWebView(frame: .zero, configuration: configuration),
+            FastReadWKWebView(frame: .zero, configuration: configuration)
         ]
         super.init(frame: .zero)
 
@@ -80,7 +103,7 @@ final class EPUBWebCanvas: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    var stagingWebView: WKWebView {
+    var stagingWebView: FastReadWKWebView {
         displayedWebView === webViews[0] ? webViews[1] : webViews[0]
     }
 
@@ -96,7 +119,7 @@ final class EPUBWebCanvas: NSView {
         stagingWebView.isHidden = false
     }
 
-    func display(_ webView: WKWebView, frame: NSImage) {
+    func display(_ webView: FastReadWKWebView, frame: NSImage) {
         let previous = displayedWebView
         // The first visible frame uses the pixels WebKit has already rendered.
         frameCover.image = frame
@@ -133,6 +156,7 @@ struct EPUBWebReaderView: NSViewRepresentable {
     @Bindable var session: ReaderSession
     let epubEngine: EPUBDocumentEngine
     let palette: EPUBReaderPalette
+    var onRequestHighlight: ((_ withNote: Bool) -> Void)?
 
     private var presentation: EPUBReaderPresentation {
         EPUBReaderPresentation(
@@ -165,11 +189,17 @@ struct EPUBWebReaderView: NSViewRepresentable {
         canvas.setBackgroundColor(presentation.palette.backgroundColor)
         for webView in canvas.webViews {
             webView.navigationDelegate = coordinator
+            webView.onContextMenuHighlight = { withNote in
+                onRequestHighlight?(withNote)
+            }
         }
 
         session.captureWebSnapshotHandler = { [weak coordinator] in
             guard let coordinator else { throw DocumentError.exportFailed("Web reader view is not active") }
             return try await coordinator.captureRenderedPage()
+        }
+        session.captureEPUBSelectionHandler = { [weak coordinator] in
+            await coordinator?.captureSelection()
         }
         session.epubWebStepHandler = { [weak coordinator] delta in
             coordinator?.stepInDocument(delta: delta, byPage: true) ?? false
@@ -202,24 +232,33 @@ struct EPUBWebReaderView: NSViewRepresentable {
     func updateNSView(_ canvas: EPUBWebCanvas, context: Context) {
         _ = session.navigationRequestID
         _ = session.activePageIndex
+        _ = session.annotations
 
         let nextPresentation = presentation
         let coordinator = context.coordinator
+        for webView in canvas.webViews {
+            webView.onContextMenuHighlight = { withNote in
+                onRequestHighlight?(withNote)
+            }
+        }
         if coordinator.presentation.palette != nextPresentation.palette {
             canvas.setBackgroundColor(nextPresentation.palette.backgroundColor)
         }
         coordinator.presentation = nextPresentation
         coordinator.syncNavigationAndAppearance()
+        coordinator.syncAnnotations()
     }
 
     static func dismantleNSView(_ canvas: EPUBWebCanvas, coordinator: Coordinator) {
         coordinator.session.epubWebStepHandler = nil
         coordinator.session.continuousKeyboardScrollHandler = nil
         coordinator.session.captureWebSnapshotHandler = nil
+        coordinator.session.captureEPUBSelectionHandler = nil
         coordinator.cancelPendingPage()
         coordinator.canvas = nil
         for webView in canvas.webViews {
             webView.navigationDelegate = nil
+            webView.onContextMenuHighlight = nil
             webView.stopLoading()
         }
         canvas.webViews[0].configuration.userContentController
@@ -251,6 +290,7 @@ struct EPUBWebReaderView: NSViewRepresentable {
         private var failedRequestID: UInt64?
         private var lastHandledNavigationRequestID: UInt64?
         private var lastPresentation: EPUBReaderPresentation?
+        private var lastSyncedAnnotationsFingerprint: String?
 
         init(session: ReaderSession, epubEngine: EPUBDocumentEngine, presentation: EPUBReaderPresentation) {
             self.session = session
@@ -293,6 +333,55 @@ struct EPUBWebReaderView: NSViewRepresentable {
                     in: nil, in: .defaultClient, completionHandler: nil
                 )
             }
+        }
+
+        func syncAnnotations(force: Bool = false) {
+            guard let webView = canvas?.displayedWebView,
+                  let displayedSpineIndex,
+                  let href = epubEngine.spineHref(at: displayedSpineIndex) else { return }
+
+            let chapterAnnotations = session.annotations.filter { item in
+                if case .epub(let h, _, _, _) = item.locator {
+                    return h == href
+                }
+                return false
+            }
+            let fingerprint = "\(href)|" + chapterAnnotations.map { "\($0.id.uuidString):\($0.color.rawValue):\($0.textOffset ?? -1)" }.joined(separator: ",")
+            if !force && fingerprint == lastSyncedAnnotationsFingerprint {
+                return
+            }
+            lastSyncedAnnotationsFingerprint = fingerprint
+
+            let payload: [[String: Any]] = chapterAnnotations.map { item in
+                [
+                    "quote": item.quote,
+                    "color": item.color.rawValue,
+                    "textOffset": item.textOffset ?? -1,
+                    "textLength": item.textLength ?? item.quote.count
+                ]
+            }
+            webView.callAsyncJavaScript(
+                "window.fastreadReader?.setAnnotations(items);",
+                arguments: ["items": payload],
+                in: nil, in: .defaultClient, completionHandler: nil
+            )
+        }
+
+        func captureSelection() async -> (quote: String, textOffset: Int?, textLength: Int?)? {
+            guard let webView = canvas?.displayedWebView else { return nil }
+            guard let result = try? await webView.callAsyncJavaScript(
+                "return window.fastreadReader?.captureSelection() ?? null;",
+                arguments: [:],
+                in: nil,
+                contentWorld: .defaultClient
+            ) as? [String: Any],
+                  let quote = result["quote"] as? String, !quote.isEmpty else {
+                return nil
+            }
+            let rawOffset = result["textOffset"] as? Int
+            let textOffset = (rawOffset != nil && rawOffset! >= 0) ? rawOffset : nil
+            let textLength = result["textLength"] as? Int
+            return (quote: quote, textOffset: textOffset, textLength: textLength)
         }
 
         private func loadPage(at url: URL, spineIndex: Int?) {
@@ -420,7 +509,9 @@ struct EPUBWebReaderView: NSViewRepresentable {
 
         private func prepareAndDisplay(_ page: PendingPage, in webView: WKWebView) async throws {
             var installedPresentation: EPUBReaderPresentation?
-            while !Task.isCancelled, pendingPage?.navigation === page.navigation {
+            var attempts = 0
+            while !Task.isCancelled, pendingPage?.navigation === page.navigation, attempts < 8 {
+                attempts += 1
                 let requestedPresentation = presentation
                 let requestID = session.navigationRequestID
                 let viewport = webView.bounds.size
@@ -462,7 +553,7 @@ struct EPUBWebReaderView: NSViewRepresentable {
 
                 guard !Task.isCancelled, pendingPage?.navigation === page.navigation else { return }
                 let frame = try await webView.takeSnapshot(configuration: nil)
-                if let preparedFrameState {
+                if let preparedFrameState, attempts < 8 {
                     guard !Task.isCancelled, pendingPage?.navigation === page.navigation else { return }
                     let currentFrameState = try await webView.callAsyncJavaScript(
                         "return window.fastreadReader.frameState();", arguments: [:], in: nil, contentWorld: .defaultClient
@@ -475,8 +566,8 @@ struct EPUBWebReaderView: NSViewRepresentable {
                     syncNavigationAndAppearance()
                     return
                 }
-                if webView.bounds.size != viewport { continue }
-                if page.spineIndex != nil, requestID != session.navigationRequestID || requestedPresentation != presentation {
+                if webView.bounds.size != viewport && attempts < 8 { continue }
+                if page.spineIndex != nil, (requestID != session.navigationRequestID || requestedPresentation != presentation) && attempts < 8 {
                     continue
                 }
 
@@ -486,12 +577,15 @@ struct EPUBWebReaderView: NSViewRepresentable {
                 displayedSpineIndex = page.spineIndex
                 lastHandledNavigationRequestID = requestID
                 lastPresentation = installedPresentation
-                canvas.display(webView, frame: frame)
+                if let fastWebView = webView as? FastReadWKWebView {
+                    canvas.display(fastWebView, frame: frame)
+                }
                 if page.spineIndex != nil {
                     webView.callAsyncJavaScript(
                         "window.fastreadReader.didBecomeVisible();",
                         arguments: [:], in: nil, in: .defaultClient, completionHandler: nil
                     )
+                    syncAnnotations(force: true)
                 }
                 // Leave the rendered pixels in front while the live layer takes over.
                 _ = try? await webView.callAsyncJavaScript(
@@ -526,6 +620,33 @@ struct EPUBWebReaderView: NSViewRepresentable {
                 if let delta = dict["delta"] as? Int {
                     if delta > 0 { session.nextChapter() }
                     else if delta < 0 { session.previousChapter(goToEnd: true) }
+                }
+            case "footnoteClicked":
+                if let href = dict["href"] as? String,
+                   let url = URL(string: href),
+                   let resource = EPUBResourceURL.resolve(url) {
+                    let inlineText = (dict["inlineText"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if let frag = resource.fragment,
+                           let extracted = await self.epubEngine.extractFootnoteText(archivePath: resource.archivePath, fragment: frag) {
+                            self.session.presentedFootnote = FootnotePreview(
+                                title: extracted.title,
+                                text: extracted.text,
+                                targetHref: resource.archivePath,
+                                targetAnchor: frag
+                            )
+                        } else if !inlineText.isEmpty {
+                            self.session.presentedFootnote = FootnotePreview(
+                                title: nil,
+                                text: inlineText,
+                                targetHref: resource.archivePath,
+                                targetAnchor: resource.fragment
+                            )
+                        } else {
+                            _ = self.session.followEPUBLink(to: resource.archivePath, anchor: resource.fragment)
+                        }
+                    }
                 }
             default:
                 break

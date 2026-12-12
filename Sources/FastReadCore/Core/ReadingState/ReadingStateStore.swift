@@ -17,8 +17,13 @@ public struct DocumentReadingState: Codable, Sendable, Equatable {
     public var wideSpreadOverrides: [Int: Bool]
     public var zoomMode: ZoomMode
     public var cropWhiteMargins: Bool
+    public var uniformMarginCrop: Bool
+    public var imageFilter: ImagePreviewFilter
     public var bookmarks: [BookBookmark]
+    public var annotations: [BookAnnotation]
     public var customTypography: TypographySettings?
+    public var progressFraction: Double?
+    public var positionSummary: String?
 
     public init(
         schemaVersion: Int = 1,
@@ -37,8 +42,13 @@ public struct DocumentReadingState: Codable, Sendable, Equatable {
         wideSpreadOverrides: [Int: Bool] = [:],
         zoomMode: ZoomMode = .fitPage,
         cropWhiteMargins: Bool = false,
+        uniformMarginCrop: Bool = false,
+        imageFilter: ImagePreviewFilter = .default,
         bookmarks: [BookBookmark] = [],
-        customTypography: TypographySettings? = nil
+        annotations: [BookAnnotation] = [],
+        customTypography: TypographySettings? = nil,
+        progressFraction: Double? = nil,
+        positionSummary: String? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.canonicalPath = canonicalPath
@@ -56,8 +66,48 @@ public struct DocumentReadingState: Codable, Sendable, Equatable {
         self.wideSpreadOverrides = wideSpreadOverrides
         self.zoomMode = zoomMode
         self.cropWhiteMargins = cropWhiteMargins
+        self.uniformMarginCrop = uniformMarginCrop
+        self.imageFilter = imageFilter
         self.bookmarks = bookmarks
+        self.annotations = annotations
         self.customTypography = customTypography
+        self.progressFraction = progressFraction
+        self.positionSummary = positionSummary
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, canonicalPath, title, format, fileSize, contentFingerprint
+        case securityScopedBookmark, lastOpenedAt, locator, direction, layout
+        case coverIsStandalone, pairingShift, wideSpreadOverrides, zoomMode
+        case cropWhiteMargins, uniformMarginCrop, imageFilter, bookmarks, annotations
+        case customTypography, progressFraction, positionSummary
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        canonicalPath = try c.decode(String.self, forKey: .canonicalPath)
+        title = try c.decode(String.self, forKey: .title)
+        format = try c.decode(DocumentFormat.self, forKey: .format)
+        fileSize = try c.decode(UInt64.self, forKey: .fileSize)
+        contentFingerprint = try c.decode(String.self, forKey: .contentFingerprint)
+        securityScopedBookmark = try c.decodeIfPresent(Data.self, forKey: .securityScopedBookmark)
+        lastOpenedAt = try c.decodeIfPresent(Date.self, forKey: .lastOpenedAt) ?? Date()
+        locator = try c.decode(ReadingLocator.self, forKey: .locator)
+        direction = try c.decode(ReadingDirection.self, forKey: .direction)
+        layout = try c.decode(ReadingLayout.self, forKey: .layout)
+        coverIsStandalone = try c.decodeIfPresent(Bool.self, forKey: .coverIsStandalone) ?? true
+        pairingShift = try c.decodeIfPresent(Bool.self, forKey: .pairingShift) ?? false
+        wideSpreadOverrides = try c.decodeIfPresent([Int: Bool].self, forKey: .wideSpreadOverrides) ?? [:]
+        zoomMode = try c.decodeIfPresent(ZoomMode.self, forKey: .zoomMode) ?? .fitPage
+        cropWhiteMargins = try c.decodeIfPresent(Bool.self, forKey: .cropWhiteMargins) ?? false
+        uniformMarginCrop = try c.decodeIfPresent(Bool.self, forKey: .uniformMarginCrop) ?? false
+        imageFilter = try c.decodeIfPresent(ImagePreviewFilter.self, forKey: .imageFilter) ?? .default
+        bookmarks = try c.decodeIfPresent([BookBookmark].self, forKey: .bookmarks) ?? []
+        annotations = try c.decodeIfPresent([BookAnnotation].self, forKey: .annotations) ?? []
+        customTypography = try c.decodeIfPresent(TypographySettings.self, forKey: .customTypography)
+        progressFraction = try c.decodeIfPresent(Double.self, forKey: .progressFraction)
+        positionSummary = try c.decodeIfPresent(String.self, forKey: .positionSummary)
     }
 }
 
@@ -68,19 +118,41 @@ public struct RecentDocumentEntry: Codable, Sendable, Equatable, Identifiable {
     public let format: DocumentFormat
     public let lastOpenedAt: Date
     public let securityScopedBookmark: Data?
+    public let progressFraction: Double?
+    public let positionSummary: String?
 
     public init(
         canonicalPath: String,
         title: String,
         format: DocumentFormat,
         lastOpenedAt: Date = Date(),
-        securityScopedBookmark: Data? = nil
+        securityScopedBookmark: Data? = nil,
+        progressFraction: Double? = nil,
+        positionSummary: String? = nil
     ) {
         self.canonicalPath = canonicalPath
         self.title = title
         self.format = format
         self.lastOpenedAt = lastOpenedAt
         self.securityScopedBookmark = securityScopedBookmark
+        self.progressFraction = progressFraction
+        self.positionSummary = positionSummary
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case canonicalPath, title, format, lastOpenedAt, securityScopedBookmark
+        case progressFraction, positionSummary
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        canonicalPath = try c.decode(String.self, forKey: .canonicalPath)
+        title = try c.decode(String.self, forKey: .title)
+        format = try c.decode(DocumentFormat.self, forKey: .format)
+        lastOpenedAt = try c.decodeIfPresent(Date.self, forKey: .lastOpenedAt) ?? Date()
+        securityScopedBookmark = try c.decodeIfPresent(Data.self, forKey: .securityScopedBookmark)
+        progressFraction = try c.decodeIfPresent(Double.self, forKey: .progressFraction)
+        positionSummary = try c.decodeIfPresent(String.self, forKey: .positionSummary)
     }
 }
 
@@ -131,11 +203,12 @@ public actor ReadingStateStore {
 
     private let fileURL: URL
     private let maxRecentCount: Int
+    private let maxStoredDocuments: Int
     private var cache: ReadingStateDatabase?
     private var recoveryBackup: Data?
     private var loadError: (any Error)?
 
-    public init(fileURL: URL? = nil, maxRecentCount: Int = 25) {
+    public init(fileURL: URL? = nil, maxRecentCount: Int = 25, maxStoredDocuments: Int = 500) {
         if let fileURL {
             self.fileURL = fileURL
         } else {
@@ -146,6 +219,7 @@ public actor ReadingStateStore {
                 .appendingPathComponent("reading-state.json")
         }
         self.maxRecentCount = maxRecentCount
+        self.maxStoredDocuments = max(1, maxStoredDocuments)
     }
 
     /// Loads saved state ONLY if the document identity (size + content fingerprint) still matches.
@@ -160,6 +234,10 @@ public actor ReadingStateStore {
         return saved
     }
 
+    public func state(forCanonicalPath canonicalPath: String) -> DocumentReadingState? {
+        loadDatabase().documents[canonicalPath]
+    }
+
     public func saveState(_ state: DocumentReadingState) throws {
         var db = try loadDatabaseForWriting()
         db.documents[state.canonicalPath] = state
@@ -170,13 +248,16 @@ public actor ReadingStateStore {
                 title: state.title,
                 format: state.format,
                 lastOpenedAt: state.lastOpenedAt,
-                securityScopedBookmark: state.securityScopedBookmark
+                securityScopedBookmark: state.securityScopedBookmark,
+                progressFraction: state.progressFraction,
+                positionSummary: state.positionSummary
             ),
             at: 0
         )
         if db.recentDocuments.count > maxRecentCount {
             db.recentDocuments = Array(db.recentDocuments.prefix(maxRecentCount))
         }
+        evictDocumentsIfNeeded(in: &db, protecting: state.canonicalPath)
         try persist(db)
     }
 
@@ -192,6 +273,12 @@ public actor ReadingStateStore {
         return db.recentDocuments.first(where: { $0.canonicalPath == canonicalPath })?.securityScopedBookmark
     }
 
+    public func removeRecentDocument(canonicalPath: String) throws {
+        var db = try loadDatabaseForWriting()
+        db.recentDocuments.removeAll { $0.canonicalPath == canonicalPath }
+        try persist(db)
+    }
+
     public func clearRecentDocuments() throws {
         var db = try loadDatabaseForWriting()
         db.recentDocuments = []
@@ -202,6 +289,26 @@ public actor ReadingStateStore {
         _ = try loadDatabaseForWriting()
         let empty = ReadingStateDatabase()
         try persist(empty)
+    }
+
+    private func evictDocumentsIfNeeded(in db: inout ReadingStateDatabase, protecting protectedKey: String) {
+        guard db.documents.count > maxStoredDocuments else { return }
+        let recentKeys = Set(db.recentDocuments.map(\.canonicalPath))
+        var candidates = db.documents.keys.filter { $0 != protectedKey }
+        candidates.sort { lhsKey, rhsKey in
+            let lhs = db.documents[lhsKey]!
+            let rhs = db.documents[rhsKey]!
+            let lhsProtected = recentKeys.contains(lhsKey) || !lhs.bookmarks.isEmpty || !lhs.annotations.isEmpty
+            let rhsProtected = recentKeys.contains(rhsKey) || !rhs.bookmarks.isEmpty || !rhs.annotations.isEmpty
+            if lhsProtected != rhsProtected {
+                return !lhsProtected
+            }
+            return lhs.lastOpenedAt < rhs.lastOpenedAt
+        }
+        let excess = db.documents.count - maxStoredDocuments
+        for key in candidates.prefix(excess) {
+            db.documents.removeValue(forKey: key)
+        }
     }
 
     private func loadDatabase() -> ReadingStateDatabase {
@@ -255,7 +362,7 @@ public actor ReadingStateStore {
         let parent = fileURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.outputFormatting = [.sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(db)
         if let recoveryBackup {

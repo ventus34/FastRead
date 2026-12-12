@@ -360,4 +360,125 @@ struct CoreTests {
         session.usePerDocumentTypography = false
         #expect(session.typography.fontSize == globalFont)
     }
+
+    @Test("ReadingStateStore decodes legacy v1 JSON and enforces maxStoredDocuments cap")
+    func legacyJSONDecodingAndStoreCap() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "StoreCap")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let legacyJSON = """
+        {
+          "schemaVersion": 1,
+          "recentDocuments": [
+            {
+              "canonicalPath": "/legacy.pdf",
+              "title": "Legacy",
+              "format": "pdf",
+              "lastOpenedAt": "2026-01-01T00:00:00Z"
+            }
+          ],
+          "documents": {
+            "/legacy.pdf": {
+              "schemaVersion": 1,
+              "canonicalPath": "/legacy.pdf",
+              "title": "Legacy",
+              "format": "pdf",
+              "fileSize": 100,
+              "contentFingerprint": "abc",
+              "lastOpenedAt": "2026-01-01T00:00:00Z",
+              "locator": { "pdf": { "pageIndex": 5 } },
+              "direction": "leftToRight",
+              "layout": "singlePage"
+            }
+          }
+        }
+        """
+        let stateFile = dir.appendingPathComponent("state.json")
+        try Data(legacyJSON.utf8).write(to: stateFile)
+
+        let store = ReadingStateStore(fileURL: stateFile, maxRecentCount: 2, maxStoredDocuments: 3)
+        let id = DocumentIdentity(canonicalPath: "/legacy.pdf", fileSize: 100, modificationTimestamp: 0, contentFingerprint: "abc")
+        let restored = await store.state(for: id)
+        #expect(restored?.locator == .pdf(pageIndex: 5, verticalFraction: nil))
+        #expect(restored?.annotations == [])
+
+        for i in 1...4 {
+            let path = "/book-\(i).pdf"
+            try await store.saveState(
+                DocumentReadingState(
+                    canonicalPath: path,
+                    title: "Book \(i)",
+                    format: .pdf,
+                    fileSize: 1,
+                    contentFingerprint: "f\(i)",
+                    locator: .pdf(pageIndex: 0, verticalFraction: nil),
+                    direction: .leftToRight,
+                    layout: .singlePage
+                )
+            )
+        }
+        let recents = await store.recentDocuments()
+        #expect(recents.count == 2)
+        // Oldest unbookmarked non-recent entry should have been evicted under maxStoredDocuments = 3
+        #expect(await store.state(forCanonicalPath: "/legacy.pdf") == nil)
+    }
+
+    @Test("ReaderSession supports history stack, webtoon layout, annotations, filters, and ReadingLocator equivalence")
+    @MainActor
+    func sessionHistoryAnnotationsAndWebtoon() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "SessionFeatures")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let img = try TestFixtures.makeSolidCGImage(width: 100, height: 150, red: 40, green: 80, blue: 120)
+        let jpg = try TestFixtures.encodeJPEG(img)
+        let cbzURL = dir.appendingPathComponent("manga.cbz")
+        try TestFixtures.buildZIP(items: (1...6).map { .init(path: "0\($0).jpg", data: jpg) }, to: cbzURL)
+
+        let store = ReadingStateStore(fileURL: dir.appendingPathComponent("state.json"))
+        let session = try await ReaderSession.open(url: cbzURL, stateStore: store)
+
+        session.jumpToPage(4)
+        #expect(session.canGoBack == true)
+        #expect(session.currentPageIndex == 4)
+        session.goBack()
+        #expect(session.currentPageIndex == 0)
+        #expect(session.canGoForward == true)
+        session.goForward()
+        #expect(session.currentPageIndex == 4)
+
+        session.layout = .webtoon
+        #expect(session.zoomMode == .fitWidth)
+
+        session.imageFilter = ImagePreviewFilter(colorMode: .sepia, brightness: 0.1, contrast: 1.2)
+        #expect(!session.imageFilter.isIdentity)
+
+        let note = session.addAnnotation(quote: "Cool panel", note: "Great shading", color: .blue)
+        #expect(session.annotations.count == 1)
+        session.updateAnnotation(note.id, note: "Updated note", color: .green)
+        #expect(session.annotations.first?.color == .green)
+        #expect(session.exportAnnotationsMarkdown().contains("Updated note"))
+        session.removeAnnotation(note)
+        #expect(session.annotations.isEmpty)
+
+        let loc1 = ReadingLocator.epub(resourceHref: "ch1.xhtml", anchor: nil, textOffset: 100, progression: 0.2)
+        let loc2 = ReadingLocator.epub(resourceHref: "ch1.xhtml", anchor: nil, textOffset: 110, progression: 0.21)
+        #expect(loc1.isEquivalent(to: loc2))
+    }
+
+    @Test("CoverThumbnailService generates and caches cover thumbnails non-destructively")
+    func coverThumbnailServiceCaches() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "CoverCache")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let img = try TestFixtures.makeSolidCGImage(width: 300, height: 450, red: 120, green: 60, blue: 180)
+        let cbzURL = dir.appendingPathComponent("cover.cbz")
+        try TestFixtures.buildZIP(items: [.init(path: "01.jpg", data: try TestFixtures.encodeJPEG(img))], to: cbzURL)
+        let hashBefore = try TestFixtures.fileSHA256(cbzURL)
+
+        let service = CoverThumbnailService(cacheDirectory: dir.appendingPathComponent("cache", isDirectory: true))
+        let data1 = await service.coverImageData(for: cbzURL, maxPixelSize: 120)
+        let data2 = await service.coverImageData(for: cbzURL, maxPixelSize: 120)
+        #expect(data1 != nil && data1 == data2)
+        #expect(try TestFixtures.fileSHA256(cbzURL) == hashBefore)
+    }
 }

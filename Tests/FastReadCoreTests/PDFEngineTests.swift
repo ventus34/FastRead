@@ -158,4 +158,81 @@ struct PDFEngineTests {
         session.previousSearchResult()
         #expect(session.currentLocator() == hits[0].locator)
     }
+
+    @Test("Password-protected PDF requires password and unlocks with correct password")
+    @MainActor
+    func pdfPasswordUnlockFlow() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "PDFPass")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pdfURL = dir.appendingPathComponent("locked.pdf")
+        try TestFixtures.makeEncryptedPDF(to: pdfURL, userPassword: "secret123", ownerPassword: "owner456")
+
+        #expect(throws: DocumentError.passwordRequired("locked.pdf")) {
+            _ = try PDFDocumentEngine(url: pdfURL)
+        }
+        #expect(throws: DocumentError.passwordRequired("locked.pdf")) {
+            _ = try PDFDocumentEngine(url: pdfURL, password: "wrong")
+        }
+
+        let unlocked = try PDFDocumentEngine(url: pdfURL, password: "secret123")
+        #expect(await unlocked.pageCount == 1)
+    }
+
+    @Test("PDFActionGoTo outlines resolve pages with unique hierarchical IDs")
+    func pdfOutlineWithGoToAction() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "PDFOutline")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pdfData = NSMutableData()
+        var mediaBox = CGRect(x: 0, y: 0, width: 300, height: 400)
+        let consumer = CGDataConsumer(data: pdfData)!
+        let ctx = CGContext(consumer: consumer, mediaBox: &mediaBox, nil)!
+        ctx.beginPDFPage(nil)
+        ctx.endPDFPage()
+        ctx.beginPDFPage(nil)
+        ctx.endPDFPage()
+        ctx.closePDF()
+
+        let doc = try #require(PDFDocument(data: pdfData as Data))
+        let page2 = try #require(doc.page(at: 1))
+        let root = PDFOutline()
+        let childA = PDFOutline()
+        childA.label = "Same"
+        childA.action = PDFActionGoTo(destination: PDFDestination(page: page2, at: CGPoint(x: 0, y: 300)))
+        let childB = PDFOutline()
+        childB.label = "Same"
+        childB.action = PDFActionGoTo(destination: PDFDestination(page: page2, at: CGPoint(x: 0, y: 200)))
+        root.insertChild(childA, at: 0)
+        root.insertChild(childB, at: 1)
+        doc.outlineRoot = root
+
+        let toc = PDFDocumentEngine.extractOutline(from: doc)
+        try #require(toc.count == 2)
+        #expect(toc[0].locator.pageIndex == 1)
+        #expect(toc[1].locator.pageIndex == 1)
+        #expect(toc[0].id != toc[1].id)
+    }
+
+    @Test("PDFImageExtractor extracts embedded images from PDF pages")
+    func pdfExtractsEmbeddedImages() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "PDFExtractImg")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let img = try TestFixtures.makeSolidCGImage(width: 240, height: 240, red: 30, green: 140, blue: 220)
+        let pdfURL = dir.appendingPathComponent("artbook.pdf")
+        try TestFixtures.makePDFWithEmbeddedImage(to: pdfURL, image: img)
+
+        let engine = try PDFDocumentEngine(url: pdfURL)
+        let items = await engine.illustrations()
+        try #require(items.count == 1)
+        #expect(items[0].pixelWidth == 240)
+        #expect(items[0].pixelHeight == 240)
+        #expect(items[0].pageIndex == 0)
+
+        let raw = try await engine.rawIllustrationData(id: items[0].id)
+        #expect(!raw.isEmpty)
+        let decoded = try await engine.decodedIllustration(id: items[0].id)
+        #expect(decoded.width == 240 && decoded.height == 240)
+    }
 }

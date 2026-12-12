@@ -1,16 +1,16 @@
 @preconcurrency import AppKit
-import FastReadCore
+import Foundation
 
-struct EPUBReaderPalette: Equatable {
-    let theme: ReaderTheme
+public struct EPUBReaderPalette: Equatable, Sendable {
+    public let theme: ReaderTheme
 
-    init(theme: ReaderTheme, systemIsDark: Bool) {
+    public init(theme: ReaderTheme, systemIsDark: Bool) {
         self.theme = theme == .system ? (systemIsDark ? .dark : .paper) : theme
     }
 
-    var isDark: Bool { theme == .dark || theme == .oled }
-    var backgroundColor: NSColor { Self.color(hex: theme.backgroundHex) }
-    var foregroundColor: NSColor { Self.color(hex: theme.textHex) }
+    public var isDark: Bool { theme == .dark || theme == .oled }
+    public var backgroundColor: NSColor { Self.color(hex: theme.backgroundHex) }
+    public var foregroundColor: NSColor { Self.color(hex: theme.textHex) }
 
     private static func color(hex: String) -> NSColor {
         let rgb = UInt32(hex.dropFirst(), radix: 16) ?? 0

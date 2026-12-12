@@ -9,6 +9,7 @@ public final class FolderAssetProvider: AssetProvider, @unchecked Sendable {
 
     public let rootURL: URL
     public let entries: [AssetEntry]
+    public let comicInfo: ComicInfo?
 
     private let fileURLs: [URL]
     private let indexByID: [String: Int]
@@ -29,6 +30,7 @@ public final class FolderAssetProvider: AssetProvider, @unchecked Sendable {
         )
 
         var discovered: [ScannedImage] = []
+        var seenResolvedPaths = Set<String>()
 
         while let itemURL = enumerator?.nextObject() as? URL {
             let values = try itemURL.resourceValues(forKeys: [
@@ -37,16 +39,24 @@ public final class FolderAssetProvider: AssetProvider, @unchecked Sendable {
                 .fileSizeKey,
                 .contentModificationDateKey
             ])
+            let resolvedFile = itemURL.standardizedFileURL.resolvingSymlinksInPath()
+            let isImageCandidate = SupportedImageFormats.isImagePath(itemURL.path)
+                || SupportedImageFormats.isImagePath(resolvedFile.path)
+
             if values.isSymbolicLink == true {
-                let resolvedTarget = itemURL.resolvingSymlinksInPath()
-                if resolvedTarget.path != canonicalRoot.path && !resolvedTarget.path.hasPrefix(rootPrefix) {
-                    throw DocumentError.symlinkRejected(itemURL.path)
+                if resolvedFile.path != canonicalRoot.path && !resolvedFile.path.hasPrefix(rootPrefix) {
+                    if isImageCandidate {
+                        throw DocumentError.symlinkRejected(itemURL.path)
+                    }
+                    continue
                 }
             }
 
-            let resolvedFile = itemURL.standardizedFileURL.resolvingSymlinksInPath()
             if resolvedFile.path != canonicalRoot.path && !resolvedFile.path.hasPrefix(rootPrefix) {
-                throw DocumentError.pathTraversalDetected(itemURL.path)
+                if isImageCandidate {
+                    throw DocumentError.pathTraversalDetected(itemURL.path)
+                }
+                continue
             }
 
             guard values.isRegularFile == true else { continue }
@@ -56,8 +66,13 @@ public final class FolderAssetProvider: AssetProvider, @unchecked Sendable {
                 continue
             }
 
-            let size = UInt64(max(0, values.fileSize ?? 0))
-            let mtime = values.contentModificationDate?.timeIntervalSince1970 ?? 0
+            guard seenResolvedPaths.insert(resolvedFile.path).inserted else {
+                continue
+            }
+
+            let resolvedValues = try? resolvedFile.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = UInt64(max(0, resolvedValues?.fileSize ?? values.fileSize ?? 0))
+            let mtime = (resolvedValues?.contentModificationDate ?? values.contentModificationDate)?.timeIntervalSince1970 ?? 0
             discovered.append(
                 ScannedImage(
                     entry: AssetEntry(relativePath: relative, byteSize: size),
@@ -88,6 +103,18 @@ public final class FolderAssetProvider: AssetProvider, @unchecked Sendable {
             map[item.entry.relativePath] = idx
         }
         self.indexByID = map
+
+        if let comicURL = Self.findComicInfoURL(in: canonicalRoot),
+           let comicData = try? Data(contentsOf: comicURL) {
+            self.comicInfo = ComicInfo.parse(data: comicData)
+        } else {
+            self.comicInfo = nil
+        }
+    }
+
+    public func fileURL(at index: Int) -> URL? {
+        guard fileURLs.indices.contains(index) else { return nil }
+        return fileURLs[index]
     }
 
     public func readRawData(at index: Int) throws -> Data {
@@ -102,5 +129,20 @@ public final class FolderAssetProvider: AssetProvider, @unchecked Sendable {
             throw DocumentError.missingResource(assetID)
         }
         return try readRawData(at: idx)
+    }
+
+    private static func findComicInfoURL(in root: URL) -> URL? {
+        guard let children = try? FileManager.default.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return nil }
+        return children.first { item in
+            guard item.lastPathComponent.lowercased() == "comicinfo.xml",
+                  let vals = try? item.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  vals.isRegularFile == true,
+                  (vals.fileSize ?? 0) <= 2 * 1024 * 1024 else { return false }
+            return true
+        }
     }
 }

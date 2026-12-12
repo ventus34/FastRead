@@ -10,43 +10,117 @@ private struct RenderedPDFPage {
 
 struct PDFReaderCanvasView: View {
     @Bindable var session: ReaderSession
+    let isLoupeActive: Bool
     let onExportPage: (Int) -> Void
     let onExportCurrentSpread: () -> Void
 
     @Environment(\.displayScale) private var displayScale
     @State private var renderedPages: [Int: RenderedPDFPage] = [:]
+    @State private var croppedPages: [Int: NSImage] = [:]
+    @State private var cropRects: [Int: CGRect] = [:]
     @State private var inFlightDPI: [Int: Int] = [:]
+    @State private var failedPages: Set<Int> = []
     @State private var visiblePageIndices: Set<Int> = []
     @State private var isProgrammaticScrolling = false
     @State private var programmaticScrollResetTask: Task<Void, Never>?
+    @State private var liveMagnification: CGFloat = 1.0
+    @State private var viewportSize: CGSize = CGSize(width: 900, height: 700)
+    @State private var hoverPoint: CGPoint?
+    @State private var pageFrames: [Int: CGRect] = [:]
+
+    private let preferences = AppPreferences.shared
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
                 Color(nsColor: .windowBackgroundColor)
 
-                if session.layout == .continuous {
+                if session.layout.isContinuousScroll {
                     continuousScrollView(viewportSize: geo.size)
                 } else if let spread = session.currentSpread {
                     pagedSpreadView(spread, viewportSize: geo.size)
                 }
+
+                if isLoupeActive,
+                   let hoverPoint,
+                   let target = loupeTarget(at: hoverPoint) {
+                    LoupeOverlayView(
+                        cursorPoint: hoverPoint,
+                        viewportSize: geo.size,
+                        target: target
+                    )
+                }
             }
+            .coordinateSpace(name: "PDFCanvasSpace")
+            .onAppear { viewportSize = geo.size }
+            .onChange(of: geo.size) { _, newSize in viewportSize = newSize }
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let loc): hoverPoint = loc
+                case .ended: hoverPoint = nil
+                }
+            }
+            .gesture(
+                MagnificationGesture()
+                    .onChanged { value in
+                        liveMagnification = max(0.25, min(4.0, value))
+                    }
+                    .onEnded { value in
+                        let currentScale = currentEffectiveZoomScale(viewportSize: geo.size)
+                        let next = max(0.25, min(5.0, currentScale * value))
+                        session.zoomMode = .custom(next)
+                        liveMagnification = 1.0
+                    }
+            )
         }
         .onChange(of: session.currentSpreadIndex) { _, _ in
-            if session.layout != .continuous {
+            if !session.layout.isContinuousScroll {
+                pageFrames.removeAll()
                 preloadVisible()
             }
         }
         .onChange(of: session.spreads) { _, _ in
-            if session.layout != .continuous {
+            if !session.layout.isContinuousScroll {
+                pageFrames.removeAll()
                 preloadVisible()
             }
+        }
+        .onChange(of: session.layout) { _, _ in
+            pageFrames.removeAll()
+            preloadVisible()
         }
         .onChange(of: session.zoomMode) { _, _ in
             refreshForTargetDPI()
         }
         .onChange(of: displayScale) { _, _ in
             refreshForTargetDPI()
+        }
+        .onChange(of: session.cropWhiteMargins) { _, enabled in
+            croppedPages.removeAll()
+            if enabled {
+                if session.uniformMarginCrop {
+                    session.ensureUniformCropComputed()
+                } else {
+                    computeMissingCropRectsForLoaded()
+                }
+            }
+            preloadVisible()
+        }
+        .onChange(of: session.uniformMarginCrop) { _, _ in
+            croppedPages.removeAll()
+            if session.cropWhiteMargins {
+                if session.uniformMarginCrop {
+                    session.ensureUniformCropComputed()
+                } else {
+                    computeMissingCropRectsForLoaded()
+                }
+            }
+        }
+        .onChange(of: session.computedUniformCropRect) { _, _ in
+            if session.cropWhiteMargins && session.uniformMarginCrop {
+                croppedPages.removeAll()
+                rebuildCroppedCacheForLoaded()
+            }
         }
         .task {
             preloadVisible()
@@ -61,11 +135,21 @@ struct PDFReaderCanvasView: View {
             ScrollView([.horizontal, .vertical]) {
                 HStack(spacing: 8) {
                     ForEach(indices, id: \.self) { idx in
-                        pdfPageView(pageIndex: idx, availableSize: availableSize)
+                        pdfPageView(pageIndex: idx, availableSize: availableSize, livePinchScale: liveMagnification)
                             .id(idx)
                     }
                 }
                 .frame(minWidth: viewportSize.width, minHeight: viewportSize.height)
+                .background {
+                    ScrollViewPanHelper(
+                        isPagedMode: true,
+                        clickEdgesToTurnPages: preferences.data.clickEdgesToTurnPages,
+                        onSpatialStep: { left in session.navigateSpatial(left: left) },
+                        onDoubleClick: { toggleDoubleClickZoom() }
+                    )
+                    .frame(width: 1, height: 1)
+                    .allowsHitTesting(false)
+                }
             }
             .onAppear { scrollPagedToPosition(proxy: proxy) }
             .onChange(of: session.navigationRequestID) { _, _ in
@@ -78,13 +162,18 @@ struct PDFReaderCanvasView: View {
     }
 
     private func continuousScrollView(viewportSize: CGSize) -> some View {
-        ScrollViewReader { proxy in
+        let isWebtoon = session.layout == .webtoon
+        return ScrollViewReader { proxy in
             ScrollView([.horizontal, .vertical]) {
-                LazyVStack(spacing: 14) {
+                LazyVStack(spacing: isWebtoon ? 0 : 14) {
                     ForEach(0..<session.totalPages, id: \.self) { idx in
                         pdfPageView(
                             pageIndex: idx,
-                            availableSize: CGSize(width: max(120, viewportSize.width - 32), height: max(200, viewportSize.height))
+                            availableSize: CGSize(
+                                width: isWebtoon ? max(120, viewportSize.width) : max(120, viewportSize.width - 32),
+                                height: max(200, viewportSize.height)
+                            ),
+                            livePinchScale: liveMagnification
                         )
                         .id(idx)
                         .onAppear {
@@ -97,6 +186,7 @@ struct PDFReaderCanvasView: View {
                         }
                         .onDisappear {
                             visiblePageIndices.remove(idx)
+                            pageFrames.removeValue(forKey: idx)
                             pruneCache(around: session.currentPageIndex)
                             if !isProgrammaticScrolling, let topVisible = visiblePageIndices.min() {
                                 session.updateVisiblePageFromScroll(topVisible)
@@ -105,11 +195,21 @@ struct PDFReaderCanvasView: View {
                     }
                 }
                 .frame(minWidth: viewportSize.width)
-                .padding(.vertical, 12)
+                .padding(.vertical, isWebtoon ? 0 : 12)
                 .background {
                     ContinuousScrollKeyboardTarget(session: session)
                         .frame(width: 1, height: 1)
                         .allowsHitTesting(false)
+                }
+                .background {
+                    ScrollViewPanHelper(
+                        isPagedMode: false,
+                        clickEdgesToTurnPages: false,
+                        onSpatialStep: { _ in },
+                        onDoubleClick: { toggleDoubleClickZoom() }
+                    )
+                    .frame(width: 1, height: 1)
+                    .allowsHitTesting(false)
                 }
             }
             .onAppear {
@@ -160,20 +260,37 @@ struct PDFReaderCanvasView: View {
     }
 
     @ViewBuilder
-    private func pdfPageView(pageIndex: Int, availableSize: CGSize) -> some View {
+    private func pdfPageView(pageIndex: Int, availableSize: CGSize, livePinchScale: CGFloat) -> some View {
         if let entry = renderedPages[pageIndex] {
-            let size = computeTargetSize(pointSize: entry.pointSize, availableSize: availableSize)
-            Image(nsImage: entry.image)
+            let displayImage = (session.cropWhiteMargins ? croppedPages[pageIndex] : nil) ?? entry.image
+            let effectivePointSize = croppedPointSize(entry: entry, pageIndex: pageIndex)
+            let baseSize = computeTargetSize(pointSize: effectivePointSize, availableSize: availableSize)
+            let size = CGSize(width: baseSize.width * livePinchScale, height: baseSize.height * livePinchScale)
+            Image(nsImage: displayImage)
                 .resizable()
                 .interpolation(.high)
                 .aspectRatio(contentMode: .fit)
                 .frame(width: size.width, height: size.height)
+                .applyImagePreviewFilter(session.imageFilter)
                 .overlay {
-                    if let result = session.presentedSearchResult, result.locator.pageIndex == pageIndex {
+                    if !session.cropWhiteMargins,
+                       let result = session.presentedSearchResult,
+                       result.locator.pageIndex == pageIndex {
                         searchHighlight(rects: result.pdfHighlightRects, pageSize: size)
                     }
                 }
-                .shadow(color: .black.opacity(0.15), radius: 4, y: 1)
+                .shadow(color: .black.opacity(session.layout == .webtoon ? 0 : 0.15), radius: 4, y: 1)
+                .background(
+                    GeometryReader { pageGeo in
+                        Color.clear
+                            .onAppear {
+                                pageFrames[pageIndex] = pageGeo.frame(in: .named("PDFCanvasSpace"))
+                            }
+                            .onChange(of: pageGeo.frame(in: .named("PDFCanvasSpace"))) { _, newFrame in
+                                pageFrames[pageIndex] = newFrame
+                            }
+                    }
+                )
                 .contextMenu {
                     Button("Export Rendered Page…") { onExportPage(pageIndex) }
                     Button("Export Spread…") { onExportCurrentSpread() }
@@ -189,6 +306,22 @@ struct PDFReaderCanvasView: View {
                         session.toggleBookmark()
                     }
                 }
+        } else if failedPages.contains(pageIndex) {
+            VStack(spacing: 8) {
+                Image(systemName: "doc.questionmark")
+                    .font(.title2)
+                    .foregroundStyle(.secondary)
+                Text("Unable to render page \(pageIndex + 1)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button("Retry") {
+                    failedPages.remove(pageIndex)
+                    renderIfNeeded(pageIndex: pageIndex)
+                }
+                .controlSize(.small)
+            }
+            .frame(width: min(availableSize.width, 460), height: min(availableSize.height, 640))
+            .background(Color.secondary.opacity(0.08))
         } else {
             ZStack {
                 Rectangle().fill(Color.secondary.opacity(0.08))
@@ -197,6 +330,48 @@ struct PDFReaderCanvasView: View {
             .frame(width: min(availableSize.width, 460), height: min(availableSize.height, 640))
             .onAppear { renderIfNeeded(pageIndex: pageIndex) }
         }
+    }
+
+    private func loupeTarget(at point: CGPoint) -> LoupeTargetInfo? {
+        for (pageIndex, frame) in pageFrames where frame.contains(point) {
+            if let img = (session.cropWhiteMargins ? croppedPages[pageIndex] : nil) ?? renderedPages[pageIndex]?.image {
+                return LoupeTargetInfo(image: img, frame: frame)
+            }
+        }
+        return nil
+    }
+
+    private func toggleDoubleClickZoom() {
+        if session.zoomMode == .originalSize {
+            session.zoomMode = (session.layout == .webtoon) ? .fitWidth : .fitPage
+        } else {
+            session.zoomMode = .originalSize
+        }
+    }
+
+    private func currentEffectiveZoomScale(viewportSize: CGSize) -> Double {
+        if let explicit = session.zoomMode.numericFactor {
+            return explicit
+        }
+        guard let entry = renderedPages[session.currentPageIndex], entry.pointSize.width > 0 else {
+            return 1.0
+        }
+        let spreadCount = (!session.layout.isContinuousScroll && (session.currentSpread?.logicalIndices.count == 2)) ? 2.0 : 1.0
+        let width = spreadCount == 2 ? (viewportSize.width - 32) / 2 : viewportSize.width - 20
+        let available = CGSize(width: max(120, width), height: max(120, viewportSize.height - 20))
+        let pt = croppedPointSize(entry: entry, pageIndex: session.currentPageIndex)
+        let target = computeTargetSize(pointSize: pt, availableSize: available)
+        return max(0.25, target.width / max(1, pt.width))
+    }
+
+    private func croppedPointSize(entry: RenderedPDFPage, pageIndex: Int) -> CGSize {
+        guard session.cropWhiteMargins, let norm = activeCropRect(for: pageIndex) else {
+            return entry.pointSize
+        }
+        return CGSize(
+            width: max(1, entry.pointSize.width * norm.width),
+            height: max(1, entry.pointSize.height * norm.height)
+        )
     }
 
     private func searchHighlight(rects: [CGRect], pageSize: CGSize) -> some View {
@@ -216,6 +391,10 @@ struct PDFReaderCanvasView: View {
 
     private func computeTargetSize(pointSize: CGSize, availableSize: CGSize) -> CGSize {
         guard pointSize.width > 0, pointSize.height > 0 else { return availableSize }
+        if session.layout == .webtoon {
+            let ratio = availableSize.width / pointSize.width
+            return CGSize(width: availableSize.width, height: pointSize.height * ratio)
+        }
         switch session.zoomMode {
         case .fitPage:
             let ratio = min(availableSize.width / pointSize.width, availableSize.height / pointSize.height)
@@ -233,20 +412,87 @@ struct PDFReaderCanvasView: View {
         }
     }
 
-    private func desiredRenderDPI() -> Int {
+    private func desiredRenderDPI(pointSize: CGSize?) -> Int {
         let scale = max(1.0, displayScale)
-        let zoomMultiplier: Double
-        switch session.zoomMode {
-        case .custom(let factor):
-            zoomMultiplier = max(1.0, factor)
-        case .fitWidth:
-            zoomMultiplier = 1.5
-        case .fitPage, .fitHeight, .originalSize:
-            zoomMultiplier = 1.0
+        let available: CGSize
+        if session.layout.isContinuousScroll {
+            available = CGSize(width: max(120, viewportSize.width - 32), height: max(200, viewportSize.height))
+        } else {
+            let spreadCount = (session.currentSpread?.logicalIndices.count == 2) ? 2.0 : 1.0
+            let w = spreadCount == 2 ? (viewportSize.width - 32) / 2 : viewportSize.width - 20
+            available = CGSize(width: max(120, w), height: max(120, viewportSize.height - 20))
         }
-        let rawDPI = 72.0 * scale * zoomMultiplier
+
+        let effectiveZoom: Double
+        if let pointSize, pointSize.width > 0, pointSize.height > 0 {
+            let target = computeTargetSize(pointSize: pointSize, availableSize: available)
+            effectiveZoom = max(0.5, target.width / pointSize.width)
+        } else {
+            switch session.zoomMode {
+            case .custom(let factor): effectiveZoom = max(1.0, factor)
+            case .fitWidth: effectiveZoom = 1.5
+            case .fitPage, .fitHeight, .originalSize: effectiveZoom = 1.0
+            }
+        }
+
+        let rawDPI = 72.0 * scale * effectiveZoom
         let quantized = Int((rawDPI / 72.0).rounded(.up)) * 72
-        return min(432, max(72, quantized))
+        let clamped = min(432, max(72, quantized))
+        session.preferredPDFRenderDPI = Double(clamped)
+        return clamped
+    }
+
+    private func activeCropRect(for pageIndex: Int) -> CGRect? {
+        if session.uniformMarginCrop {
+            return session.computedUniformCropRect ?? cropRects[pageIndex]
+        }
+        return cropRects[pageIndex]
+    }
+
+    private func buildCroppedImage(from nsImage: NSImage, normRect: CGRect) -> NSImage? {
+        guard let cg = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        let pxRect = CGRect(
+            x: normRect.origin.x * Double(cg.width),
+            y: normRect.origin.y * Double(cg.height),
+            width: normRect.size.width * Double(cg.width),
+            height: normRect.size.height * Double(cg.height)
+        ).integral
+        guard !pxRect.isEmpty, let cropped = cg.cropping(to: pxRect) else { return nil }
+        return NSImage(cgImage: cropped, size: NSSize(width: cropped.width, height: cropped.height))
+    }
+
+    private func rebuildCroppedCacheForLoaded() {
+        for (idx, entry) in renderedPages {
+            if let rect = activeCropRect(for: idx),
+               let cropped = buildCroppedImage(from: entry.image, normRect: rect) {
+                croppedPages[idx] = cropped
+            }
+        }
+    }
+
+    private func computeMissingCropRectsForLoaded() {
+        let missing: [(Int, NSImage)] = renderedPages.compactMap { idx, entry in
+            (cropRects[idx] == nil || croppedPages[idx] == nil) ? (idx, entry.image) : nil
+        }
+        guard !missing.isEmpty else { return }
+        Task.detached(priority: .userInitiated) {
+            var computed: [(Int, CGRect)] = []
+            for (idx, nsImg) in missing {
+                if let cg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                    computed.append((idx, ImageDecoder.detectWhiteMarginCropRect(for: cg)))
+                }
+            }
+            await MainActor.run {
+                let keep = keepRange(around: session.currentPageIndex)
+                for (idx, rect) in computed where keep.contains(idx) {
+                    cropRects[idx] = rect
+                    if let entry = renderedPages[idx],
+                       let cropped = buildCroppedImage(from: entry.image, normRect: activeCropRect(for: idx) ?? rect) {
+                        croppedPages[idx] = cropped
+                    }
+                }
+            }
+        }
     }
 
     private func keepRange(around center: Int) -> Set<Int> {
@@ -263,11 +509,17 @@ struct PDFReaderCanvasView: View {
         for key in Array(renderedPages.keys) where !keep.contains(key) {
             renderedPages.removeValue(forKey: key)
         }
+        for key in Array(croppedPages.keys) where !keep.contains(key) {
+            croppedPages.removeValue(forKey: key)
+        }
+        for key in Array(cropRects.keys) where !keep.contains(key) {
+            cropRects.removeValue(forKey: key)
+        }
     }
 
     private func refreshForTargetDPI() {
         let activeIndices: Set<Int>
-        if session.layout == .continuous {
+        if session.layout.isContinuousScroll {
             activeIndices = visiblePageIndices.isEmpty ? [session.currentPageIndex] : visiblePageIndices
         } else {
             activeIndices = Set(session.currentSpread?.logicalIndices ?? [session.currentPageIndex])
@@ -282,13 +534,22 @@ struct PDFReaderCanvasView: View {
         for idx in indices {
             renderIfNeeded(pageIndex: idx)
         }
+        if session.cropWhiteMargins && !session.uniformMarginCrop {
+            computeMissingCropRectsForLoaded()
+        }
         pruneCache(around: session.currentPageIndex)
     }
 
     private func renderIfNeeded(pageIndex: Int) {
         guard case .pdf(let pdfEngine) = session.engine else { return }
-        let targetDPI = desiredRenderDPI()
+        guard !failedPages.contains(pageIndex) else { return }
+        let knownPointSize = renderedPages[pageIndex]?.pointSize
+        let targetDPI = desiredRenderDPI(pointSize: knownPointSize)
         if let existing = renderedPages[pageIndex], existing.renderedDPI >= targetDPI {
+            if session.cropWhiteMargins && croppedPages[pageIndex] == nil,
+               let rect = activeCropRect(for: pageIndex) {
+                croppedPages[pageIndex] = buildCroppedImage(from: existing.image, normRect: rect)
+            }
             return
         }
         if let pendingDPI = inFlightDPI[pageIndex], pendingDPI >= targetDPI {
@@ -304,20 +565,34 @@ struct PDFReaderCanvasView: View {
             }
             do {
                 let pointSize = try await pdfEngine.pageSizePoints(at: pageIndex)
-                let cg = try await pdfEngine.renderPage(at: pageIndex, dpi: Double(targetDPI))
+                let adjustedDPI = desiredRenderDPI(pointSize: pointSize)
+                let cg = try await pdfEngine.renderPage(at: pageIndex, dpi: Double(adjustedDPI))
+                let detectedCrop: CGRect? = (session.cropWhiteMargins && !session.uniformMarginCrop && cropRects[pageIndex] == nil)
+                    ? await Task.detached(priority: .userInitiated) {
+                        ImageDecoder.detectWhiteMarginCropRect(for: cg)
+                    }.value
+                    : nil
+
                 let keep = keepRange(around: session.currentPageIndex)
                 guard keep.contains(pageIndex) else { return }
-                if let current = renderedPages[pageIndex], current.renderedDPI > targetDPI {
+                if let current = renderedPages[pageIndex], current.renderedDPI > adjustedDPI {
                     return
                 }
                 let nsImg = NSImage(cgImage: cg, size: NSSize(width: pointSize.width, height: pointSize.height))
                 renderedPages[pageIndex] = RenderedPDFPage(
                     image: nsImg,
                     pointSize: pointSize,
-                    renderedDPI: targetDPI
+                    renderedDPI: adjustedDPI
                 )
+                if let detectedCrop {
+                    cropRects[pageIndex] = detectedCrop
+                }
+                if session.cropWhiteMargins, let rect = activeCropRect(for: pageIndex) {
+                    croppedPages[pageIndex] = buildCroppedImage(from: nsImg, normRect: rect)
+                }
                 pruneCache(around: session.currentPageIndex)
             } catch {
+                failedPages.insert(pageIndex)
                 session.errorBannerMessage = error.localizedDescription
             }
         }

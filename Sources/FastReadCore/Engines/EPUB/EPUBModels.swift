@@ -29,6 +29,11 @@ public struct EPUBSearchMatch: Encodable, Sendable, Equatable {
     }
 }
 
+public enum EPUBFontObfuscation: String, Codable, Sendable, Equatable {
+    case idpf
+    case adobe
+}
+
 public enum EPUBLayoutMode: String, Codable, Sendable {
     case reflowable
     case prePaginated
@@ -102,6 +107,8 @@ public struct EPUBPackage: Sendable, Equatable {
     public let title: String
     public let author: String?
     public let language: String?
+    public let uniqueIdentifier: String?
+    public let epubVersion: String?
     public let direction: ReadingDirection
     public let defaultLayout: EPUBLayoutMode
     public let isFixedLayout: Bool
@@ -110,4 +117,5 @@ public struct EPUBPackage: Sendable, Equatable {
     public let manifestByHref: [String: EPUBManifestItem]
     public let spine: [EPUBSpineItem]
     public let toc: [TOCItem]
+    public let obfuscatedResources: [String: EPUBFontObfuscation]
 }

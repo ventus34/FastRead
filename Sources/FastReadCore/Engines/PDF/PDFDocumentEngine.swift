@@ -10,8 +10,11 @@ public actor PDFDocumentEngine {
     public let pageCount: Int
 
     private let document: PDFDocument
+    private let password: String?
+    private var cachedIllustrations: [ExtractedPDFImage]?
+    private var illustrationByID: [String: ExtractedPDFImage] = [:]
 
-    public init(url: URL, cache: ImageCache = ImageCache()) throws {
+    public init(url: URL, password: String? = nil, cache: ImageCache = ImageCache()) throws {
         let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
         guard FileManager.default.fileExists(atPath: resolved.path) else {
             throw DocumentError.fileNotFound(resolved.path)
@@ -20,7 +23,11 @@ public actor PDFDocumentEngine {
             throw DocumentError.corruptedDocument("Unable to open PDF '\(resolved.lastPathComponent)'")
         }
         if pdf.isLocked {
-            throw DocumentError.drmProtected("PDF is password-protected")
+            if let password, pdf.unlock(withPassword: password) {
+                // Unlocked cleanly
+            } else {
+                throw DocumentError.passwordRequired(resolved.lastPathComponent)
+            }
         }
         guard pdf.pageCount > 0 else {
             throw DocumentError.corruptedDocument("PDF contains zero pages")
@@ -28,6 +35,7 @@ public actor PDFDocumentEngine {
 
         self.url = resolved
         self.document = pdf
+        self.password = password
         self.cache = cache
         self.pageCount = pdf.pageCount
 
@@ -67,11 +75,23 @@ public actor PDFDocumentEngine {
     public func detectWidePages() -> Set<Int> {
         var wide = Set<Int>()
         for idx in 0..<pageCount {
+            if Task.isCancelled { return wide }
             if let sz = try? pageSizePoints(at: idx), sz.height > 0, (sz.width / sz.height) >= 1.2 {
                 wide.insert(idx)
             }
         }
         return wide
+    }
+
+    public func computeUniformWhiteMarginCropRect(sampleIndices: [Int]) -> CGRect? {
+        var unionRect: CGRect?
+        for idx in sampleIndices where idx >= 0 && idx < pageCount {
+            if Task.isCancelled { return nil }
+            guard let img = try? renderPage(at: idx, dpi: 72) else { continue }
+            let rect = ImageDecoder.detectWhiteMarginCropRect(for: img)
+            unionRect = unionRect.map { $0.union(rect) } ?? rect
+        }
+        return unionRect?.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
     }
 
     /// Renders a PDF page at an exact DPI (72 PDF points = 1 inch) into an sRGB `CGImage`.
@@ -151,11 +171,15 @@ public actor PDFDocumentEngine {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, maxResults > 0 else { return [] }
 
-        let selections = document.findString(trimmed, withOptions: [.caseInsensitive])
         var results: [SearchResult] = []
-        results.reserveCapacity(min(maxResults, selections.count))
+        var cursor: PDFSelection?
 
-        for selection in selections {
+        while results.count < maxResults {
+            if Task.isCancelled { break }
+            guard let selection = document.findString(trimmed, fromSelection: cursor, withOptions: [.caseInsensitive]) else {
+                break
+            }
+            cursor = selection
             guard let page = selection.pages.first else { continue }
             let pageIdx = document.index(for: page)
             guard pageIdx != NSNotFound else { continue }
@@ -170,9 +194,89 @@ public actor PDFDocumentEngine {
                     pdfHighlightRects: rects
                 )
             )
-            if results.count >= maxResults { break }
         }
         return results
+    }
+
+    // MARK: - Embedded Illustrations Extraction
+
+    public func illustrations(
+        hideSmallOrnaments: Bool = false,
+        hideDuplicates: Bool = false
+    ) -> [IllustrationItem] {
+        let extracted = ensureExtractedIllustrations()
+        return EPUBIllustrationExtractor.filter(
+            extracted.map(\.item),
+            hideSmallOrnaments: hideSmallOrnaments,
+            hideDuplicates: hideDuplicates
+        )
+    }
+
+    public func rawIllustrationData(id: String) throws -> Data {
+        _ = ensureExtractedIllustrations()
+        guard let found = illustrationByID[id] else {
+            throw DocumentError.missingResource(id)
+        }
+        return found.data
+    }
+
+    public func decodedIllustration(id: String) throws -> CGImage {
+        try Task.checkCancellation()
+        let key = "pdf-ill-img:\(url.path)#\(id)"
+        if let cached = cache.fullImage(forKey: key) {
+            return cached
+        }
+        let raw = try rawIllustrationData(id: id)
+        let image = try ImageDecoder.decodeImage(data: raw)
+        cache.setFullImage(image, forKey: key)
+        return image
+    }
+
+    public func illustrationThumbnail(id: String, maxPixelSize: Int) throws -> CGImage {
+        try Task.checkCancellation()
+        let key = "pdf-ill-thumb:\(url.path)#\(id)@\(maxPixelSize)"
+        if let cached = cache.thumbnail(forKey: key) {
+            return cached
+        }
+        let raw = try rawIllustrationData(id: id)
+        let thumb = try ImageDecoder.decodeThumbnail(data: raw, maxPixelSize: maxPixelSize)
+        cache.setThumbnail(thumb, forKey: key)
+        return thumb
+    }
+
+    private func ensureExtractedIllustrations() -> [ExtractedPDFImage] {
+        if let cachedIllustrations {
+            return cachedIllustrations
+        }
+        let extracted = PDFImageExtractor.extractImages(fromPDFAt: url, password: password)
+        if !Task.isCancelled {
+            cachedIllustrations = extracted
+            var map: [String: ExtractedPDFImage] = [:]
+            map.reserveCapacity(extracted.count)
+            for item in extracted {
+                map[item.item.id] = item
+            }
+            illustrationByID = map
+        }
+        return extracted
+    }
+
+    /// Creates a vector-preserving copy of selected pages at `destinationURL`.
+    public func exportSubsetPDF(pageIndices: [Int], to destinationURL: URL) throws {
+        let outDoc = PDFDocument()
+        for idx in pageIndices {
+            try Task.checkCancellation()
+            guard let page = document.page(at: idx),
+                  let copyPage = page.copy() as? PDFPage else { continue }
+            outDoc.insert(copyPage, at: outDoc.pageCount)
+        }
+        guard outDoc.pageCount > 0 else {
+            throw DocumentError.exportFailed("No PDF pages available to export")
+        }
+        guard let data = outDoc.dataRepresentation() else {
+            throw DocumentError.exportFailed("Unable to serialize subset PDF")
+        }
+        try data.write(to: destinationURL, options: .atomic)
     }
 
     private static func highlightRects(for selection: PDFSelection, on page: PDFPage) -> [CGRect] {
@@ -235,25 +339,27 @@ public actor PDFDocumentEngine {
         return image
     }
 
-    private static func extractOutline(from pdf: PDFDocument) -> [TOCItem] {
+    static func extractOutline(from pdf: PDFDocument) -> [TOCItem] {
         guard let root = pdf.outlineRoot else { return [] }
-        return convertOutlineChildren(root, in: pdf)
+        return convertOutlineChildren(root, in: pdf, pathPrefix: "root")
     }
 
-    private static func convertOutlineChildren(_ outline: PDFOutline, in pdf: PDFDocument) -> [TOCItem] {
+    private static func convertOutlineChildren(_ outline: PDFOutline, in pdf: PDFDocument, pathPrefix: String) -> [TOCItem] {
         var items: [TOCItem] = []
         for idx in 0..<outline.numberOfChildren {
             guard let child = outline.child(at: idx) else { continue }
             let label = (child.label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             var pageIdx = 0
-            if let page = child.destination?.page {
+            let destPage = child.destination?.page ?? (child.action as? PDFActionGoTo)?.destination.page
+            if let page = destPage {
                 let resolved = pdf.index(for: page)
                 if resolved != NSNotFound { pageIdx = resolved }
             }
-            let children = convertOutlineChildren(child, in: pdf)
+            let nodePath = "\(pathPrefix)-\(idx)"
+            let children = convertOutlineChildren(child, in: pdf, pathPrefix: nodePath)
             items.append(
                 TOCItem(
-                    id: "pdf-toc-\(pageIdx)-\(idx)-\(label)",
+                    id: "pdf-toc-\(nodePath)-\(pageIdx)",
                     title: label.isEmpty ? "Page \(pageIdx + 1)" : label,
                     locator: .pdf(pageIndex: pageIdx, verticalFraction: nil),
                     children: children

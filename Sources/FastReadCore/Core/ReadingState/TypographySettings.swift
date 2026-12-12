@@ -48,6 +48,16 @@ public enum ReaderTheme: String, Codable, Sendable, CaseIterable, Identifiable {
         case .oled: return "#6EA8FE"
         }
     }
+
+    public var surfaceHex: String {
+        switch self {
+        case .system: return "rgba(127, 127, 127, 0.12)"
+        case .paper: return "#EFECE4"
+        case .sepia: return "#E8DEC6"
+        case .dark: return "#2A2C30"
+        case .oled: return "#141517"
+        }
+    }
 }
 
 public enum TextAlignmentMode: String, Codable, Sendable, CaseIterable, Identifiable {

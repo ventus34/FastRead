@@ -12,6 +12,27 @@ public enum ReadingLocator: Codable, Sendable, Equatable, Hashable {
         case .epub: return nil
         }
     }
+
+    /// Tolerance-aware comparison so minor scroll/resize drift does not create duplicate bookmarks.
+    public func isEquivalent(to other: ReadingLocator) -> Bool {
+        switch (self, other) {
+        case (.image(let a, _), .image(let b, _)):
+            return a == b
+        case (.pdf(let p1, _), .pdf(let p2, _)):
+            return p1 == p2
+        case (.epub(let h1, let a1, let o1, let pr1), .epub(let h2, let a2, let o2, let pr2)):
+            guard h1 == h2 else { return false }
+            if let o1, let o2 {
+                return abs(o1 - o2) <= 80
+            }
+            if let pr1, let pr2 {
+                return abs(pr1 - pr2) <= 0.03
+            }
+            return a1 == a2
+        default:
+            return false
+        }
+    }
 }
 
 public enum ReadingDirection: String, Codable, Sendable, CaseIterable {
@@ -34,13 +55,19 @@ public enum ReadingLayout: String, Codable, Sendable, CaseIterable {
     case singlePage
     case doublePage
     case continuous
+    case webtoon
 
     public var displayName: String {
         switch self {
         case .singlePage: return "Single Page"
         case .doublePage: return "Double Page"
         case .continuous: return "Continuous"
+        case .webtoon: return "Webtoon"
         }
+    }
+
+    public var isContinuousScroll: Bool {
+        self == .continuous || self == .webtoon
     }
 }
 

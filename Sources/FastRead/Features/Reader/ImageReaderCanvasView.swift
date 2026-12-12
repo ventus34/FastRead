@@ -4,78 +4,110 @@ import SwiftUI
 
 struct ImageReaderCanvasView: View {
     @Bindable var session: ReaderSession
+    let isLoupeActive: Bool
     let onExportPage: (Int, ExportOperation) -> Void
     let onExportCurrentSpread: () -> Void
 
     @Environment(\.displayScale) private var displayScale
     @State private var loadedImages: [Int: NSImage] = [:]
-    @State private var loadedCGImages: [Int: CGImage] = [:]
+    @State private var croppedImages: [Int: NSImage] = [:]
     @State private var cropRects: [Int: CGRect] = [:]
     @State private var inFlightPages: Set<Int> = []
-    @State private var accumulatedPanOffset: CGSize = .zero
-    @State private var activeDragTranslation: CGSize = .zero
+    @State private var failedPages: Set<Int> = []
     @State private var liveMagnification: CGFloat = 1.0
     @State private var visiblePageIndices: Set<Int> = []
     @State private var isProgrammaticScrolling = false
     @State private var programmaticScrollResetTask: Task<Void, Never>?
+    @State private var hoverPoint: CGPoint?
+    @State private var pageFrames: [Int: CGRect] = [:]
 
-    private var effectivePanOffset: CGSize {
-        CGSize(
-            width: accumulatedPanOffset.width + activeDragTranslation.width,
-            height: accumulatedPanOffset.height + activeDragTranslation.height
-        )
-    }
+    private let preferences = AppPreferences.shared
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
                 Color(nsColor: .windowBackgroundColor)
 
-                if session.layout == .continuous {
+                if session.layout.isContinuousScroll {
                     continuousScrollView(viewportSize: geo.size)
                 } else if let spread = session.currentSpread {
                     pagedSpreadView(spread: spread, viewportSize: geo.size)
                 }
+
+                if isLoupeActive,
+                   let hoverPoint,
+                   let target = loupeTarget(at: hoverPoint) {
+                    LoupeOverlayView(
+                        cursorPoint: hoverPoint,
+                        viewportSize: geo.size,
+                        target: target
+                    )
+                }
             }
+            .coordinateSpace(name: "ImageCanvasSpace")
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let loc):
+                    hoverPoint = loc
+                case .ended:
+                    hoverPoint = nil
+                }
+            }
+            .gesture(
+                MagnificationGesture()
+                    .onChanged { value in
+                        liveMagnification = max(0.25, min(4.0, value))
+                    }
+                    .onEnded { value in
+                        let currentEffective = currentEffectiveZoomScale(viewportSize: geo.size)
+                        let next = max(0.25, min(5.0, currentEffective * value))
+                        session.zoomMode = .custom(next)
+                        liveMagnification = 1.0
+                    }
+            )
         }
-        .gesture(
-            MagnificationGesture()
-                .onChanged { value in
-                    liveMagnification = value
-                }
-                .onEnded { value in
-                    let base = session.zoomMode.numericFactor ?? 1.0
-                    let next = max(0.25, min(5.0, base * value))
-                    session.zoomMode = .custom(next)
-                    liveMagnification = 1.0
-                }
-        )
         .onChange(of: session.currentSpreadIndex) { _, _ in
-            if session.layout != .continuous {
-                resetPanOffset()
+            if !session.layout.isContinuousScroll {
+                pageFrames.removeAll()
                 preloadVisiblePages()
             }
         }
         .onChange(of: session.spreads) { _, _ in
-            if session.layout != .continuous {
-                resetPanOffset()
+            if !session.layout.isContinuousScroll {
+                pageFrames.removeAll()
                 preloadVisiblePages()
             }
         }
         .onChange(of: session.layout) { _, _ in
-            resetPanOffset()
+            pageFrames.removeAll()
             preloadVisiblePages()
-        }
-        .onChange(of: session.zoomMode) { _, newMode in
-            if newMode.numericFactor == nil {
-                resetPanOffset()
-            }
         }
         .onChange(of: session.cropWhiteMargins) { _, enabled in
+            croppedImages.removeAll()
             if enabled {
-                computeMissingCropRectsForLoadedPages()
+                if session.uniformMarginCrop {
+                    session.ensureUniformCropComputed()
+                } else {
+                    computeMissingCropRectsForLoadedPages()
+                }
             }
             preloadVisiblePages()
+        }
+        .onChange(of: session.uniformMarginCrop) { _, _ in
+            croppedImages.removeAll()
+            if session.cropWhiteMargins {
+                if session.uniformMarginCrop {
+                    session.ensureUniformCropComputed()
+                } else {
+                    computeMissingCropRectsForLoadedPages()
+                }
+            }
+        }
+        .onChange(of: session.computedUniformCropRect) { _, _ in
+            if session.cropWhiteMargins && session.uniformMarginCrop {
+                croppedImages.removeAll()
+                rebuildCroppedCacheForLoaded()
+            }
         }
         .task {
             preloadVisiblePages()
@@ -95,43 +127,39 @@ struct ImageReaderCanvasView: View {
                             width: indices.count == 2 ? max(100, (viewportSize.width - 24) / 2) : max(100, viewportSize.width - 16),
                             height: max(100, viewportSize.height - 16)
                         ),
-                        explicitScale: zoomFactor
+                        explicitScale: zoomFactor,
+                        livePinchScale: zoomFactor == nil ? liveMagnification : 1.0
                     )
                 }
             }
             .frame(minWidth: viewportSize.width, minHeight: viewportSize.height)
-            .offset(effectivePanOffset)
+            .background {
+                ScrollViewPanHelper(
+                    isPagedMode: true,
+                    clickEdgesToTurnPages: preferences.data.clickEdgesToTurnPages,
+                    onSpatialStep: { left in session.navigateSpatial(left: left) },
+                    onDoubleClick: { toggleDoubleClickZoom() }
+                )
+                .frame(width: 1, height: 1)
+                .allowsHitTesting(false)
+            }
         }
-        .gesture(
-            DragGesture()
-                .onChanged { value in
-                    if session.zoomMode.numericFactor != nil {
-                        activeDragTranslation = value.translation
-                    }
-                }
-                .onEnded { value in
-                    if session.zoomMode.numericFactor != nil {
-                        accumulatedPanOffset = CGSize(
-                            width: accumulatedPanOffset.width + value.translation.width,
-                            height: accumulatedPanOffset.height + value.translation.height
-                        )
-                        activeDragTranslation = .zero
-                    } else {
-                        resetPanOffset()
-                    }
-                }
-        )
     }
 
     private func continuousScrollView(viewportSize: CGSize) -> some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(spacing: 12) {
+        let isWebtoon = session.layout == .webtoon
+        return ScrollViewReader { proxy in
+            ScrollView([.horizontal, .vertical]) {
+                LazyVStack(spacing: isWebtoon ? 0 : 12) {
                     ForEach(0..<session.totalPages, id: \.self) { pageIdx in
                         singlePageImageView(
                             pageIndex: pageIdx,
-                            availableSize: CGSize(width: max(120, viewportSize.width - 32), height: max(200, viewportSize.height)),
-                            explicitScale: session.zoomMode.numericFactor
+                            availableSize: CGSize(
+                                width: isWebtoon ? max(120, viewportSize.width) : max(120, viewportSize.width - 32),
+                                height: max(200, viewportSize.height)
+                            ),
+                            explicitScale: isWebtoon ? nil : session.zoomMode.numericFactor,
+                            livePinchScale: liveMagnification
                         )
                         .id(pageIdx)
                         .onAppear {
@@ -144,6 +172,7 @@ struct ImageReaderCanvasView: View {
                         }
                         .onDisappear {
                             visiblePageIndices.remove(pageIdx)
+                            pageFrames.removeValue(forKey: pageIdx)
                             pruneCache(around: session.currentPageIndex)
                             if !isProgrammaticScrolling, let topVisible = visiblePageIndices.min() {
                                 session.updateVisiblePageFromScroll(topVisible)
@@ -151,11 +180,22 @@ struct ImageReaderCanvasView: View {
                         }
                     }
                 }
-                .padding(.vertical, 12)
+                .frame(minWidth: viewportSize.width)
+                .padding(.vertical, isWebtoon ? 0 : 12)
                 .background {
                     ContinuousScrollKeyboardTarget(session: session)
                         .frame(width: 1, height: 1)
                         .allowsHitTesting(false)
+                }
+                .background {
+                    ScrollViewPanHelper(
+                        isPagedMode: false,
+                        clickEdgesToTurnPages: false,
+                        onSpatialStep: { _ in },
+                        onDoubleClick: { toggleDoubleClickZoom() }
+                    )
+                    .frame(width: 1, height: 1)
+                    .allowsHitTesting(false)
                 }
             }
             .onAppear {
@@ -188,18 +228,32 @@ struct ImageReaderCanvasView: View {
     private func singlePageImageView(
         pageIndex: Int,
         availableSize: CGSize,
-        explicitScale: Double?
+        explicitScale: Double?,
+        livePinchScale: CGFloat
     ) -> some View {
-        if let nsImage = loadedImages[pageIndex] {
-            let displayImage = croppedPreviewImageIfNeeded(nsImage, pageIndex: pageIndex)
+        if let baseImage = loadedImages[pageIndex] {
+            let displayImage = (session.cropWhiteMargins ? croppedImages[pageIndex] : nil) ?? baseImage
             let imgSize = displayImage.size
-            let targetSize = computeTargetSize(imageSize: imgSize, availableSize: availableSize, explicitScale: explicitScale)
+            let rawSize = computeTargetSize(imageSize: imgSize, availableSize: availableSize, explicitScale: explicitScale)
+            let targetSize = CGSize(width: rawSize.width * livePinchScale, height: rawSize.height * livePinchScale)
 
             Image(nsImage: displayImage)
                 .resizable()
                 .interpolation(.high)
                 .aspectRatio(contentMode: .fit)
                 .frame(width: targetSize.width, height: targetSize.height)
+                .applyImagePreviewFilter(session.imageFilter)
+                .background(
+                    GeometryReader { pageGeo in
+                        Color.clear
+                            .onAppear {
+                                pageFrames[pageIndex] = pageGeo.frame(in: .named("ImageCanvasSpace"))
+                            }
+                            .onChange(of: pageGeo.frame(in: .named("ImageCanvasSpace"))) { _, newFrame in
+                                pageFrames[pageIndex] = newFrame
+                            }
+                    }
+                )
                 .contextMenu {
                     if session.canExportOriginal(forPage: pageIndex) {
                         Button("Export Original Image…") {
@@ -224,6 +278,22 @@ struct ImageReaderCanvasView: View {
                         session.toggleBookmark()
                     }
                 }
+        } else if failedPages.contains(pageIndex) {
+            VStack(spacing: 8) {
+                Image(systemName: "photo.badge.exclamationmark")
+                    .font(.title2)
+                    .foregroundStyle(.secondary)
+                Text("Unable to load page \(pageIndex + 1)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button("Retry") {
+                    failedPages.remove(pageIndex)
+                    loadImageIfNeeded(for: pageIndex)
+                }
+                .controlSize(.small)
+            }
+            .frame(width: min(availableSize.width, 420), height: min(availableSize.height, 600))
+            .background(Color.secondary.opacity(0.08))
         } else {
             ZStack {
                 Rectangle()
@@ -237,9 +307,41 @@ struct ImageReaderCanvasView: View {
         }
     }
 
-    private func resetPanOffset() {
-        accumulatedPanOffset = .zero
-        activeDragTranslation = .zero
+    private func loupeTarget(at point: CGPoint) -> LoupeTargetInfo? {
+        for (pageIndex, frame) in pageFrames where frame.contains(point) {
+            if let img = (session.cropWhiteMargins ? croppedImages[pageIndex] : nil) ?? loadedImages[pageIndex] {
+                return LoupeTargetInfo(image: img, frame: frame)
+            }
+        }
+        return nil
+    }
+
+    private func toggleDoubleClickZoom() {
+        if session.zoomMode == .originalSize {
+            session.zoomMode = (session.layout == .webtoon) ? .fitWidth : .fitPage
+        } else {
+            session.zoomMode = .originalSize
+        }
+    }
+
+    private func currentEffectiveZoomScale(viewportSize: CGSize) -> Double {
+        if let explicit = session.zoomMode.numericFactor {
+            return explicit
+        }
+        let idx = session.currentPageIndex
+        guard let nsImage = (session.cropWhiteMargins ? croppedImages[idx] : nil) ?? loadedImages[idx],
+              nsImage.size.width > 0, nsImage.size.height > 0 else {
+            return 1.0
+        }
+        let backingScale = max(1.0, displayScale)
+        let naturalPtW = nsImage.size.width / backingScale
+        let spreadCount = (!session.layout.isContinuousScroll && (session.currentSpread?.logicalIndices.count == 2)) ? 2.0 : 1.0
+        let available = CGSize(
+            width: spreadCount == 2 ? max(100, (viewportSize.width - 24) / 2) : max(100, viewportSize.width - 16),
+            height: max(100, viewportSize.height - 16)
+        )
+        let target = computeTargetSize(imageSize: nsImage.size, availableSize: available, explicitScale: nil)
+        return max(0.25, target.width / max(1, naturalPtW))
     }
 
     private func computeTargetSize(imageSize: CGSize, availableSize: CGSize, explicitScale: Double?) -> CGSize {
@@ -254,6 +356,10 @@ struct ImageReaderCanvasView: View {
                 width: pixelAccuratePointSize.width * explicitScale,
                 height: pixelAccuratePointSize.height * explicitScale
             )
+        }
+        if session.layout == .webtoon {
+            let ratio = availableSize.width / imageSize.width
+            return CGSize(width: availableSize.width, height: imageSize.height * ratio)
         }
         switch session.zoomMode {
         case .fitPage:
@@ -275,22 +381,32 @@ struct ImageReaderCanvasView: View {
         }
     }
 
-    private func croppedPreviewImageIfNeeded(_ nsImage: NSImage, pageIndex: Int) -> NSImage {
-        guard session.cropWhiteMargins,
-              let normRect = cropRects[pageIndex],
-              let cg = loadedCGImages[pageIndex] ?? nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-            return nsImage
-        }
+    private func buildCroppedImage(from nsImage: NSImage, normRect: CGRect) -> NSImage? {
+        guard let cg = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
         let pxRect = CGRect(
             x: normRect.origin.x * Double(cg.width),
             y: normRect.origin.y * Double(cg.height),
             width: normRect.size.width * Double(cg.width),
             height: normRect.size.height * Double(cg.height)
         ).integral
-        if let cropped = cg.cropping(to: pxRect) {
-            return NSImage(cgImage: cropped, size: NSSize(width: cropped.width, height: cropped.height))
+        guard !pxRect.isEmpty, let cropped = cg.cropping(to: pxRect) else { return nil }
+        return NSImage(cgImage: cropped, size: NSSize(width: cropped.width, height: cropped.height))
+    }
+
+    private func rebuildCroppedCacheForLoaded() {
+        for (idx, img) in loadedImages {
+            if let rect = activeCropRect(for: idx),
+               let cropped = buildCroppedImage(from: img, normRect: rect) {
+                croppedImages[idx] = cropped
+            }
         }
-        return nsImage
+    }
+
+    private func activeCropRect(for pageIndex: Int) -> CGRect? {
+        if session.uniformMarginCrop {
+            return session.computedUniformCropRect ?? cropRects[pageIndex]
+        }
+        return cropRects[pageIndex]
     }
 
     private func keepRange(around center: Int) -> Set<Int> {
@@ -307,8 +423,8 @@ struct ImageReaderCanvasView: View {
         for key in Array(loadedImages.keys) where !keep.contains(key) {
             loadedImages.removeValue(forKey: key)
         }
-        for key in Array(loadedCGImages.keys) where !keep.contains(key) {
-            loadedCGImages.removeValue(forKey: key)
+        for key in Array(croppedImages.keys) where !keep.contains(key) {
+            croppedImages.removeValue(forKey: key)
         }
         for key in Array(cropRects.keys) where !keep.contains(key) {
             cropRects.removeValue(forKey: key)
@@ -316,20 +432,25 @@ struct ImageReaderCanvasView: View {
     }
 
     private func computeMissingCropRectsForLoadedPages() {
-        let missing: [(Int, CGImage)] = loadedCGImages.compactMap { idx, cg in
-            cropRects[idx] == nil ? (idx, cg) : nil
+        let missing: [(Int, NSImage)] = loadedImages.compactMap { idx, nsImg in
+            (cropRects[idx] == nil || croppedImages[idx] == nil) ? (idx, nsImg) : nil
         }
         guard !missing.isEmpty else { return }
         Task.detached(priority: .userInitiated) {
             var computed: [(Int, CGRect)] = []
-            computed.reserveCapacity(missing.count)
-            for (idx, cg) in missing {
-                computed.append((idx, ImageDecoder.detectWhiteMarginCropRect(for: cg)))
+            for (idx, nsImg) in missing {
+                if let cg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                    computed.append((idx, ImageDecoder.detectWhiteMarginCropRect(for: cg)))
+                }
             }
             await MainActor.run {
                 let keep = keepRange(around: session.currentPageIndex)
                 for (idx, rect) in computed where keep.contains(idx) {
                     cropRects[idx] = rect
+                    if let nsImg = loadedImages[idx],
+                       let cropped = buildCroppedImage(from: nsImg, normRect: activeCropRect(for: idx) ?? rect) {
+                        croppedImages[idx] = cropped
+                    }
                 }
             }
         }
@@ -340,25 +461,33 @@ struct ImageReaderCanvasView: View {
         for idx in indices {
             loadImageIfNeeded(for: idx)
         }
-        if session.cropWhiteMargins {
+        if session.cropWhiteMargins && !session.uniformMarginCrop {
             computeMissingCropRectsForLoadedPages()
         }
         pruneCache(around: session.currentPageIndex)
     }
 
     private func loadImageIfNeeded(for pageIndex: Int) {
-        if loadedImages[pageIndex] != nil {
-            if session.cropWhiteMargins && cropRects[pageIndex] == nil, let cg = loadedCGImages[pageIndex] {
-                Task.detached(priority: .userInitiated) {
-                    let rect = ImageDecoder.detectWhiteMarginCropRect(for: cg)
-                    await MainActor.run {
-                        cropRects[pageIndex] = rect
+        if let existing = loadedImages[pageIndex] {
+            if session.cropWhiteMargins && croppedImages[pageIndex] == nil {
+                if let rect = activeCropRect(for: pageIndex) {
+                    croppedImages[pageIndex] = buildCroppedImage(from: existing, normRect: rect)
+                } else if !session.uniformMarginCrop,
+                          let cg = existing.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                    Task.detached(priority: .userInitiated) {
+                        let rect = ImageDecoder.detectWhiteMarginCropRect(for: cg)
+                        await MainActor.run {
+                            cropRects[pageIndex] = rect
+                            if let img = loadedImages[pageIndex] {
+                                croppedImages[pageIndex] = buildCroppedImage(from: img, normRect: rect)
+                            }
+                        }
                     }
                 }
             }
             return
         }
-        guard !inFlightPages.contains(pageIndex) else { return }
+        guard !inFlightPages.contains(pageIndex), !failedPages.contains(pageIndex) else { return }
         inFlightPages.insert(pageIndex)
 
         Task {
@@ -374,8 +503,8 @@ struct ImageReaderCanvasView: View {
                     cgImage = nil
                 }
                 guard let cgImage else { return }
-                let shouldCrop = session.cropWhiteMargins && cropRects[pageIndex] == nil
-                let detectedCrop: CGRect? = shouldCrop
+                let shouldDetectCrop = session.cropWhiteMargins && !session.uniformMarginCrop && cropRects[pageIndex] == nil
+                let detectedCrop: CGRect? = shouldDetectCrop
                     ? await Task.detached(priority: .userInitiated) {
                         ImageDecoder.detectWhiteMarginCropRect(for: cgImage)
                     }.value
@@ -384,13 +513,16 @@ struct ImageReaderCanvasView: View {
                 let keep = keepRange(around: session.currentPageIndex)
                 guard keep.contains(pageIndex) else { return }
                 let nsImg = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-                loadedCGImages[pageIndex] = cgImage
                 loadedImages[pageIndex] = nsImg
                 if let detectedCrop {
                     cropRects[pageIndex] = detectedCrop
                 }
+                if session.cropWhiteMargins, let rect = activeCropRect(for: pageIndex) {
+                    croppedImages[pageIndex] = buildCroppedImage(from: nsImg, normRect: rect)
+                }
                 pruneCache(around: session.currentPageIndex)
             } catch {
+                failedPages.insert(pageIndex)
                 session.errorBannerMessage = error.localizedDescription
             }
         }

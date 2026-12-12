@@ -2,6 +2,66 @@ import CoreGraphics
 import Foundation
 import Observation
 
+public enum IllustrationSource: Sendable {
+    case epub(EPUBDocumentEngine)
+    case pdf(PDFDocumentEngine)
+}
+
+public struct FootnotePreview: Identifiable, Sendable, Equatable {
+    public let id = UUID()
+    public let title: String?
+    public let text: String
+    public let targetHref: String
+    public let targetAnchor: String?
+
+    public init(title: String?, text: String, targetHref: String, targetAnchor: String?) {
+        self.title = title
+        self.text = text
+        self.targetHref = targetHref
+        self.targetAnchor = targetAnchor
+    }
+}
+
+@MainActor
+public final class ActiveSessionRegistry {
+    public static let shared = ActiveSessionRegistry()
+
+    private final class WeakBox {
+        weak var session: ReaderSession?
+        init(_ session: ReaderSession) { self.session = session }
+    }
+
+    private var boxes: [ObjectIdentifier: WeakBox] = [:]
+
+    private init() {}
+
+    public func register(_ session: ReaderSession) {
+        boxes[ObjectIdentifier(session)] = WeakBox(session)
+        pruneDead()
+    }
+
+    public func unregister(_ session: ReaderSession) {
+        boxes.removeValue(forKey: ObjectIdentifier(session))
+        pruneDead()
+    }
+
+    public func activeSessions() -> [ReaderSession] {
+        pruneDead()
+        return boxes.values.compactMap(\.session)
+    }
+
+    public func flushAllNow() async {
+        let current = activeSessions()
+        for session in current {
+            await session.persistNow()
+        }
+    }
+
+    private func pruneDead() {
+        boxes = boxes.filter { $0.value.session != nil }
+    }
+}
+
 @MainActor
 @Observable
 public final class ReaderSession {
@@ -26,7 +86,17 @@ public final class ReaderSession {
                 layout = .singlePage
                 return
             }
+            if !capabilities.supportsWebtoon && layout == .webtoon {
+                layout = .continuous
+                return
+            }
             if oldValue != layout {
+                if layout == .webtoon {
+                    zoomMode = .fitWidth
+                }
+                if layout == .doublePage {
+                    ensureWidePagesDetected()
+                }
                 replanSpreadsPreservingPosition()
                 scheduleSave()
             }
@@ -58,13 +128,34 @@ public final class ReaderSession {
         didSet { scheduleSave() }
     }
     public var cropWhiteMargins: Bool {
+        didSet {
+            if cropWhiteMargins && uniformMarginCrop {
+                ensureUniformCropComputed()
+            }
+            scheduleSave()
+        }
+    }
+    public var uniformMarginCrop: Bool {
+        didSet {
+            if oldValue != uniformMarginCrop {
+                if cropWhiteMargins && uniformMarginCrop {
+                    ensureUniformCropComputed()
+                }
+                scheduleSave()
+            }
+        }
+    }
+    public private(set) var computedUniformCropRect: CGRect?
+
+    public var imageFilter: ImagePreviewFilter {
         didSet { scheduleSave() }
     }
+
     public var usePerDocumentTypography: Bool {
         didSet {
             if oldValue != usePerDocumentTypography {
                 if !usePerDocumentTypography {
-                    typography = AppPreferences.shared.data.globalTypography
+                    typography = preferences.data.globalTypography
                 }
                 scheduleSave()
             }
@@ -73,7 +164,7 @@ public final class ReaderSession {
     public var typography: TypographySettings {
         didSet {
             if !usePerDocumentTypography {
-                AppPreferences.shared.data.globalTypography = typography
+                preferences.data.globalTypography = typography
             }
             scheduleSave()
         }
@@ -98,32 +189,58 @@ public final class ReaderSession {
 
     public var spreads: [PageSpread] = []
     public var bookmarks: [BookBookmark] = []
+    public var annotations: [BookAnnotation] = []
     public var searchQuery: String = ""
     public var searchResults: [SearchResult] = []
     public var activeSearchResultIndex: Int = 0
     public private(set) var presentedSearchResult: SearchResult?
+    public var presentedFootnote: FootnotePreview?
     public var isSearching: Bool = false
     public var selectedSidebarPageIndices: Set<Int> = []
     public var errorBannerMessage: String?
 
+    public private(set) var backHistory: [ReadingLocator] = []
+    public private(set) var forwardHistory: [ReadingLocator] = []
+    public var canGoBack: Bool { !backHistory.isEmpty }
+    public var canGoForward: Bool { !forwardHistory.isEmpty }
+
+    public var preferredPDFRenderDPI: Double = 144
+
     /// Closure registered by `EPUBWebReaderView` to capture rendered WebKit snapshots for export.
     @ObservationIgnored public var captureWebSnapshotHandler: (@MainActor () async throws -> CGImage)?
+    /// Closure registered by `EPUBWebReaderView` to capture the current text selection for highlighting/notes.
+    @ObservationIgnored public var captureEPUBSelectionHandler: (@MainActor () async -> (quote: String, textOffset: Int?, textLength: Int?)?)?
     /// Closure registered by `EPUBWebReaderView` to step pages/scroll inside the current reflowable chapter.
     @ObservationIgnored public var epubWebStepHandler: (@MainActor (_ delta: Int) -> Bool)?
     @ObservationIgnored public var continuousKeyboardScrollHandler: (@MainActor (_ delta: Int, _ byPage: Bool) -> Bool)?
 
-    @ObservationIgnored private let autoDetectedWidePages: Set<Int>
+    @ObservationIgnored private var autoDetectedWidePages: Set<Int>
+    @ObservationIgnored private var hasCompletedWidePageScan = false
+    @ObservationIgnored private var wideScanTask: Task<Void, Never>?
+    @ObservationIgnored private var uniformCropTask: Task<Void, Never>?
     @ObservationIgnored private let stateStore: ReadingStateStore
+    @ObservationIgnored private let preferences: AppPreferences
     @ObservationIgnored private let prefetchCoordinator = PrefetchCoordinator()
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var searchGeneration: UInt64 = 0
+    @ObservationIgnored private var lastSliderHistoryAt: Date = .distantPast
+    @ObservationIgnored private var hasReportedSaveError = false
     @ObservationIgnored private let securityScopedURL: URL?
+    @ObservationIgnored private let pdfPassword: String?
 
     public var totalPages: Int {
         switch engine {
         case .image(let img): return img.pageCount
         case .pdf(let pdf): return pdf.pageCount
         case .epub(let epub): return epub.spineCount
+        }
+    }
+
+    public var illustrationSource: IllustrationSource? {
+        switch engine {
+        case .epub(let epub): return .epub(epub)
+        case .pdf(let pdf): return .pdf(pdf)
+        case .image: return nil
         }
     }
 
@@ -151,6 +268,13 @@ public final class ReaderSession {
         }
     }
 
+    public var isAtEndOfDocument: Bool {
+        if metadata.format == .epubReflowable {
+            return currentEPUBSpineIndex + 1 >= totalPages && currentEPUBAtEnd
+        }
+        return currentSpreadIndex + 1 >= spreads.count
+    }
+
     public var positionStatusLabel: String {
         if metadata.format == .epubReflowable {
             let pct = Int((progressFraction * 100).rounded())
@@ -165,7 +289,12 @@ public final class ReaderSession {
         return "\(currentPageIndex + 1) / \(max(1, totalPages))"
     }
 
-    public static func open(url: URL, stateStore: ReadingStateStore = .shared) async throws -> ReaderSession {
+    public static func open(
+        url: URL,
+        password: String? = nil,
+        stateStore: ReadingStateStore = .shared,
+        preferences: AppPreferences = .shared
+    ) async throws -> ReaderSession {
         var activeScopedURL: URL?
         if url.startAccessingSecurityScopedResource() {
             activeScopedURL = url
@@ -186,14 +315,16 @@ public final class ReaderSession {
 
         let effectiveOpenURL = activeScopedURL ?? url
         do {
-            let loaded = try await DocumentLoader.open(url: effectiveOpenURL, includeBookmark: true)
+            let loaded = try await DocumentLoader.open(url: effectiveOpenURL, password: password, includeBookmark: true)
             let saved = await stateStore.state(for: loaded.identity)
             let session = ReaderSession(
                 sourceURL: effectiveOpenURL.standardizedFileURL.resolvingSymlinksInPath(),
                 loaded: loaded,
                 savedState: saved,
                 stateStore: stateStore,
-                securityScopedURL: activeScopedURL
+                preferences: preferences,
+                securityScopedURL: activeScopedURL,
+                pdfPassword: password
             )
             await session.persistNow()
             return session
@@ -208,7 +339,9 @@ public final class ReaderSession {
         loaded: LoadedDocument,
         savedState: DocumentReadingState?,
         stateStore: ReadingStateStore = .shared,
-        securityScopedURL: URL? = nil
+        preferences: AppPreferences = .shared,
+        securityScopedURL: URL? = nil,
+        pdfPassword: String? = nil
     ) {
         self.sourceURL = sourceURL
         self.identity = loaded.identity
@@ -218,24 +351,33 @@ public final class ReaderSession {
         self.toc = loaded.toc
         self.autoDetectedWidePages = loaded.widePageIndices
         self.stateStore = stateStore
+        self.preferences = preferences
         self.securityScopedURL = securityScopedURL
+        self.pdfPassword = pdfPassword
 
-        let prefs = AppPreferences.shared.data
+        let prefs = preferences.data
         self.direction = savedState?.direction ?? loaded.metadata.defaultDirection
         let rawInitialLayout = savedState?.layout ?? (loaded.metadata.format == .epubReflowable ? .singlePage : prefs.defaultLayout)
+        let resolvedLayout: ReadingLayout
         if !loaded.capabilities.supportsDoublePage && rawInitialLayout == .doublePage {
-            self.layout = .singlePage
+            resolvedLayout = .singlePage
         } else if !loaded.capabilities.supportsContinuous && rawInitialLayout == .continuous {
-            self.layout = .singlePage
+            resolvedLayout = .singlePage
+        } else if !loaded.capabilities.supportsWebtoon && rawInitialLayout == .webtoon {
+            resolvedLayout = loaded.capabilities.supportsContinuous ? .continuous : .singlePage
         } else {
-            self.layout = rawInitialLayout
+            resolvedLayout = rawInitialLayout
         }
+        self.layout = resolvedLayout
         self.coverIsStandalone = savedState?.coverIsStandalone ?? prefs.defaultCoverStandalone
         self.pairingShift = savedState?.pairingShift ?? false
         self.wideSpreadOverrides = savedState?.wideSpreadOverrides ?? [:]
-        self.zoomMode = savedState?.zoomMode ?? .fitPage
+        self.zoomMode = savedState?.zoomMode ?? (resolvedLayout == .webtoon ? .fitWidth : .fitPage)
         self.cropWhiteMargins = savedState?.cropWhiteMargins ?? false
+        self.uniformMarginCrop = savedState?.uniformMarginCrop ?? prefs.defaultUniformMarginCrop
+        self.imageFilter = savedState?.imageFilter ?? .default
         self.bookmarks = savedState?.bookmarks ?? []
+        self.annotations = savedState?.annotations ?? []
 
         if let customTypo = savedState?.customTypography {
             self.usePerDocumentTypography = true
@@ -254,19 +396,28 @@ public final class ReaderSession {
         )
 
         if let savedState {
-            applyLocator(savedState.locator)
+            applyLocator(savedState.locator, recordHistory: false)
         } else {
             self.currentPageIndex = 0
             self.currentSpreadIndex = 0
             self.currentEPUBSpineIndex = 0
         }
+
+        if self.layout == .doublePage {
+            ensureWidePagesDetected()
+        }
+        if self.cropWhiteMargins && self.uniformMarginCrop {
+            ensureUniformCropComputed()
+        }
     }
 
     deinit {
+        wideScanTask?.cancel()
+        uniformCropTask?.cancel()
         securityScopedURL?.stopAccessingSecurityScopedResource()
     }
 
-    // MARK: - Navigation
+    // MARK: - Navigation & History
 
     public func nextPage() {
         if metadata.format == .epubReflowable {
@@ -328,6 +479,29 @@ public final class ReaderSession {
         scheduleSave()
     }
 
+    public func goBack() {
+        guard let target = backHistory.popLast() else { return }
+        forwardHistory.append(currentLocator())
+        applyLocator(target, recordHistory: false)
+    }
+
+    public func goForward() {
+        guard let target = forwardHistory.popLast() else { return }
+        backHistory.append(currentLocator())
+        applyLocator(target, recordHistory: false)
+    }
+
+    private func pushBackHistory(_ locator: ReadingLocator) {
+        if let last = backHistory.last, last.isEquivalent(to: locator) {
+            return
+        }
+        backHistory.append(locator)
+        if backHistory.count > 50 {
+            backHistory.removeFirst(backHistory.count - 50)
+        }
+        forwardHistory.removeAll()
+    }
+
     /// Updates page/spread position from passive Continuous Scroll without bumping `navigationRequestID`.
     public func updateVisiblePageFromScroll(_ pageIndex: Int) {
         let clamped = max(0, min(max(0, totalPages - 1), pageIndex))
@@ -358,8 +532,11 @@ public final class ReaderSession {
         }
     }
 
-    public func jumpToPage(_ pageIndex: Int) {
+    public func jumpToPage(_ pageIndex: Int, recordHistory: Bool = true) {
         let clamped = max(0, min(max(0, totalPages - 1), pageIndex))
+        if recordHistory && abs(clamped - activePageIndex) > 1 {
+            pushBackHistory(currentLocator())
+        }
         if metadata.format == .epubReflowable {
             currentEPUBSpineIndex = clamped
             currentPageIndex = clamped
@@ -385,6 +562,11 @@ public final class ReaderSession {
     public func jumpToProgress(_ fraction: Double) {
         let clamped = min(1.0, max(0.0, fraction))
         guard totalPages > 0 else { return }
+        let now = Date()
+        if now.timeIntervalSince(lastSliderHistoryAt) > 1.5 {
+            pushBackHistory(currentLocator())
+            lastSliderHistoryAt = now
+        }
         if metadata.format == .epubReflowable {
             let exact = clamped * Double(totalPages)
             let spine = min(totalPages - 1, Int(exact))
@@ -399,31 +581,34 @@ public final class ReaderSession {
             return
         }
         let targetPage = Int((clamped * Double(max(0, totalPages - 1))).rounded())
-        jumpToPage(targetPage)
+        jumpToPage(targetPage, recordHistory: false)
     }
 
-    public func applyLocator(_ locator: ReadingLocator) {
+    public func applyLocator(_ locator: ReadingLocator, recordHistory: Bool = true) {
+        if recordHistory && !locator.isEquivalent(to: currentLocator()) {
+            pushBackHistory(currentLocator())
+        }
         switch locator {
         case .image(let assetID, let fallbackIndex):
             if case .image(let img) = engine {
                 let idx = img.resolvePageIndex(for: .image(assetID: assetID, fallbackIndex: fallbackIndex))
-                jumpToPage(idx)
+                jumpToPage(idx, recordHistory: false)
             }
         case .pdf(let pageIndex, let verticalFraction):
-            jumpToPage(pageIndex)
+            jumpToPage(pageIndex, recordHistory: false)
             if let verticalFraction, verticalFraction.isFinite {
                 currentPDFVerticalFraction = min(1, max(0, verticalFraction))
             }
         case .epub(let resourceHref, let anchor, let textOffset, let progression):
             // Older saved positions could contain both the last navigation anchor and a later text position.
             applyEPUBLocation(resourceHref, anchor: textOffset == nil ? anchor : nil,
-                              textOffset: textOffset, progression: progression)
+                              textOffset: textOffset, progression: progression, recordHistory: false)
         }
     }
 
     @discardableResult
     public func followEPUBLink(to resourceHref: String, anchor: String?) -> Bool {
-        applyEPUBLocation(resourceHref, anchor: anchor, textOffset: nil, progression: nil)
+        applyEPUBLocation(resourceHref, anchor: anchor, textOffset: nil, progression: nil, recordHistory: true)
     }
 
     @discardableResult
@@ -431,10 +616,14 @@ public final class ReaderSession {
         _ resourceHref: String,
         anchor: String?,
         textOffset: Int?,
-        progression: Double?
+        progression: Double?,
+        recordHistory: Bool
     ) -> Bool {
         guard case .epub(let epub) = engine, let index = epub.spineIndex(forHref: resourceHref) else { return false }
-        jumpToPage(index)
+        if recordHistory {
+            pushBackHistory(currentLocator())
+        }
+        jumpToPage(index, recordHistory: false)
         currentEPUBAnchor = anchor
         currentEPUBTextOffset = textOffset
         currentEPUBProgression = progression ?? 0
@@ -479,7 +668,7 @@ public final class ReaderSession {
         }
     }
 
-    // MARK: - View & Pairing Controls
+    // MARK: - View, Pairing, Crop & Filter Controls
 
     public func toggleDoublePage() {
         guard capabilities.supportsDoublePage else { return }
@@ -499,6 +688,59 @@ public final class ReaderSession {
     public func toggleWideSpreadOverride(for pageIndex: Int) {
         let currentIsWide = effectiveWidePages.contains(pageIndex)
         wideSpreadOverrides[pageIndex] = !currentIsWide
+    }
+
+    public func ensureWidePagesDetected() {
+        guard !hasCompletedWidePageScan, wideScanTask == nil else { return }
+        wideScanTask = Task { [weak self] in
+            guard let self else { return }
+            let detected: Set<Int>
+            switch self.engine {
+            case .image(let img):
+                detected = await img.detectWidePages()
+            case .pdf(let pdf):
+                detected = await pdf.detectWidePages()
+            case .epub(let epub):
+                detected = epub.isFixedLayout ? await epub.detectWideFixedPages() : []
+            }
+            guard !Task.isCancelled else { return }
+            self.hasCompletedWidePageScan = true
+            self.wideScanTask = nil
+            if !detected.isSubset(of: self.autoDetectedWidePages) {
+                self.autoDetectedWidePages.formUnion(detected)
+                self.replanSpreadsPreservingPosition()
+            }
+        }
+    }
+
+    public func ensureUniformCropComputed() {
+        guard computedUniformCropRect == nil, uniformCropTask == nil else { return }
+        let total = totalPages
+        guard total > 0 else { return }
+        let sampleCount = min(12, total)
+        let indices: [Int]
+        if sampleCount == total {
+            indices = Array(0..<total)
+        } else {
+            indices = (0..<sampleCount).map { i in
+                Int((Double(i) / Double(max(1, sampleCount - 1))) * Double(total - 1))
+            }
+        }
+        uniformCropTask = Task { [weak self] in
+            guard let self else { return }
+            let rect: CGRect?
+            switch self.engine {
+            case .image(let img):
+                rect = await img.computeUniformWhiteMarginCropRect(sampleIndices: indices)
+            case .pdf(let pdf):
+                rect = await pdf.computeUniformWhiteMarginCropRect(sampleIndices: indices)
+            case .epub:
+                rect = nil
+            }
+            guard !Task.isCancelled else { return }
+            self.uniformCropTask = nil
+            self.computedUniformCropRect = rect
+        }
     }
 
     public func zoomIn() {
@@ -523,23 +765,23 @@ public final class ReaderSession {
 
     public func resetZoom() {
         if capabilities.supportsTypography {
-            typography.fontSize = AppPreferences.shared.data.globalTypography.fontSize
+            typography.fontSize = TypographySettings.default.fontSize
             return
         }
         guard capabilities.supportsZoom else { return }
-        zoomMode = .fitPage
+        zoomMode = (layout == .webtoon) ? .fitWidth : .fitPage
     }
 
-    // MARK: - Bookmarks & Search
+    // MARK: - Bookmarks, Annotations & Search
 
     public var isCurrentLocationBookmarked: Bool {
         let loc = currentLocator()
-        return bookmarks.contains { $0.locator == loc }
+        return bookmarks.contains { $0.locator.isEquivalent(to: loc) }
     }
 
     public func toggleBookmark() {
         let loc = currentLocator()
-        if let existingIdx = bookmarks.firstIndex(where: { $0.locator == loc }) {
+        if let existingIdx = bookmarks.firstIndex(where: { $0.locator.isEquivalent(to: loc) }) {
             bookmarks.remove(at: existingIdx)
         } else {
             let label: String
@@ -553,9 +795,88 @@ public final class ReaderSession {
         scheduleSave()
     }
 
+    public func updateBookmark(_ id: UUID, title: String, note: String?) {
+        guard let idx = bookmarks.firstIndex(where: { $0.id == id }) else { return }
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedTitle.isEmpty {
+            bookmarks[idx].title = trimmedTitle
+        }
+        let trimmedNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        bookmarks[idx].note = (trimmedNote?.isEmpty == false) ? trimmedNote : nil
+        scheduleSave()
+    }
+
     public func removeBookmark(_ bookmark: BookBookmark) {
         bookmarks.removeAll { $0.id == bookmark.id }
         scheduleSave()
+    }
+
+    @discardableResult
+    public func addAnnotation(
+        locator: ReadingLocator? = nil,
+        quote: String,
+        note: String = "",
+        color: AnnotationColor = .yellow,
+        chapterTitle: String? = nil,
+        textOffset: Int? = nil,
+        textLength: Int? = nil
+    ) -> BookAnnotation {
+        let resolvedLocator = locator ?? currentLocator()
+        let annotation = BookAnnotation(
+            locator: resolvedLocator,
+            quote: quote,
+            note: note,
+            color: color,
+            chapterTitle: chapterTitle ?? currentChapterTitle(),
+            textOffset: textOffset,
+            textLength: textLength
+        )
+        annotations.insert(annotation, at: 0)
+        scheduleSave()
+        return annotation
+    }
+
+    public func updateAnnotation(_ id: UUID, note: String, color: AnnotationColor) {
+        guard let idx = annotations.firstIndex(where: { $0.id == id }) else { return }
+        annotations[idx].note = note
+        annotations[idx].color = color
+        annotations[idx].updatedAt = Date()
+        scheduleSave()
+    }
+
+    public func removeAnnotation(_ annotation: BookAnnotation) {
+        annotations.removeAll { $0.id == annotation.id }
+        scheduleSave()
+    }
+
+    public func exportAnnotationsMarkdown() -> String {
+        AnnotationExporter.exportMarkdown(
+            metadata: metadata,
+            annotations: annotations,
+            bookmarks: bookmarks
+        )
+    }
+
+    public func currentChapterTitle() -> String? {
+        if metadata.format.isEPUB, case .epub(let epub) = engine,
+           let href = epub.spineHref(at: activePageIndex) {
+            return findTOCTitle(in: toc) { loc in
+                if case .epub(let tocHref, _, _, _) = loc { return tocHref == href }
+                return false
+            } ?? "Section \(activePageIndex + 1)"
+        }
+        let pageIdx = currentPageIndex
+        return findTOCTitle(in: toc) { loc in
+            loc.pageIndex == pageIdx
+        } ?? "Page \(pageIdx + 1)"
+    }
+
+    private func findTOCTitle(in items: [TOCItem], matching predicate: (ReadingLocator) -> Bool) -> String? {
+        for item in items {
+            if predicate(item.locator) { return item.title }
+            if let child = findTOCTitle(in: item.children, matching: predicate) { return child }
+        }
+        return nil
     }
 
     public func performSearch(_ query: String) async {
@@ -589,6 +910,12 @@ public final class ReaderSession {
         presentActiveSearchResult()
     }
 
+    public func selectSearchResult(at index: Int) {
+        guard searchResults.indices.contains(index) else { return }
+        activeSearchResultIndex = index
+        presentActiveSearchResult()
+    }
+
     public func nextSearchResult() {
         guard !searchResults.isEmpty else { return }
         activeSearchResultIndex = (activeSearchResultIndex + 1) % searchResults.count
@@ -604,11 +931,11 @@ public final class ReaderSession {
     private func presentActiveSearchResult() {
         guard searchResults.indices.contains(activeSearchResultIndex) else { return }
         let result = searchResults[activeSearchResultIndex]
-        applyLocator(result.locator)
+        applyLocator(result.locator, recordHistory: true)
         presentedSearchResult = result
     }
 
-    // MARK: - Export Data Providers
+    // MARK: - Export Data Providers & Technical Inspector
 
     public func canExportOriginal(forPage pageIndex: Int) -> Bool {
         switch engine {
@@ -660,10 +987,80 @@ public final class ReaderSession {
         }
     }
 
+    public func inspectDocumentInfo() async -> DocumentTechnicalInfo {
+        let pageIdx = activePageIndex
+        var dimsText: String?
+        var colorSpace: String?
+        var codec: String?
+        var pageByteSize: UInt64?
+        var isWide: Bool?
+        var epubVersion: String?
+        var fonts: [String] = []
+
+        switch engine {
+        case .image(let img):
+            if let entry = img.entry(at: pageIdx) {
+                pageByteSize = entry.byteSize
+                codec = entry.fileExtension.uppercased()
+            }
+            if let tech = await img.technicalInfo(at: pageIdx) {
+                dimsText = "\(tech.dimensions.width) × \(tech.dimensions.height) px"
+                colorSpace = tech.colorSpaceName
+                if let techCodec = tech.codecName { codec = techCodec }
+                isWide = tech.dimensions.isWideSpread || effectiveWidePages.contains(pageIdx)
+            }
+        case .pdf(let pdf):
+            if let pt = try? await pdf.pageSizePoints(at: pageIdx) {
+                let inchesW = String(format: "%.2f", pt.width / 72.0)
+                let inchesH = String(format: "%.2f", pt.height / 72.0)
+                dimsText = "\(Int(pt.width.rounded())) × \(Int(pt.height.rounded())) pt (\(inchesW)\" × \(inchesH)\")"
+                isWide = (pt.height > 0 && pt.width / pt.height >= 1.2) || effectiveWidePages.contains(pageIdx)
+            }
+            codec = "PDF Vector / Embedded Streams"
+            colorSpace = "PDF Device / ICC"
+        case .epub(let epub):
+            epubVersion = epub.package.epubVersion ?? "EPUB"
+            fonts = epub.embeddedFonts()
+            if let dims = await epub.fixedImageDimensions(atSpineIndex: pageIdx) {
+                dimsText = "\(dims.width) × \(dims.height) px"
+                isWide = dims.isWideSpread || effectiveWidePages.contains(pageIdx)
+            }
+            if let direct = try? await epub.directOriginalImage(forSpineIndex: pageIdx) {
+                pageByteSize = UInt64(direct.data.count)
+                codec = direct.fileExtension.uppercased()
+                if let tech = ImageDecoder.inspectImageInfo(data: direct.data) {
+                    colorSpace = tech.colorSpaceName
+                }
+            }
+        }
+
+        return DocumentTechnicalInfo(
+            title: metadata.title,
+            author: metadata.author,
+            series: metadata.series,
+            volume: metadata.volume,
+            language: metadata.language,
+            format: metadata.format,
+            canonicalPath: identity.canonicalPath,
+            fileSizeBytes: identity.fileSize,
+            modificationTimestamp: identity.modificationTimestamp,
+            pageCount: totalPages,
+            currentPageLabel: positionStatusLabel,
+            currentPageDimensions: dimsText,
+            currentPageColorSpace: colorSpace,
+            currentPageCodec: codec,
+            currentPageByteSize: pageByteSize,
+            isCurrentPageWide: isWide,
+            epubVersion: epubVersion,
+            epubEmbeddedFonts: fonts
+        )
+    }
+
     // MARK: - Internal Helpers
 
     private func requestNavigation() {
         presentedSearchResult = nil
+        presentedFootnote = nil
         currentPDFVerticalFraction = nil
         currentEPUBAtEnd = false
         navigationRequestID &+= 1
@@ -696,6 +1093,7 @@ public final class ReaderSession {
         let center = currentPageIndex
         let dir = direction
         let count = totalPages
+        let pdfDPI = preferredPDFRenderDPI
         switch engine {
         case .image(let img):
             Task {
@@ -706,11 +1104,17 @@ public final class ReaderSession {
         case .pdf(let pdf):
             Task {
                 await prefetchCoordinator.schedulePrefetch(around: center, pageCount: count, direction: dir) { idx in
-                    _ = try? await pdf.renderPage(at: idx, dpi: 144)
+                    _ = try? await pdf.renderPage(at: idx, dpi: pdfDPI)
                 }
             }
-        case .epub:
-            break
+        case .epub(let epub):
+            if metadata.format == .epubFixed && epub.allFixedPagesArePureImages {
+                Task {
+                    await prefetchCoordinator.schedulePrefetch(around: center, pageCount: count, direction: dir) { idx in
+                        await epub.prefetchFixedImageIfNeeded(atSpineIndex: idx)
+                    }
+                }
+            }
         }
     }
 
@@ -742,9 +1146,21 @@ public final class ReaderSession {
             wideSpreadOverrides: wideSpreadOverrides,
             zoomMode: zoomMode,
             cropWhiteMargins: cropWhiteMargins,
+            uniformMarginCrop: uniformMarginCrop,
+            imageFilter: imageFilter,
             bookmarks: bookmarks,
-            customTypography: usePerDocumentTypography ? typography : nil
+            annotations: annotations,
+            customTypography: usePerDocumentTypography ? typography : nil,
+            progressFraction: progressFraction,
+            positionSummary: positionStatusLabel
         )
-        try? await stateStore.saveState(state)
+        do {
+            try await stateStore.saveState(state)
+        } catch {
+            if !hasReportedSaveError {
+                hasReportedSaveError = true
+                errorBannerMessage = "Unable to save reading state: \(error.localizedDescription)"
+            }
+        }
     }
 }

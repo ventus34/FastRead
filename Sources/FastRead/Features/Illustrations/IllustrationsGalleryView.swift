@@ -1,10 +1,11 @@
 @preconcurrency import AppKit
 import FastReadCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct IllustrationsGalleryView: View {
     let session: ReaderSession
-    let epub: EPUBDocumentEngine
+    let source: IllustrationSource
     @Bindable var browser: IllustrationBrowserState
     let onClose: () -> Void
 
@@ -18,6 +19,7 @@ struct IllustrationsGalleryView: View {
     @State private var exportStatus: String?
 
     private struct Preview {
+        let id: String
         let path: String
         let image: NSImage
 
@@ -26,10 +28,10 @@ struct IllustrationsGalleryView: View {
 
     private let columns = [GridItem(.adaptive(minimum: 146, maximum: 224), spacing: 14)]
 
-    private var previewPath: String? { browser.showsGrid ? nil : browser.current?.archivePath }
+    private var previewItemID: String? { browser.showsGrid ? nil : browser.current?.id }
 
     private func isLoadingPreview(_ item: IllustrationItem) -> Bool {
-        preview?.path != item.archivePath && failedPreviewPath != item.archivePath
+        preview?.id != item.id && failedPreviewPath != item.id
     }
 
     var body: some View {
@@ -62,9 +64,11 @@ struct IllustrationsGalleryView: View {
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
-        .task { await browser.load(from: epub) }
-        .task(id: previewPath) {
-            if let previewPath { await loadPreview(at: previewPath) }
+        .task { await browser.load(from: source) }
+        .task(id: previewItemID) {
+            if let item = browser.current, !browser.showsGrid {
+                await loadPreview(for: item)
+            }
         }
         .onChange(of: browser.items) { _, items in
             selectedIDs.formIntersection((items ?? []).map(\.id))
@@ -137,7 +141,7 @@ struct IllustrationsGalleryView: View {
         } description: {
             Text(browser.hidesSmallImages || browser.hidesDuplicates
                  ? "No images match the current filters."
-                 : "FastRead found no images to display in this EPUB.")
+                 : "FastRead found no embedded images to display in this document.")
         } actions: {
             if browser.hidesSmallImages || browser.hidesDuplicates {
                 Button("Show All Images") {
@@ -151,30 +155,36 @@ struct IllustrationsGalleryView: View {
     private func previewPane(_ item: IllustrationItem) -> some View {
         GeometryReader { geometry in
             Group {
-                if failedPreviewPath == item.archivePath {
+                if failedPreviewPath == item.id {
                     ContentUnavailableView("Unable to Display Image", systemImage: "photo.badge.exclamationmark")
-                } else if let preview, preview.path == item.archivePath {
-                    if showsActualSize {
-                        ScrollView([.horizontal, .vertical]) {
+                } else if let preview, preview.id == item.id {
+                    let imageView = Group {
+                        if showsActualSize {
+                            ScrollView([.horizontal, .vertical]) {
+                                Image(nsImage: preview.image)
+                                    .resizable()
+                                    .interpolation(.high)
+                                    .frame(width: preview.image.size.width / displayScale,
+                                           height: preview.image.size.height / displayScale)
+                                    .accessibilityLabel(item.filename)
+                                    .padding(16)
+                                    .frame(minWidth: geometry.size.width, minHeight: geometry.size.height)
+                            }
+                            .id(preview.id)
+                        } else {
                             Image(nsImage: preview.image)
                                 .resizable()
                                 .interpolation(.high)
-                                .frame(width: preview.image.size.width / displayScale,
-                                       height: preview.image.size.height / displayScale)
-                                .accessibilityLabel(preview.filename)
-                                .padding(16)
-                                .frame(minWidth: geometry.size.width, minHeight: geometry.size.height)
+                                .scaledToFit()
+                                .accessibilityLabel(item.filename)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .padding(20)
                         }
-                        .id(preview.path)
-                    } else {
-                        Image(nsImage: preview.image)
-                            .resizable()
-                            .interpolation(.high)
-                            .scaledToFit()
-                            .accessibilityLabel(preview.filename)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .padding(20)
                     }
+                    imageView
+                        .onDrag {
+                            dragProvider(for: item, fallbackImage: preview.image)
+                        }
                 } else {
                     ProgressView("Loading illustration…")
                 }
@@ -206,7 +216,7 @@ struct IllustrationsGalleryView: View {
                 Text("\(browser.index + 1) of \(count)")
                     .font(.callout.monospacedDigit())
                     .accessibilityIdentifier("illustration-position")
-                Text(item.chapterTitle)
+                Text("\(item.chapterTitle) · \(item.pixelWidth)×\(item.pixelHeight) px")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -240,11 +250,14 @@ struct IllustrationsGalleryView: View {
                                 browser.show(item)
                             }
                         } label: {
-                            IllustrationThumbnail(epub: epub, item: item, selected: selected)
+                            IllustrationThumbnail(source: source, item: item, selected: selected)
                         }
                         .buttonStyle(.plain)
                         .accessibilityAddTraits(selected ? .isSelected : [])
                         .id(item.id)
+                        .onDrag {
+                            dragProvider(for: item, fallbackImage: nil)
+                        }
                         .contextMenu {
                             Button("Open Illustration") { browser.show(item) }
                             Button("Read This Section") { openInBook(item) }
@@ -286,15 +299,68 @@ struct IllustrationsGalleryView: View {
         .background(.bar)
     }
 
-    private func loadPreview(at path: String) async {
-        guard preview?.path != path else { return }
+    private func dragProvider(for item: IllustrationItem, fallbackImage: NSImage?) -> NSItemProvider {
+        let provider = NSItemProvider()
+        let src = source
+        let title = session.metadata.title
+        let tempName = ExportNaming.illustrationFilename(
+            bookTitle: title,
+            oneBasedIndex: item.occurrenceIndex,
+            fileExtension: item.fileExtension.isEmpty ? "png" : item.fileExtension
+        )
+        provider.suggestedName = tempName
+        provider.registerFileRepresentation(
+            forTypeIdentifier: (UTType(filenameExtension: item.fileExtension) ?? .image).identifier,
+            fileOptions: [],
+            visibility: .all
+        ) { completion in
+            Task {
+                do {
+                    let raw = try await Self.readRawData(from: src, item: item)
+                    let tempURL = URL(fileURLWithPath: NSTemporaryDirectory())
+                        .appendingPathComponent("fastread-drag-\(UUID().uuidString)-\(tempName)")
+                    try raw.write(to: tempURL, options: .atomic)
+                    completion(tempURL, false, nil)
+                } catch {
+                    completion(nil, false, error)
+                }
+            }
+            return nil
+        }
+        if let fallbackImage {
+            provider.registerObject(fallbackImage, visibility: .all)
+        }
+        return provider
+    }
+
+    private static func readRawData(from source: IllustrationSource, item: IllustrationItem) async throws -> Data {
+        switch source {
+        case .epub(let epub):
+            return try await epub.rawAssetData(at: item.archivePath)
+        case .pdf(let pdf):
+            return try await pdf.rawIllustrationData(id: item.id)
+        }
+    }
+
+    private func loadPreview(for item: IllustrationItem) async {
+        guard preview?.id != item.id else { return }
         failedPreviewPath = nil
         do {
-            let image = try await epub.decodedIllustration(at: path)
-            guard !Task.isCancelled, previewPath == path else { return }
-            preview = Preview(path: path, image: NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height)))
+            let image: CGImage
+            switch source {
+            case .epub(let epub):
+                image = try await epub.decodedIllustration(at: item.archivePath)
+            case .pdf(let pdf):
+                image = try await pdf.decodedIllustration(id: item.id)
+            }
+            guard !Task.isCancelled, previewItemID == item.id else { return }
+            preview = Preview(
+                id: item.id,
+                path: item.filename,
+                image: NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+            )
         } catch {
-            if !Task.isCancelled, previewPath == path { failedPreviewPath = path }
+            if !Task.isCancelled, previewItemID == item.id { failedPreviewPath = item.id }
         }
     }
 
@@ -317,12 +383,16 @@ struct IllustrationsGalleryView: View {
             fileExtension: item.fileExtension
         )
         guard panel.runModal() == .OK, let destination = panel.url else { return }
-        Task {
+        let src = source
+        let sourceURL = session.sourceURL
+        Task.detached(priority: .userInitiated) {
             do {
-                let raw = try await epub.rawAssetData(at: item.archivePath)
-                try ExportService.exportOriginalBytes(raw, to: destination, sourceDocumentURL: session.sourceURL)
+                let raw = try await Self.readRawData(from: src, item: item)
+                try ExportService.exportOriginalBytes(raw, to: destination, sourceDocumentURL: sourceURL)
             } catch {
-                session.errorBannerMessage = error.localizedDescription
+                await MainActor.run {
+                    session.errorBannerMessage = error.localizedDescription
+                }
             }
         }
     }
@@ -340,6 +410,7 @@ struct IllustrationsGalleryView: View {
 
         let bookTitle = session.metadata.title
         let sourceURL = session.sourceURL
+        let src = source
         isExporting = true
         exportStatus = "Exporting illustrations…"
         Task {
@@ -356,7 +427,7 @@ struct IllustrationsGalleryView: View {
                     },
                     itemHandler: { index, directory in
                         let item = chosen[index]
-                        let raw = try await epub.rawAssetData(at: item.archivePath)
+                        let raw = try await Self.readRawData(from: src, item: item)
                         let name = ExportNaming.illustrationFilename(
                             bookTitle: bookTitle,
                             oneBasedIndex: item.occurrenceIndex,
@@ -376,7 +447,7 @@ struct IllustrationsGalleryView: View {
 }
 
 private struct IllustrationThumbnail: View {
-    let epub: EPUBDocumentEngine
+    let source: IllustrationSource
     let item: IllustrationItem
     let selected: Bool
 
@@ -416,10 +487,16 @@ private struct IllustrationThumbnail: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(item.filename)
         .accessibilityHint(item.chapterTitle)
-        .task(id: item.archivePath, priority: .utility) {
+        .task(id: item.id, priority: .utility) {
             guard image == nil, !failed else { return }
             do {
-                let pixels = try await epub.illustrationThumbnail(at: item.archivePath, maxPixelSize: 420)
+                let pixels: CGImage
+                switch source {
+                case .epub(let epub):
+                    pixels = try await epub.illustrationThumbnail(at: item.archivePath, maxPixelSize: 420)
+                case .pdf(let pdf):
+                    pixels = try await pdf.illustrationThumbnail(id: item.id, maxPixelSize: 420)
+                }
                 guard !Task.isCancelled else { return }
                 image = NSImage(cgImage: pixels, size: NSSize(width: pixels.width, height: pixels.height))
             } catch {
