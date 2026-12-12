@@ -60,11 +60,12 @@ struct ExportSheetView: View {
     @State private var previewImage: NSImage?
     @State private var outputSizeText: String = "—"
     @State private var statusMessage: String?
-    @State private var isExporting = false
     @State private var isCancelling = false
     @State private var exportProgress: Double = 0
     @State private var previewTask: Task<Void, Never>?
     @State private var exportTask: Task<Void, Never>?
+
+    private var isExporting: Bool { exportTask != nil }
 
     private struct ExportSettings: Sendable {
         let operation: ExportOperation
@@ -722,38 +723,23 @@ struct ExportSheetView: View {
                     )
                 }
 
-                guard panel.runModal() == .OK, let destination = panel.url else { return }
-                isExporting = true
-                isCancelling = false
-                statusMessage = "Exporting…"
-
-                exportTask = Task {
-                    defer {
-                        isExporting = false
-                        isCancelling = false
-                        exportTask = nil
+                guard !isExporting, panel.runModal() == .OK, let destination = panel.url else { return }
+                startExport(message: "Exporting…", cancellationMessage: "Export cancelled.") {
+                    if let originalData {
+                        try await Task.detached(priority: .userInitiated) {
+                            try ExportService.exportOriginalBytes(originalData, to: destination, sourceDocumentURL: sourceURL)
+                        }.value
+                    } else {
+                        let image = try await renderExport(settings)
+                        try await Task.detached(priority: .userInitiated) {
+                            try ExportService.exportRenderedImage(
+                                image, format: settings.outputFormat, jpegQuality: settings.jpegQuality,
+                                to: destination, sourceDocumentURL: sourceURL
+                            )
+                        }.value
                     }
-                    do {
-                        if let originalData {
-                            try await Task.detached(priority: .userInitiated) {
-                                try ExportService.exportOriginalBytes(originalData, to: destination, sourceDocumentURL: sourceURL)
-                            }.value
-                        } else {
-                            let image = try await renderExport(settings)
-                            try await Task.detached(priority: .userInitiated) {
-                                try ExportService.exportRenderedImage(
-                                    image, format: settings.outputFormat, jpegQuality: settings.jpegQuality,
-                                    to: destination, sourceDocumentURL: sourceURL
-                                )
-                            }.value
-                        }
-                        persistExportPreferences(settings, directoryURL: destination.deletingLastPathComponent())
-                        statusMessage = "Saved to \(destination.lastPathComponent)."
-                    } catch is CancellationError {
-                        statusMessage = "Export cancelled."
-                    } catch {
-                        statusMessage = error.localizedDescription
-                    }
+                    persistExportPreferences(settings, directoryURL: destination.deletingLastPathComponent())
+                    return "Saved to \(destination.lastPathComponent)."
                 }
             } catch {
                 statusMessage = error.localizedDescription
@@ -775,6 +761,11 @@ struct ExportSheetView: View {
         let bookTitle = session.metadata.title
         let sourceURL = session.sourceURL
         let activeSession = session
+        let renderPage: @Sendable (Int) async throws -> CGImage = { pageIndex in
+            try await activeSession.renderExportImage(
+                forPage: pageIndex, pdfDPI: settings.pdfDPI, backgroundColor: settings.backgroundColor
+            )
+        }
 
         switch batchTarget {
         case .imagesFolder:
@@ -786,61 +777,38 @@ struct ExportSheetView: View {
             panel.prompt = "Export Selected Here"
             guard panel.runModal() == .OK, let dirURL = panel.url else { return }
 
-            isExporting = true
-            isCancelling = false
-            exportProgress = 0
-            statusMessage = "Exporting \(indices.count) pages…"
-
-            exportTask = Task {
-                defer {
-                    isExporting = false
-                    isCancelling = false
-                    exportTask = nil
-                }
-                do {
-                    _ = try await ExportService.batchExport(
-                        itemCount: indices.count,
-                        destinationDirectory: dirURL,
-                        sourceDocumentURL: sourceURL,
-                        progress: { done, total in
-                            Task { @MainActor in
-                                exportProgress = Double(done) / Double(max(1, total))
-                                statusMessage = "Exported \(done) of \(total)…"
-                            }
-                        },
-                        itemHandler: { i, folder in
-                            let pageIdx = indices[i]
-                            if settings.operation == .original, let payload = try await activeSession.originalExportPayload(forPage: pageIdx) {
-                                try Task.checkCancellation()
-                                let name = ExportNaming.singlePageFilename(
-                                    bookTitle: bookTitle, oneBasedPage: pageIdx + 1, fileExtension: payload.fileExtension
-                                )
-                                return try ExportService.exportNewFile(
-                                    payload.data, named: name, in: folder, sourceDocumentURL: sourceURL
-                                )
-                            } else {
-                                let effectiveFormat = settings.outputFormat
-                                let cg = try await activeSession.renderExportImage(
-                                    forPage: pageIdx, pdfDPI: settings.pdfDPI, backgroundColor: settings.backgroundColor
-                                )
-                                try Task.checkCancellation()
-                                let name = ExportNaming.singlePageFilename(
-                                    bookTitle: bookTitle, oneBasedPage: pageIdx + 1, fileExtension: effectiveFormat.fileExtension
-                                )
-                                let encoded = try ExportService.encodeImage(cg, format: effectiveFormat, jpegQuality: settings.jpegQuality)
-                                return try ExportService.exportNewFile(
-                                    encoded, named: name, in: folder, sourceDocumentURL: sourceURL
-                                )
-                            }
+            startExport(message: "Exporting \(indices.count) pages…", cancellationMessage: "Batch export cancelled.") {
+                _ = try await ExportService.batchExport(
+                    itemCount: indices.count,
+                    destinationDirectory: dirURL,
+                    sourceDocumentURL: sourceURL,
+                    progress: progressReporter("Exported"),
+                    itemHandler: { i, folder in
+                        let pageIndex = indices[i]
+                        let data: Data
+                        let fileExtension: String
+                        if settings.operation == .original,
+                           let payload = try await activeSession.originalExportPayload(forPage: pageIndex) {
+                            try Task.checkCancellation()
+                            (data, fileExtension) = payload
+                        } else {
+                            let image = try await renderPage(pageIndex)
+                            try Task.checkCancellation()
+                            data = try ExportService.encodeImage(
+                                image, format: settings.outputFormat, jpegQuality: settings.jpegQuality
+                            )
+                            fileExtension = settings.outputFormat.fileExtension
                         }
-                    )
-                    persistExportPreferences(settings, directoryURL: dirURL)
-                    statusMessage = "Exported \(indices.count) files."
-                } catch is CancellationError {
-                    statusMessage = "Batch export cancelled."
-                } catch {
-                    statusMessage = error.localizedDescription
-                }
+                        let filename = ExportNaming.singlePageFilename(
+                            bookTitle: bookTitle, oneBasedPage: pageIndex + 1, fileExtension: fileExtension
+                        )
+                        return try ExportService.exportNewFile(
+                            data, named: filename, in: folder, sourceDocumentURL: sourceURL
+                        )
+                    }
+                )
+                persistExportPreferences(settings, directoryURL: dirURL)
+                return "Exported \(indices.count) files."
             }
 
         case .pdf:
@@ -850,42 +818,20 @@ struct ExportSheetView: View {
             panel.nameFieldStringValue = "\(ExportNaming.sanitizeBookTitle(bookTitle))_subset.pdf"
             guard panel.runModal() == .OK, let dest = panel.url else { return }
 
-            isExporting = true
-            isCancelling = false
-            exportProgress = 0
-            statusMessage = "Creating PDF subset (\(indices.count) pages)…"
-
-            exportTask = Task {
-                defer {
-                    isExporting = false
-                    isCancelling = false
-                    exportTask = nil
-                }
-                do {
-                    try await DocumentSubsetExporter.exportSubsetPDF(
-                        pageIndices: indices,
-                        engine: activeSession.engine,
-                        sourceURL: sourceURL,
-                        destinationURL: dest,
-                        renderPage: { pageIdx in
-                            try await activeSession.renderExportImage(
-                                forPage: pageIdx, pdfDPI: settings.pdfDPI, backgroundColor: settings.backgroundColor
-                            )
-                        },
-                        progress: { done, total in
-                            Task { @MainActor in
-                                exportProgress = Double(done) / Double(max(1, total))
-                                statusMessage = "Processed \(done) of \(total)…"
-                            }
-                        }
-                    )
-                    persistExportPreferences(settings, directoryURL: dest.deletingLastPathComponent())
-                    statusMessage = "Saved subset PDF to \(dest.lastPathComponent)."
-                } catch is CancellationError {
-                    statusMessage = "PDF subset export cancelled."
-                } catch {
-                    statusMessage = error.localizedDescription
-                }
+            startExport(
+                message: "Creating PDF subset (\(indices.count) pages)…",
+                cancellationMessage: "PDF subset export cancelled."
+            ) {
+                try await DocumentSubsetExporter.exportSubsetPDF(
+                    pageIndices: indices,
+                    engine: activeSession.engine,
+                    sourceURL: sourceURL,
+                    destinationURL: dest,
+                    renderPage: renderPage,
+                    progress: progressReporter("Processed")
+                )
+                persistExportPreferences(settings, directoryURL: dest.deletingLastPathComponent())
+                return "Saved subset PDF to \(dest.lastPathComponent)."
             }
 
         case .cbz:
@@ -895,47 +841,57 @@ struct ExportSheetView: View {
             panel.nameFieldStringValue = "\(ExportNaming.sanitizeBookTitle(bookTitle))_subset.cbz"
             guard panel.runModal() == .OK, let dest = panel.url else { return }
 
-            isExporting = true
-            isCancelling = false
-            exportProgress = 0
-            statusMessage = "Creating CBZ subset (\(indices.count) pages)…"
+            startExport(
+                message: "Creating CBZ subset (\(indices.count) pages)…",
+                cancellationMessage: "CBZ subset export cancelled."
+            ) {
+                try await DocumentSubsetExporter.exportSubsetCBZ(
+                    pageIndices: indices,
+                    sourceURL: sourceURL,
+                    destinationURL: dest,
+                    format: settings.outputFormat,
+                    jpegQuality: settings.jpegQuality,
+                    preferOriginal: settings.operation == .original,
+                    originalPayload: { try await activeSession.originalExportPayload(forPage: $0) },
+                    renderPage: renderPage,
+                    progress: progressReporter("Packed")
+                )
+                persistExportPreferences(settings, directoryURL: dest.deletingLastPathComponent())
+                return "Saved subset CBZ to \(dest.lastPathComponent)."
+            }
+        }
+    }
 
-            exportTask = Task {
-                defer {
-                    isExporting = false
-                    isCancelling = false
-                    exportTask = nil
-                }
-                do {
-                    try await DocumentSubsetExporter.exportSubsetCBZ(
-                        pageIndices: indices,
-                        sourceURL: sourceURL,
-                        destinationURL: dest,
-                        format: settings.outputFormat,
-                        jpegQuality: settings.jpegQuality,
-                        preferOriginal: settings.operation == .original,
-                        originalPayload: { pageIdx in
-                            try await activeSession.originalExportPayload(forPage: pageIdx)
-                        },
-                        renderPage: { pageIdx in
-                            try await activeSession.renderExportImage(
-                                forPage: pageIdx, pdfDPI: settings.pdfDPI, backgroundColor: settings.backgroundColor
-                            )
-                        },
-                        progress: { done, total in
-                            Task { @MainActor in
-                                exportProgress = Double(done) / Double(max(1, total))
-                                statusMessage = "Packed \(done) of \(total)…"
-                            }
-                        }
-                    )
-                    persistExportPreferences(settings, directoryURL: dest.deletingLastPathComponent())
-                    statusMessage = "Saved subset CBZ to \(dest.lastPathComponent)."
-                } catch is CancellationError {
-                    statusMessage = "CBZ subset export cancelled."
-                } catch {
-                    statusMessage = error.localizedDescription
-                }
+    private func startExport(
+        message: String,
+        cancellationMessage: String,
+        work: @escaping @MainActor () async throws -> String
+    ) {
+        guard !isExporting else { return }
+        isCancelling = false
+        exportProgress = 0
+        statusMessage = message
+        exportTask = Task {
+            defer {
+                isCancelling = false
+                exportTask = nil
+            }
+            do {
+                statusMessage = try await work()
+            } catch is CancellationError {
+                statusMessage = cancellationMessage
+            } catch {
+                statusMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func progressReporter(_ verb: String) -> @Sendable (Int, Int) -> Void {
+        { done, total in
+            Task { @MainActor in
+                guard isExporting, !isCancelling else { return }
+                exportProgress = Double(done) / Double(max(1, total))
+                statusMessage = "\(verb) \(done) of \(total)…"
             }
         }
     }

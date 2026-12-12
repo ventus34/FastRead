@@ -253,6 +253,21 @@ struct EPUBEngineTests {
         session.updateEPUBPosition(spineIndex: session.activePageIndex, requestID: session.navigationRequestID,
                                    progression: 0, textOffset: 0, pageLabel: "Page 1/1", atEnd: true)
         #expect(session.positionStatusLabel == "Page 1/1 · 100%")
+
+        // Progress jumps use the same section navigation even when staying in the last section.
+        let navAtEnd = session.navigationRequestID
+        session.jumpToProgress(0.75)
+        #expect(session.currentEPUBSpineIndex == 1)
+        #expect(session.currentPageIndex == 1)
+        #expect(session.currentEPUBProgression == 0.5)
+        #expect(session.currentEPUBTextOffset == nil)
+        #expect(session.currentEPUBPageLabel.isEmpty)
+        #expect(!session.currentEPUBAtEnd)
+        #expect(session.navigationRequestID == navAtEnd + 1)
+
+        session.jumpToProgress(1)
+        #expect(session.currentEPUBSpineIndex == 1)
+        #expect(session.currentEPUBProgression == 1)
     }
 
     @Test("An EPUB anchor is consumed by its navigation, and the reading position survives reopening")

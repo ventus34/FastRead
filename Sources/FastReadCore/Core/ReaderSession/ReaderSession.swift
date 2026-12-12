@@ -421,59 +421,46 @@ public final class ReaderSession {
 
     public func nextPage() {
         if metadata.format == .epubReflowable {
-            if epubWebStepHandler?(1) == true {
-                return
-            }
-            nextChapter()
+            if epubWebStepHandler?(1) != true { nextChapter() }
             return
         }
-        guard !spreads.isEmpty else { return }
-        if currentSpreadIndex + 1 < spreads.count {
-            currentSpreadIndex += 1
-            syncPageIndexFromSpread()
-            requestNavigation()
-            triggerPrefetch()
-            scheduleSave()
-        }
+        guard !spreads.isEmpty, currentSpreadIndex + 1 < spreads.count else { return }
+        moveToSpread(currentSpreadIndex + 1)
     }
 
     public func previousPage() {
         if metadata.format == .epubReflowable {
-            if epubWebStepHandler?(-1) == true {
-                return
-            }
-            previousChapter(goToEnd: true)
+            if epubWebStepHandler?(-1) != true { previousChapter(goToEnd: true) }
             return
         }
-        guard !spreads.isEmpty else { return }
-        if currentSpreadIndex > 0 {
-            currentSpreadIndex -= 1
-            syncPageIndexFromSpread()
-            requestNavigation()
-            triggerPrefetch()
-            scheduleSave()
-        }
+        guard !spreads.isEmpty, currentSpreadIndex > 0 else { return }
+        moveToSpread(currentSpreadIndex - 1)
+    }
+
+    private func moveToSpread(_ index: Int) {
+        currentSpreadIndex = index
+        syncPageIndexFromSpread()
+        requestNavigation()
+        triggerPrefetch()
+        scheduleSave()
     }
 
     public func nextChapter() {
         guard currentEPUBSpineIndex + 1 < totalPages else { return }
-        currentEPUBSpineIndex += 1
-        currentPageIndex = currentEPUBSpineIndex
-        currentEPUBAnchor = nil
-        currentEPUBTextOffset = nil
-        currentEPUBProgression = 0
-        currentEPUBPageLabel = ""
-        requestNavigation()
-        scheduleSave()
+        moveToEPUBSection(currentEPUBSpineIndex + 1)
     }
 
     public func previousChapter(goToEnd: Bool = false) {
         guard currentEPUBSpineIndex > 0 else { return }
-        currentEPUBSpineIndex -= 1
-        currentPageIndex = currentEPUBSpineIndex
+        moveToEPUBSection(currentEPUBSpineIndex - 1, progression: goToEnd ? 1 : 0)
+    }
+
+    private func moveToEPUBSection(_ index: Int, progression: Double = 0) {
+        currentEPUBSpineIndex = index
+        currentPageIndex = index
         currentEPUBAnchor = nil
         currentEPUBTextOffset = nil
-        currentEPUBProgression = goToEnd ? 1.0 : 0.0
+        currentEPUBProgression = progression
         currentEPUBPageLabel = ""
         requestNavigation()
         scheduleSave()
@@ -504,19 +491,12 @@ public final class ReaderSession {
 
     /// Updates page/spread position from passive Continuous Scroll without bumping `navigationRequestID`.
     public func updateVisiblePageFromScroll(_ pageIndex: Int) {
-        let clamped = max(0, min(max(0, totalPages - 1), pageIndex))
+        let clamped = clampedPageIndex(pageIndex)
         guard clamped != currentPageIndex else { return }
-        currentPageIndex = clamped
-        currentSpreadIndex = SpreadPlanner.spreadIndex(containingPage: clamped, in: spreads)
-        switch metadata.format {
-        case .epubFixed:
-            currentEPUBSpineIndex = clamped
-            currentEPUBAnchor = nil
-        case .pdf:
+        setPagePosition(clamped)
+        if metadata.format == .pdf {
             currentPDFVerticalFraction = nil
             presentedSearchResult = nil
-        default:
-            break
         }
         triggerPrefetch()
         scheduleSave()
@@ -533,27 +513,15 @@ public final class ReaderSession {
     }
 
     public func jumpToPage(_ pageIndex: Int, recordHistory: Bool = true) {
-        let clamped = max(0, min(max(0, totalPages - 1), pageIndex))
+        let clamped = clampedPageIndex(pageIndex)
         if recordHistory && abs(clamped - activePageIndex) > 1 {
             pushBackHistory(currentLocator())
         }
         if metadata.format == .epubReflowable {
-            currentEPUBSpineIndex = clamped
-            currentPageIndex = clamped
-            currentEPUBAnchor = nil
-            currentEPUBTextOffset = nil
-            currentEPUBProgression = 0
-            currentEPUBPageLabel = ""
-            requestNavigation()
-            scheduleSave()
+            moveToEPUBSection(clamped)
             return
         }
-        currentPageIndex = clamped
-        currentSpreadIndex = SpreadPlanner.spreadIndex(containingPage: clamped, in: spreads)
-        if metadata.format == .epubFixed {
-            currentEPUBSpineIndex = clamped
-            currentEPUBAnchor = nil
-        }
+        setPagePosition(clamped)
         requestNavigation()
         triggerPrefetch()
         scheduleSave()
@@ -570,14 +538,7 @@ public final class ReaderSession {
         if metadata.format == .epubReflowable {
             let exact = clamped * Double(totalPages)
             let spine = min(totalPages - 1, Int(exact))
-            currentEPUBSpineIndex = spine
-            currentPageIndex = spine
-            currentEPUBAnchor = nil
-            currentEPUBTextOffset = nil
-            currentEPUBProgression = exact - Double(spine)
-            currentEPUBPageLabel = ""
-            requestNavigation()
-            scheduleSave()
+            moveToEPUBSection(spine, progression: exact - Double(spine))
             return
         }
         let targetPage = Int((clamped * Double(max(0, totalPages - 1))).rounded())
@@ -1058,6 +1019,19 @@ public final class ReaderSession {
 
     // MARK: - Internal Helpers
 
+    private func clampedPageIndex(_ index: Int) -> Int {
+        min(max(0, index), max(0, totalPages - 1))
+    }
+
+    private func setPagePosition(_ index: Int) {
+        currentPageIndex = index
+        currentSpreadIndex = SpreadPlanner.spreadIndex(containingPage: index, in: spreads)
+        if metadata.format == .epubFixed {
+            currentEPUBSpineIndex = index
+            currentEPUBAnchor = nil
+        }
+    }
+
     private func requestNavigation() {
         presentedSearchResult = nil
         presentedFootnote = nil
@@ -1094,27 +1068,18 @@ public final class ReaderSession {
         let dir = direction
         let count = totalPages
         let pdfDPI = preferredPDFRenderDPI
+        let prefetch: @Sendable (Int) async -> Void
         switch engine {
         case .image(let img):
-            Task {
-                await prefetchCoordinator.schedulePrefetch(around: center, pageCount: count, direction: dir) { idx in
-                    await img.prefetchImageIfNeeded(at: idx)
-                }
-            }
+            prefetch = { await img.prefetchImageIfNeeded(at: $0) }
         case .pdf(let pdf):
-            Task {
-                await prefetchCoordinator.schedulePrefetch(around: center, pageCount: count, direction: dir) { idx in
-                    _ = try? await pdf.renderPage(at: idx, dpi: pdfDPI)
-                }
-            }
+            prefetch = { _ = try? await pdf.renderPage(at: $0, dpi: pdfDPI) }
         case .epub(let epub):
-            if metadata.format == .epubFixed && epub.allFixedPagesArePureImages {
-                Task {
-                    await prefetchCoordinator.schedulePrefetch(around: center, pageCount: count, direction: dir) { idx in
-                        await epub.prefetchFixedImageIfNeeded(atSpineIndex: idx)
-                    }
-                }
-            }
+            guard metadata.format == .epubFixed, epub.allFixedPagesArePureImages else { return }
+            prefetch = { await epub.prefetchFixedImageIfNeeded(atSpineIndex: $0) }
+        }
+        Task {
+            await prefetchCoordinator.schedulePrefetch(around: center, pageCount: count, direction: dir, loader: prefetch)
         }
     }
 
