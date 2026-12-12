@@ -435,17 +435,14 @@ struct ReaderWindowView: View {
             }
         }
 
-        ToolbarItemGroup(placement: .principal) {
-            if isBrowsingIllustrations {
+        if isBrowsingIllustrations {
+            ToolbarItem(placement: .principal) {
                 Text("Illustrations")
                     .font(.callout.weight(.medium))
-            } else {
-                bookToolbarControls
             }
-        }
-
-        ToolbarItemGroup(placement: .primaryAction) {
-            if !isBrowsingIllustrations {
+        } else {
+            bookToolbarControls
+            ToolbarItem(placement: .primaryAction) {
                 Button {
                     session.toggleBookmark()
                     restoreReaderFocus()
@@ -453,14 +450,18 @@ struct ReaderWindowView: View {
                     Label("Bookmark", systemImage: session.isCurrentLocationBookmarked ? "bookmark.fill" : "bookmark")
                 }
                 .help("Toggle Bookmark (⌘B)")
+            }
 
+            ToolbarItem(placement: .primaryAction) {
                 Button {
                     showInspectorSheet = true
                 } label: {
                     Label("Info", systemImage: "info.circle")
                 }
                 .help("Document Info (⌘I)")
+            }
 
+            ToolbarItem(placement: .primaryAction) {
                 Button {
                     openDefaultExport()
                 } label: {
@@ -471,118 +472,145 @@ struct ReaderWindowView: View {
         }
     }
 
-    @ViewBuilder
-    private var bookToolbarControls: some View {
+    @ToolbarContentBuilder
+    private var bookToolbarControls: some ToolbarContent {
         if session.capabilities.supportsDoublePage || session.capabilities.supportsContinuous || session.capabilities.supportsWebtoon {
-            Picker("Layout", selection: Binding(
+            ToolbarItem(placement: .primaryAction) {
+                layoutMenu
+            }
+        }
+
+        if session.capabilities.supportsTypography {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    showTypographyPopover.toggle()
+                } label: {
+                    Label("Typography & Theme", systemImage: "textformat")
+                }
+                .help("Typography & Theme")
+                .popover(isPresented: $showTypographyPopover, arrowEdge: .bottom) {
+                    TypographyPopoverView(session: session)
+                }
+            }
+        }
+
+        if session.capabilities.supportsImageFilters {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    showFilterPopover.toggle()
+                } label: {
+                    Label("Filters", systemImage: session.imageFilter.isIdentity ? "camera.filters" : "wand.and.stars")
+                }
+                .help("Image & Page Filters")
+                .popover(isPresented: $showFilterPopover, arrowEdge: .bottom) {
+                    ImageFilterPopoverView(session: session)
+                }
+            }
+        }
+
+        if session.capabilities.supportsZoom {
+            ToolbarItem(placement: .primaryAction) {
+                zoomMenu
+            }
+        }
+
+        if session.capabilities.supportsReadingDirection {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    session.toggleReadingDirection()
+                    restoreReaderFocus()
+                } label: {
+                    Label(session.direction.displayName, systemImage: session.direction == .rightToLeft ? "arrow.left.to.line" : "arrow.right.to.line")
+                }
+                .help("Reading Direction: \(session.direction.displayName) (R)")
+            }
+        }
+
+        if session.capabilities.supportsSpreadShift && session.layout == .doublePage {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    session.togglePairingShift()
+                    restoreReaderFocus()
+                } label: {
+                    Label("Shift", systemImage: "rectangle.split.2x1")
+                }
+                .help("Shift Page Pairing (S)")
+            }
+        }
+
+        if session.illustrationSource != nil {
+            ToolbarItem(placement: .primaryAction) {
+                Button(action: toggleIllustrations) {
+                    Label("Illustrations", systemImage: "photo.on.rectangle.angled")
+                }
+                .help("Browse Illustrations (⌘⇧I)")
+            }
+        }
+    }
+
+    private var layoutMenu: some View {
+        Menu {
+            Picker("Reading Layout", selection: Binding(
                 get: { session.layout },
-                set: { newVal in
-                    session.layout = newVal
+                set: { layout in
+                    session.layout = layout
                     restoreReaderFocus()
                 }
             )) {
-                Text("Single").tag(ReadingLayout.singlePage)
+                Text("Single Page").tag(ReadingLayout.singlePage)
                 if session.capabilities.supportsDoublePage {
-                    Text("Double").tag(ReadingLayout.doublePage)
+                    Text("Double Page").tag(ReadingLayout.doublePage)
                 }
                 if session.capabilities.supportsContinuous {
-                    Text("Scroll").tag(ReadingLayout.continuous)
+                    Text("Continuous Scroll").tag(ReadingLayout.continuous)
                 }
                 if session.capabilities.supportsWebtoon {
                     Text("Webtoon").tag(ReadingLayout.webtoon)
                 }
             }
-            .pickerStyle(.segmented)
-            .frame(width: layoutPickerWidth)
-            .help(session.layout.isContinuousScroll ? "Scroll with ↑ and ↓" : "Reading Layout (1 / 2 / 3 / 4)")
-        }
-
-        if session.capabilities.supportsTypography {
-            Button {
-                showTypographyPopover.toggle()
-            } label: {
-                Text("Aa")
-                    .font(.system(size: 13, weight: .semibold))
-            }
-            .accessibilityLabel("Typography & Theme")
-            .help("Typography & Theme")
-            .popover(isPresented: $showTypographyPopover, arrowEdge: .bottom) {
-                TypographyPopoverView(session: session)
-            }
-        }
-
-        if session.capabilities.supportsImageFilters {
-            Button {
-                showFilterPopover.toggle()
-            } label: {
-                Label("Filters", systemImage: session.imageFilter.isIdentity ? "camera.filters" : "wand.and.stars")
-            }
-            .help("Image & Page Filters")
-            .popover(isPresented: $showFilterPopover, arrowEdge: .bottom) {
-                ImageFilterPopoverView(session: session)
-            }
-        }
-
-        if session.capabilities.supportsZoom {
-            Menu {
-                Button("Fit Page (0)") { session.zoomMode = .fitPage }
-                Button("Fit Width (W)") { session.zoomMode = .fitWidth }
-                Button("Fit Height (H)") { session.zoomMode = .fitHeight }
-                Button("Original Size (100%)") { session.zoomMode = .originalSize }
+            .pickerStyle(.inline)
+            if session.supportsSplitSpreads {
                 Divider()
-                Button("Zoom In (⌘+)") { session.zoomIn() }
-                Button("Zoom Out (⌘-)") { session.zoomOut() }
-                if session.capabilities.supportsMarginCrop {
-                    Divider()
-                    Toggle("Crop White Margins (Preview)", isOn: $session.cropWhiteMargins)
-                    if session.cropWhiteMargins {
-                        Toggle("Lock Uniform Margin Crop", isOn: $session.uniformMarginCrop)
-                    }
-                }
-            } label: {
-                Label(session.zoomMode.displayName, systemImage: "magnifyingglass")
+                Toggle("Auto-Join Split Spreads", isOn: $session.autoJoinSpreads)
+                    .disabled(session.layout.isContinuousScroll)
+                Toggle("Standalone Cover Page", isOn: $session.coverIsStandalone)
+                    .disabled(session.layout.isContinuousScroll)
             }
+        } label: {
+            Label("Reading Layout", systemImage: layoutSymbol)
         }
+        .help("Reading Layout: \(session.layout.displayName) (1 / 2 / 3 / 4)")
+        .accessibilityValue(session.layout.displayName)
+    }
 
-        if session.capabilities.supportsReadingDirection {
-            Button {
-                session.toggleReadingDirection()
-                restoreReaderFocus()
-            } label: {
-                Label(session.direction.displayName, systemImage: session.direction == .rightToLeft ? "arrow.left.to.line" : "arrow.right.to.line")
-            }
-            .help("Reading Direction: \(session.direction.displayName) (R)")
-        }
-
-        if session.capabilities.supportsSpreadShift && session.layout == .doublePage {
-            Button {
-                session.togglePairingShift()
-                restoreReaderFocus()
-            } label: {
-                Label("Shift", systemImage: "rectangle.split.2x1")
-            }
-            .help("Shift Page Pairing (S)")
-        }
-
-        if session.illustrationSource != nil {
-            Button(action: toggleIllustrations) {
-                HStack(spacing: 5) {
-                    Image(systemName: "photo.on.rectangle.angled")
-                    Text("Illustrations")
-                }
-                .fixedSize()
-            }
-            .accessibilityLabel("Illustrations")
-            .help("Browse Illustrations (⌘⇧I)")
+    private var layoutSymbol: String {
+        switch session.layout {
+        case .singlePage: "doc"
+        case .doublePage: "book"
+        case .continuous: "arrow.up.and.down"
+        case .webtoon: "rectangle.portrait.split.2x1"
         }
     }
 
-    private var layoutPickerWidth: CGFloat {
-        var count = 1
-        if session.capabilities.supportsDoublePage { count += 1 }
-        if session.capabilities.supportsContinuous { count += 1 }
-        if session.capabilities.supportsWebtoon { count += 1 }
-        return CGFloat(max(130, count * 62))
+    private var zoomMenu: some View {
+        Menu {
+            Button("Fit Page (0)") { session.zoomMode = .fitPage }
+            Button("Fit Width (W)") { session.zoomMode = .fitWidth }
+            Button("Fit Height (H)") { session.zoomMode = .fitHeight }
+            Button("Original Size (100%)") { session.zoomMode = .originalSize }
+            Divider()
+            Button("Zoom In (⌘+)") { session.zoomIn() }
+            Button("Zoom Out (⌘-)") { session.zoomOut() }
+            if session.capabilities.supportsMarginCrop {
+                Divider()
+                Toggle("Crop White Margins (Preview)", isOn: $session.cropWhiteMargins)
+                if session.cropWhiteMargins {
+                    Toggle("Lock Uniform Margin Crop", isOn: $session.uniformMarginCrop)
+                }
+            }
+        } label: {
+            Label(session.zoomMode.displayName, systemImage: "magnifyingglass")
+        }
     }
 
     private var bottomNavigationBar: some View {
@@ -803,14 +831,16 @@ struct ReaderWindowView: View {
         Task {
             do {
                 let image: CGImage
-                if session.layout == .doublePage,
-                   let spread = session.currentSpread,
+                if let spread = session.currentSpread,
                    case .pair = spread {
                     let visual = spread.visualIndices(direction: session.direction)
+                    let options = SpreadCompositionOptions(
+                        scalingMode: session.isJoinedSpread(spread) ? .matchMaxHeight : .preserveSourceResolution
+                    )
                     let leftCG = try await session.renderExportImage(forPage: visual[0], pdfDPI: 300)
                     let rightCG = try await session.renderExportImage(forPage: visual[1], pdfDPI: 300)
                     image = try await Task.detached(priority: .userInitiated) {
-                        try SpreadCompositor.composite(left: leftCG, right: rightCG, options: SpreadCompositionOptions())
+                        try SpreadCompositor.composite(left: leftCG, right: rightCG, options: options)
                     }.value
                 } else {
                     image = try await session.renderExportImage(forPage: session.activePageIndex, pdfDPI: 300)
@@ -885,7 +915,7 @@ struct ReaderWindowView: View {
     }
 
     private func openDefaultExport() {
-        if session.layout == .doublePage, let spread = session.currentSpread, case .pair(let a, let b) = spread {
+        if let spread = session.currentSpread, case .pair(let a, let b) = spread {
             let visual = spread.visualIndices(direction: session.direction)
             exportSheetConfig = ExportSheetLaunchConfig(
                 initialMode: .spread,

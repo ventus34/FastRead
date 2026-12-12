@@ -74,7 +74,18 @@ public final class ReaderSession {
     public let toc: [TOCItem]
 
     public var direction: ReadingDirection {
-        didSet { scheduleSave() }
+        didSet {
+            if oldValue != direction && !detectedJoins.isEmpty { replanSpreadsPreservingPosition() }
+            scheduleSave()
+        }
+    }
+    public var autoJoinSpreads: Bool {
+        didSet {
+            if oldValue != autoJoinSpreads {
+                replanSpreadsPreservingPosition()
+                scheduleSave()
+            }
+        }
     }
     public var layout: ReadingLayout {
         didSet {
@@ -214,6 +225,8 @@ public final class ReaderSession {
     @ObservationIgnored public var epubWebStepHandler: (@MainActor (_ delta: Int) -> Bool)?
     @ObservationIgnored public var continuousKeyboardScrollHandler: (@MainActor (_ delta: Int, _ byPage: Bool) -> Bool)?
 
+    @ObservationIgnored private let splitDetector = SplitSpreadDetector()
+    private var detectedJoins: [ReadingDirection: Set<Int>] = [:]
     @ObservationIgnored private var autoDetectedWidePages: Set<Int>
     @ObservationIgnored private var hasCompletedWidePageScan = false
     @ObservationIgnored private var wideScanTask: Task<Void, Never>?
@@ -250,6 +263,49 @@ public final class ReaderSession {
             if isWide { result.insert(idx) } else { result.remove(idx) }
         }
         return result
+    }
+
+    private var joinedPairStarts: Set<Int> {
+        autoJoinSpreads ? detectedJoins[direction] ?? [] : []
+    }
+
+    public func isJoinedSpread(_ spread: PageSpread) -> Bool {
+        guard case .pair(let first, _) = spread else { return false }
+        return joinedPairStarts.contains(first)
+    }
+
+    public var imageCacheBudgetBytes: Int {
+        switch engine {
+        case .image(let image): image.cache.fullMemoryBudgetBytes
+        case .epub(let epub): epub.cache.fullMemoryBudgetBytes
+        case .pdf: 0
+        }
+    }
+
+    public var supportsSplitSpreads: Bool {
+        switch engine {
+        case .image: true
+        case .epub(let epub): epub.isFixedLayout && epub.allFixedPagesArePureImages
+        case .pdf: false
+        }
+    }
+
+    /// Neighbors that could change the current presentation, in logical reading order.
+    public func inspectSpreadEdges(_ image: CGImage, at index: Int) async -> [Int] {
+        guard autoJoinSpreads, supportsSplitSpreads, !layout.isContinuousScroll else { return [] }
+        let result = await splitDetector.inspect(image, at: index, direction: direction)
+        guard !Task.isCancelled else { return [] }
+        if result.matches != detectedJoins {
+            let previous = joinedPairStarts
+            detectedJoins = result.matches
+            if previous != joinedPairStarts && !layout.isContinuousScroll {
+                replanSpreadsPreservingPosition()
+            }
+        }
+        let standalone = layout == .doublePage ? coverIsStandalone != pairingShift : coverIsStandalone
+        return result.candidates.filter { neighbor in
+            (0..<totalPages).contains(neighbor) && !(standalone && min(index, neighbor) == 0)
+        }
     }
 
     public var currentSpread: PageSpread? {
@@ -371,6 +427,7 @@ public final class ReaderSession {
         self.layout = resolvedLayout
         self.coverIsStandalone = savedState?.coverIsStandalone ?? prefs.defaultCoverStandalone
         self.pairingShift = savedState?.pairingShift ?? false
+        self.autoJoinSpreads = savedState?.autoJoinSpreads ?? true
         self.wideSpreadOverrides = savedState?.wideSpreadOverrides ?? [:]
         self.zoomMode = savedState?.zoomMode ?? (resolvedLayout == .webtoon ? .fitWidth : .fitPage)
         self.cropWhiteMargins = savedState?.cropWhiteMargins ?? false
@@ -392,7 +449,8 @@ public final class ReaderSession {
             layout: layout,
             coverIsStandalone: coverIsStandalone,
             pairingShift: pairingShift,
-            widePageIndices: effectiveWidePages
+            widePageIndices: effectiveWidePages,
+            joinedPairStarts: joinedPairStarts
         )
 
         if let savedState {
@@ -1047,7 +1105,8 @@ public final class ReaderSession {
             layout: layout,
             coverIsStandalone: coverIsStandalone,
             pairingShift: pairingShift,
-            widePageIndices: effectiveWidePages
+            widePageIndices: effectiveWidePages,
+            joinedPairStarts: joinedPairStarts
         )
         currentSpreadIndex = SpreadPlanner.spreadIndex(containingPage: anchorPage, in: spreads)
         if currentPDFVerticalFraction == nil { syncPageIndexFromSpread() }
@@ -1071,11 +1130,12 @@ public final class ReaderSession {
         let prefetch: @Sendable (Int) async -> Void
         switch engine {
         case .image(let img):
+            guard layout.isContinuousScroll else { return } // Paged canvas prepares adjacent spreads.
             prefetch = { await img.prefetchImageIfNeeded(at: $0) }
         case .pdf(let pdf):
             prefetch = { _ = try? await pdf.renderPage(at: $0, dpi: pdfDPI) }
         case .epub(let epub):
-            guard metadata.format == .epubFixed, epub.allFixedPagesArePureImages else { return }
+            guard layout.isContinuousScroll, metadata.format == .epubFixed, epub.allFixedPagesArePureImages else { return }
             prefetch = { await epub.prefetchFixedImageIfNeeded(atSpineIndex: $0) }
         }
         Task {
@@ -1108,6 +1168,7 @@ public final class ReaderSession {
             layout: layout,
             coverIsStandalone: coverIsStandalone,
             pairingShift: pairingShift,
+            autoJoinSpreads: autoJoinSpreads,
             wideSpreadOverrides: wideSpreadOverrides,
             zoomMode: zoomMode,
             cropWhiteMargins: cropWhiteMargins,

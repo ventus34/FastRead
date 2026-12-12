@@ -13,6 +13,7 @@ public struct DocumentReadingState: Codable, Sendable, Equatable {
     public var direction: ReadingDirection
     public var layout: ReadingLayout
     public var coverIsStandalone: Bool
+    public var autoJoinSpreads: Bool
     public var pairingShift: Bool
     public var wideSpreadOverrides: [Int: Bool]
     public var zoomMode: ZoomMode
@@ -39,6 +40,7 @@ public struct DocumentReadingState: Codable, Sendable, Equatable {
         layout: ReadingLayout,
         coverIsStandalone: Bool = true,
         pairingShift: Bool = false,
+        autoJoinSpreads: Bool = true,
         wideSpreadOverrides: [Int: Bool] = [:],
         zoomMode: ZoomMode = .fitPage,
         cropWhiteMargins: Bool = false,
@@ -63,6 +65,7 @@ public struct DocumentReadingState: Codable, Sendable, Equatable {
         self.layout = layout
         self.coverIsStandalone = coverIsStandalone
         self.pairingShift = pairingShift
+        self.autoJoinSpreads = autoJoinSpreads
         self.wideSpreadOverrides = wideSpreadOverrides
         self.zoomMode = zoomMode
         self.cropWhiteMargins = cropWhiteMargins
@@ -78,7 +81,7 @@ public struct DocumentReadingState: Codable, Sendable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, canonicalPath, title, format, fileSize, contentFingerprint
         case securityScopedBookmark, lastOpenedAt, locator, direction, layout
-        case coverIsStandalone, pairingShift, wideSpreadOverrides, zoomMode
+        case coverIsStandalone, pairingShift, autoJoinSpreads, wideSpreadOverrides, zoomMode
         case cropWhiteMargins, uniformMarginCrop, imageFilter, bookmarks, annotations
         case customTypography, progressFraction, positionSummary
     }
@@ -97,6 +100,7 @@ public struct DocumentReadingState: Codable, Sendable, Equatable {
         direction = try c.decode(ReadingDirection.self, forKey: .direction)
         layout = try c.decode(ReadingLayout.self, forKey: .layout)
         coverIsStandalone = try c.decodeIfPresent(Bool.self, forKey: .coverIsStandalone) ?? true
+        autoJoinSpreads = try c.decodeIfPresent(Bool.self, forKey: .autoJoinSpreads) ?? true
         pairingShift = try c.decodeIfPresent(Bool.self, forKey: .pairingShift) ?? false
         wideSpreadOverrides = try c.decodeIfPresent([Int: Bool].self, forKey: .wideSpreadOverrides) ?? [:]
         zoomMode = try c.decodeIfPresent(ZoomMode.self, forKey: .zoomMode) ?? .fitPage

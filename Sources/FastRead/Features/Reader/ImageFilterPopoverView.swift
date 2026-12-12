@@ -10,20 +10,25 @@ struct ImageFilterPopoverView: View {
                 Text("Image & Page Filters")
                     .font(.headline)
                 Spacer()
-                if !session.imageFilter.isIdentity {
-                    Button("Reset") {
-                        session.imageFilter = .default
-                    }
-                    .controlSize(.small)
+                Button("Reset") {
+                    session.imageFilter = .default
                 }
+                .controlSize(.small)
+                .disabled(session.imageFilter.isIdentity)
             }
 
-            Picker("Color Mode", selection: $session.imageFilter.colorMode) {
-                ForEach(ImageColorMode.allCases) { mode in
-                    Text(mode.displayName).tag(mode)
+            HStack {
+                Text("Color Mode")
+                    .font(.subheadline)
+                Spacer()
+                Picker("Color Mode", selection: $session.imageFilter.colorMode) {
+                    ForEach(ImageColorMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
                 }
+                .labelsHidden()
+                .pickerStyle(.menu)
             }
-            .pickerStyle(.segmented)
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
@@ -35,6 +40,7 @@ struct ImageFilterPopoverView: View {
                 }
                 .font(.subheadline)
                 Slider(value: $session.imageFilter.brightness, in: -0.4...0.4, step: 0.02)
+                    .accessibilityLabel("Brightness")
             }
 
             VStack(alignment: .leading, spacing: 4) {
@@ -47,9 +53,10 @@ struct ImageFilterPopoverView: View {
                 }
                 .font(.subheadline)
                 Slider(value: $session.imageFilter.contrast, in: 0.6...1.6, step: 0.05)
+                    .accessibilityLabel("Contrast")
             }
 
-            Text("Non-destructive preview only. Exports always use clean source pages.")
+            Text("Exports use unfiltered pages.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

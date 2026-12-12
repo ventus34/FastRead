@@ -124,7 +124,14 @@ struct ExportSheetView: View {
         }
         _jpegQuality = State(initialValue: prefs.lastExportJPEGQuality)
         _pdfDPI = State(initialValue: prefs.lastExportPDFDPI)
-        _gutterPixels = State(initialValue: prefs.lastExportGutter)
+        if config.initialMode == .spread, let spread = session.currentSpread,
+           session.isJoinedSpread(spread),
+           spread.visualIndices(direction: session.direction) == [config.leftPageIndex, config.rightPageIndex] {
+            _gutterPixels = State(initialValue: 0)
+            _scalingMode = State(initialValue: .matchMaxHeight)
+        } else {
+            _gutterPixels = State(initialValue: prefs.lastExportGutter)
+        }
     }
 
     var availableOperations: [ExportOperation] {

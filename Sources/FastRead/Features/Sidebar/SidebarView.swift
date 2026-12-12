@@ -5,12 +5,22 @@ import UniformTypeIdentifiers
 
 enum SidebarTab: String, CaseIterable, Identifiable {
     case thumbnails = "Pages"
-    case contents = "TOC"
+    case contents = "Contents"
     case bookmarks = "Bookmarks"
     case search = "Search"
     case notes = "Notes"
 
     var id: String { rawValue }
+
+    var systemImage: String {
+        switch self {
+        case .thumbnails: "rectangle.grid.1x2"
+        case .contents: "list.bullet"
+        case .bookmarks: "bookmark"
+        case .search: "magnifyingglass"
+        case .notes: "note.text"
+        }
+    }
 }
 
 enum SidebarBatchExportTarget {
@@ -59,14 +69,7 @@ struct SidebarView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("", selection: $selectedTab) {
-                ForEach(availableTabs) { tab in
-                    Text(tab.rawValue).tag(tab)
-                }
-            }
-            .pickerStyle(.segmented)
-            .padding(10)
-
+            tabBar
             Divider()
 
             switch selectedTab {
@@ -99,6 +102,41 @@ struct SidebarView: View {
                 selectedTab = first
             }
         }
+    }
+
+    private var tabBar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 4) {
+                ForEach(availableTabs) { tab in
+                    let isSelected = selectedTab == tab
+                    Button {
+                        selectedTab = tab
+                    } label: {
+                        Label(tab.rawValue, systemImage: tab.systemImage)
+                            .labelStyle(.iconOnly)
+                            .font(.system(size: 14, weight: isSelected ? .semibold : .regular))
+                            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                            .frame(maxWidth: .infinity, minHeight: 28)
+                            .background {
+                                if isSelected {
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .fill(Color.accentColor.opacity(0.16))
+                                }
+                            }
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(tab.rawValue)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+
+            Text(selectedTab.rawValue)
+                .font(.caption.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
     }
 
     private var thumbnailsView: some View {

@@ -61,28 +61,33 @@ public enum SpreadPlanner {
     /// Invariants:
     /// - Every page index `0..<pageCount` appears exactly once across all returned spreads.
     /// - Wide pages are never merged with another page.
-    /// - `pairingShift` always shifts pairing by 1 page regardless of `coverIsStandalone`.
+    /// - In Double Page, shift reverses the standalone cover choice. Matched seams take priority.
     public static func plan(
         pageCount: Int,
         layout: ReadingLayout,
         coverIsStandalone: Bool,
         pairingShift: Bool,
-        widePageIndices: Set<Int>
+        widePageIndices: Set<Int>,
+        joinedPairStarts: Set<Int> = []
     ) -> [PageSpread] {
         guard pageCount > 0 else { return [] }
 
-        if layout != .doublePage {
+        if layout.isContinuousScroll || (layout == .singlePage && joinedPairStarts.isEmpty) {
             return (0..<pageCount).map { .single($0) }
         }
 
         var spreads: [PageSpread] = []
         var index = 0
 
-        // When coverIsStandalone != pairingShift, page 0 stands alone, shifting subsequent pairs.
-        let firstStandsAlone = (coverIsStandalone != pairingShift)
+        let firstStandsAlone = layout == .doublePage ? coverIsStandalone != pairingShift : coverIsStandalone
         if firstStandsAlone {
             spreads.append(.single(0))
             index = 1
+        }
+
+        func joins(_ start: Int) -> Bool {
+            joinedPairStarts.contains(start) && start + 1 < pageCount
+                && !widePageIndices.contains(start) && !widePageIndices.contains(start + 1)
         }
 
         while index < pageCount {
@@ -93,7 +98,9 @@ public enum SpreadPlanner {
             }
 
             let nextIndex = index + 1
-            if nextIndex >= pageCount || widePageIndices.contains(nextIndex) {
+            // Leave a page alone if pairing it would split the next illustration.
+            let ordinaryPair = layout == .doublePage && !joins(nextIndex)
+            if nextIndex >= pageCount || widePageIndices.contains(nextIndex) || (!joins(index) && !ordinaryPair) {
                 spreads.append(.single(index))
                 index += 1
             } else {

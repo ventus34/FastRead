@@ -9,6 +9,7 @@ struct ImageReaderCanvasView: View {
     let onExportCurrentSpread: () -> Void
 
     @Environment(\.displayScale) private var displayScale
+    @State private var presentedSpread: PageSpread?
     @State private var loadedImages: [Int: NSImage] = [:]
     @State private var croppedImages: [Int: NSImage] = [:]
     @State private var cropRects: [Int: CGRect] = [:]
@@ -30,8 +31,11 @@ struct ImageReaderCanvasView: View {
 
                 if session.layout.isContinuousScroll {
                     continuousScrollView(viewportSize: geo.size)
-                } else if let spread = session.currentSpread {
-                    pagedSpreadView(spread: spread, viewportSize: geo.size)
+                } else if let presentedSpread {
+                    pagedSpreadView(spread: presentedSpread, viewportSize: geo.size)
+                        .transaction { $0.animation = nil }
+                } else {
+                    ProgressView()
                 }
 
                 if isLoupeActive,
@@ -66,51 +70,24 @@ struct ImageReaderCanvasView: View {
                     }
             )
         }
-        .onChange(of: session.currentSpreadIndex) { _, _ in
-            if !session.layout.isContinuousScroll {
+        .task(id: pageRequest) {
+            if let request = pageRequest {
+                await prepareSpread(request)
+            } else {
+                presentedSpread = nil
                 pageFrames.removeAll()
-                preloadVisiblePages()
+                loadImageIfNeeded(for: session.currentPageIndex)
+                pruneCache(around: session.currentPageIndex)
+                if session.cropWhiteMargins { rebuildCroppedCacheForLoaded() }
             }
         }
-        .onChange(of: session.spreads) { _, _ in
-            if !session.layout.isContinuousScroll {
-                pageFrames.removeAll()
-                preloadVisiblePages()
-            }
-        }
-        .onChange(of: session.layout) { _, _ in
-            pageFrames.removeAll()
-            preloadVisiblePages()
-        }
-        .onChange(of: session.cropWhiteMargins) { _, enabled in
-            croppedImages.removeAll()
-            if enabled {
-                if session.uniformMarginCrop {
-                    session.ensureUniformCropComputed()
-                } else {
-                    computeMissingCropRectsForLoadedPages()
-                }
-            }
-            preloadVisiblePages()
-        }
-        .onChange(of: session.uniformMarginCrop) { _, _ in
-            croppedImages.removeAll()
-            if session.cropWhiteMargins {
-                if session.uniformMarginCrop {
-                    session.ensureUniformCropComputed()
-                } else {
-                    computeMissingCropRectsForLoadedPages()
-                }
-            }
-        }
+        .onChange(of: session.cropWhiteMargins) { _, _ in refreshCrops() }
+        .onChange(of: session.uniformMarginCrop) { _, _ in refreshCrops() }
         .onChange(of: session.computedUniformCropRect) { _, _ in
             if session.cropWhiteMargins && session.uniformMarginCrop {
                 croppedImages.removeAll()
                 rebuildCroppedCacheForLoaded()
             }
-        }
-        .task {
-            preloadVisiblePages()
         }
     }
 
@@ -118,8 +95,9 @@ struct ImageReaderCanvasView: View {
         let indices = spread.visualIndices(direction: session.direction)
         let zoomFactor = session.zoomMode.numericFactor.map { $0 * liveMagnification }
 
+        let joinedHeight = joinedPageHeight(spread, viewportSize: viewportSize, scale: zoomFactor)
         return ScrollView([.horizontal, .vertical]) {
-            HStack(spacing: 4) {
+            HStack(spacing: joinedHeight == nil ? 4 : 0) {
                 ForEach(indices, id: \.self) { pageIdx in
                     singlePageImageView(
                         pageIndex: pageIdx,
@@ -128,7 +106,8 @@ struct ImageReaderCanvasView: View {
                             height: max(100, viewportSize.height - 16)
                         ),
                         explicitScale: zoomFactor,
-                        livePinchScale: zoomFactor == nil ? liveMagnification : 1.0
+                        livePinchScale: zoomFactor == nil ? liveMagnification : 1.0,
+                        joinedHeight: joinedHeight
                     )
                 }
             }
@@ -229,12 +208,13 @@ struct ImageReaderCanvasView: View {
         pageIndex: Int,
         availableSize: CGSize,
         explicitScale: Double?,
-        livePinchScale: CGFloat
+        livePinchScale: CGFloat,
+        joinedHeight: CGFloat? = nil
     ) -> some View {
-        if let baseImage = loadedImages[pageIndex] {
-            let displayImage = (session.cropWhiteMargins ? croppedImages[pageIndex] : nil) ?? baseImage
+        if let displayImage = displayImage(at: pageIndex) {
             let imgSize = displayImage.size
-            let rawSize = computeTargetSize(imageSize: imgSize, availableSize: availableSize, explicitScale: explicitScale)
+            let rawSize = joinedHeight.map { CGSize(width: $0 * imgSize.width / imgSize.height, height: $0) }
+                ?? computeTargetSize(imageSize: imgSize, availableSize: availableSize, explicitScale: explicitScale)
             let targetSize = CGSize(width: rawSize.width * livePinchScale, height: rawSize.height * livePinchScale)
 
             Image(nsImage: displayImage)
@@ -301,15 +281,12 @@ struct ImageReaderCanvasView: View {
                 ProgressView()
             }
             .frame(width: min(availableSize.width, 420), height: min(availableSize.height, 600))
-            .onAppear {
-                loadImageIfNeeded(for: pageIndex)
-            }
         }
     }
 
     private func loupeTarget(at point: CGPoint) -> LoupeTargetInfo? {
         for (pageIndex, frame) in pageFrames where frame.contains(point) {
-            if let img = (session.cropWhiteMargins ? croppedImages[pageIndex] : nil) ?? loadedImages[pageIndex] {
+            if let img = displayImage(at: pageIndex) {
                 return LoupeTargetInfo(image: img, frame: frame)
             }
         }
@@ -324,12 +301,33 @@ struct ImageReaderCanvasView: View {
         }
     }
 
+    // Size both halves as one illustration, even with slightly different scan sizes.
+    private func joinedPageHeight(_ spread: PageSpread, viewportSize: CGSize, scale: Double?) -> CGFloat? {
+        guard session.isJoinedSpread(spread), case .pair(let a, let b) = spread,
+              let first = displayImage(at: a), let second = displayImage(at: b) else { return nil }
+        let height = max(first.size.height, second.size.height)
+        let width = height * (first.size.width / first.size.height + second.size.width / second.size.height)
+        return computeTargetSize(
+            imageSize: CGSize(width: width, height: height),
+            availableSize: CGSize(width: max(100, viewportSize.width - 16), height: max(100, viewportSize.height - 16)),
+            explicitScale: scale
+        ).height
+    }
+
+    private func displayImage(at index: Int) -> NSImage? {
+        (session.cropWhiteMargins ? croppedImages[index] : nil) ?? loadedImages[index]
+    }
+
     private func currentEffectiveZoomScale(viewportSize: CGSize) -> Double {
         if let explicit = session.zoomMode.numericFactor {
             return explicit
         }
+        if let spread = presentedSpread, let height = joinedPageHeight(spread, viewportSize: viewportSize, scale: nil) {
+            let sourceHeight = spread.logicalIndices.compactMap { displayImage(at: $0)?.size.height }.max() ?? 1
+            return height * max(1, displayScale) / sourceHeight
+        }
         let idx = session.currentPageIndex
-        guard let nsImage = (session.cropWhiteMargins ? croppedImages[idx] : nil) ?? loadedImages[idx],
+        guard let nsImage = displayImage(at: idx),
               nsImage.size.width > 0, nsImage.size.height > 0 else {
             return 1.0
         }
@@ -393,6 +391,17 @@ struct ImageReaderCanvasView: View {
         return NSImage(cgImage: cropped, size: NSSize(width: cropped.width, height: cropped.height))
     }
 
+    private func refreshCrops() {
+        croppedImages.removeAll()
+        guard session.cropWhiteMargins else { return }
+        if session.uniformMarginCrop {
+            session.ensureUniformCropComputed()
+        } else {
+            computeMissingCropRectsForLoadedPages()
+        }
+        rebuildCroppedCacheForLoaded()
+    }
+
     private func rebuildCroppedCacheForLoaded() {
         for (idx, img) in loadedImages {
             if let rect = activeCropRect(for: idx),
@@ -403,10 +412,18 @@ struct ImageReaderCanvasView: View {
     }
 
     private func activeCropRect(for pageIndex: Int) -> CGRect? {
-        if session.uniformMarginCrop {
-            return session.computedUniformCropRect ?? cropRects[pageIndex]
+        let uniform = session.uniformMarginCrop ? session.computedUniformCropRect : nil
+        guard let spread = presentedSpread, spread.contains(pageIndex), session.isJoinedSpread(spread),
+              case .pair(let a, let b) = spread,
+              let first = uniform ?? cropRects[a], let second = uniform ?? cropRects[b] else {
+            return uniform ?? cropRects[pageIndex]
         }
-        return cropRects[pageIndex]
+        // Keep both halves on the same baseline and never crop the inner edge.
+        let vertical = first.union(second)
+        let isLeft = spread.visualIndices(direction: session.direction).first == pageIndex
+        let outer = pageIndex == a ? first : second
+        return CGRect(x: isLeft ? outer.minX : 0, y: vertical.minY,
+                      width: isLeft ? 1 - outer.minX : outer.maxX, height: vertical.height)
     }
 
     private func keepRange(around center: Int) -> Set<Int> {
@@ -415,6 +432,7 @@ struct ImageReaderCanvasView: View {
         let hi = min(session.totalPages - 1, center + 3)
         var keep = Set(lo...hi)
         keep.formUnion(visiblePageIndices)
+        if let presentedSpread { keep.formUnion(presentedSpread.logicalIndices) }
         return keep
     }
 
@@ -433,7 +451,7 @@ struct ImageReaderCanvasView: View {
 
     private func computeMissingCropRectsForLoadedPages() {
         let missing: [(Int, NSImage)] = loadedImages.compactMap { idx, nsImg in
-            (cropRects[idx] == nil || croppedImages[idx] == nil) ? (idx, nsImg) : nil
+            cropRects[idx] == nil ? (idx, nsImg) : nil
         }
         guard !missing.isEmpty else { return }
         Task.detached(priority: .userInitiated) {
@@ -447,84 +465,120 @@ struct ImageReaderCanvasView: View {
                 let keep = keepRange(around: session.currentPageIndex)
                 for (idx, rect) in computed where keep.contains(idx) {
                     cropRects[idx] = rect
-                    if let nsImg = loadedImages[idx],
-                       let cropped = buildCroppedImage(from: nsImg, normRect: activeCropRect(for: idx) ?? rect) {
-                        croppedImages[idx] = cropped
-                    }
                 }
+                if session.cropWhiteMargins { rebuildCroppedCacheForLoaded() }
             }
         }
     }
 
-    private func preloadVisiblePages() {
-        let indices = session.currentSpread?.logicalIndices ?? [session.currentPageIndex]
-        for idx in indices {
-            loadImageIfNeeded(for: idx)
+    private struct PageRequest: Equatable {
+        let spread: PageSpread
+        let layout: ReadingLayout
+        let direction: ReadingDirection
+        let autoJoin: Bool
+        let standaloneCover: Bool
+        let pairingShift: Bool
+    }
+
+    private var pageRequest: PageRequest? {
+        guard !session.layout.isContinuousScroll, let spread = session.currentSpread else { return nil }
+        return PageRequest(spread: spread, layout: session.layout, direction: session.direction,
+                           autoJoin: session.autoJoinSpreads, standaloneCover: session.coverIsStandalone,
+                           pairingShift: session.pairingShift)
+    }
+
+    private func prepareSpread(_ request: PageRequest) async {
+        let indices = request.spread.logicalIndices
+        var candidates: [Int] = []
+        for index in indices {
+            guard !Task.isCancelled, pageRequest == request else { return }
+            candidates += await preparePage(index, speculative: false)
         }
-        if session.cropWhiteMargins && !session.uniformMarginCrop {
-            computeMissingCropRectsForLoadedPages()
+        // Only wait on a neighbor if the facing edge contains enough detail to match.
+        for index in candidates where !indices.contains(index) {
+            guard !Task.isCancelled, pageRequest == request else { return }
+            _ = await preparePage(index, speculative: true)
         }
+        guard !Task.isCancelled, pageRequest == request else { return }
+
+        // Keep the entire old spread pinned through decoding, analysis and crop.
+        // A superseded request cannot publish its images after a rapid jump.
+        presentedSpread = request.spread
+        pageFrames = pageFrames.filter { request.spread.contains($0.key) }
         pruneCache(around: session.currentPageIndex)
+        if session.cropWhiteMargins { rebuildCroppedCacheForLoaded() }
+
+        let first = request.spread.primaryIndex
+        let last = indices.last ?? first
+        for index in [last + 1, first - 1, last + 2, first - 2] where (0..<session.totalPages).contains(index) {
+            guard !Task.isCancelled, pageRequest == request else { return }
+            if loadedImages[index] == nil && !hasRoomForPrefetch { break }
+            _ = await preparePage(index, speculative: true)
+        }
+    }
+
+    // NSImage references held by the view survive NSCache eviction. Leave room
+    // for another page of the same size when warming very large scans.
+    private var hasRoomForPrefetch: Bool {
+        let costs = loadedImages.values.map { Int($0.size.width * $0.size.height) * 4 }
+        return costs.reduce(0, +) + (costs.max() ?? 0) <= session.imageCacheBudgetBytes
+    }
+
+    private func preparePage(_ index: Int, speculative: Bool) async -> [Int] {
+        await loadPage(index, speculative: speculative)
+        guard !Task.isCancelled, session.autoJoinSpreads,
+              let image = loadedImages[index]?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return [] }
+        return await session.inspectSpreadEdges(image, at: index)
     }
 
     private func loadImageIfNeeded(for pageIndex: Int) {
-        if let existing = loadedImages[pageIndex] {
-            if session.cropWhiteMargins && croppedImages[pageIndex] == nil {
-                if let rect = activeCropRect(for: pageIndex) {
-                    croppedImages[pageIndex] = buildCroppedImage(from: existing, normRect: rect)
-                } else if !session.uniformMarginCrop,
-                          let cg = existing.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                    Task.detached(priority: .userInitiated) {
-                        let rect = ImageDecoder.detectWhiteMarginCropRect(for: cg)
-                        await MainActor.run {
-                            cropRects[pageIndex] = rect
-                            if let img = loadedImages[pageIndex] {
-                                croppedImages[pageIndex] = buildCroppedImage(from: img, normRect: rect)
-                            }
-                        }
-                    }
-                }
-            }
-            return
-        }
-        guard !inFlightPages.contains(pageIndex), !failedPages.contains(pageIndex) else { return }
+        guard !inFlightPages.contains(pageIndex), loadedImages[pageIndex] == nil else { return }
         inFlightPages.insert(pageIndex)
-
         Task {
             defer { inFlightPages.remove(pageIndex) }
-            do {
-                let cgImage: CGImage?
-                switch session.engine {
-                case .image(let imgEngine):
-                    cgImage = try await imgEngine.decodedImage(at: pageIndex)
-                case .epub(let epubEngine):
-                    cgImage = try await epubEngine.decodedFixedImage(atSpineIndex: pageIndex)
-                case .pdf:
-                    cgImage = nil
-                }
-                guard let cgImage else { return }
-                let shouldDetectCrop = session.cropWhiteMargins && !session.uniformMarginCrop && cropRects[pageIndex] == nil
-                let detectedCrop: CGRect? = shouldDetectCrop
-                    ? await Task.detached(priority: .userInitiated) {
-                        ImageDecoder.detectWhiteMarginCropRect(for: cgImage)
-                    }.value
-                    : nil
-
-                let keep = keepRange(around: session.currentPageIndex)
-                guard keep.contains(pageIndex) else { return }
-                let nsImg = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-                loadedImages[pageIndex] = nsImg
-                if let detectedCrop {
-                    cropRects[pageIndex] = detectedCrop
-                }
-                if session.cropWhiteMargins, let rect = activeCropRect(for: pageIndex) {
-                    croppedImages[pageIndex] = buildCroppedImage(from: nsImg, normRect: rect)
-                }
-                pruneCache(around: session.currentPageIndex)
-            } catch {
-                failedPages.insert(pageIndex)
-                session.errorBannerMessage = error.localizedDescription
+            if session.layout.isContinuousScroll {
+                await loadPage(pageIndex, speculative: false)
+            } else {
+                _ = await preparePage(pageIndex, speculative: false)
             }
+        }
+    }
+
+    private func loadPage(_ pageIndex: Int, speculative: Bool) async {
+        guard loadedImages[pageIndex] == nil, !failedPages.contains(pageIndex) else { return }
+        do {
+            let cgImage: CGImage
+            switch session.engine {
+            case .image(let imgEngine):
+                cgImage = try await imgEngine.decodedImage(at: pageIndex)
+            case .epub(let epubEngine):
+                guard let image = try await epubEngine.decodedFixedImage(atSpineIndex: pageIndex) else {
+                    throw DocumentError.invalidImage("Missing page image")
+                }
+                cgImage = image
+            case .pdf:
+                return
+            }
+            guard !Task.isCancelled else { return }
+            let shouldDetectCrop = session.cropWhiteMargins && !session.uniformMarginCrop && cropRects[pageIndex] == nil
+            let detectedCrop: CGRect? = shouldDetectCrop
+                ? await Task.detached(priority: .userInitiated) {
+                    ImageDecoder.detectWhiteMarginCropRect(for: cgImage)
+                }.value
+                : nil
+
+            guard !Task.isCancelled, keepRange(around: session.currentPageIndex).contains(pageIndex) else { return }
+            let nsImg = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+            loadedImages[pageIndex] = nsImg
+            if let detectedCrop { cropRects[pageIndex] = detectedCrop }
+            if session.cropWhiteMargins, let rect = activeCropRect(for: pageIndex) {
+                croppedImages[pageIndex] = buildCroppedImage(from: nsImg, normRect: rect)
+            }
+            pruneCache(around: session.currentPageIndex)
+        } catch {
+            guard !Task.isCancelled, !speculative else { return }
+            failedPages.insert(pageIndex)
+            session.errorBannerMessage = error.localizedDescription
         }
     }
 
