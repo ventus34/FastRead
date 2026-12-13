@@ -1,10 +1,6 @@
 # FastRead
 
-> **Open. Read. Extract.**
->
-> Native. Local. Non-destructive. No unnecessary processing.
-
-FastRead is a minimalist, document-first macOS reader for manga, comics, artbooks, PDFs, and EPUBs — the third member of the Fast family alongside FastCull and FastCut.
+Native, minimalist macOS reader for manga, comics, EPUBs, PDFs and artbooks. Automatic spread joining, RTL reading, customizable typography and lossless illustration extraction.
 
 ## Screenshots
 
