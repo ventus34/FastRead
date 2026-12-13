@@ -15,6 +15,12 @@ Native, minimalist macOS reader for manga, comics, EPUBs, PDFs and artbooks. Aut
 | [![Alice’s Adventures in Wonderland in the Sepia theme with the contents sidebar open](docs/screenshots/epub-reader.png)](docs/screenshots/epub-reader.png) | [![Little Nemo in Slumberland in single-page view with the thumbnails sidebar open](docs/screenshots/comic-reader.png)](docs/screenshots/comic-reader.png) |
 | *Alice’s Adventures in Wonderland* by Lewis Carroll, illustrated by Arthur Rackham. [Project Gutenberg edition](https://www.gutenberg.org/ebooks/28885) | *Little Nemo in Slumberland* by Winsor McCay. [November 5, 1905 scan](https://commons.wikimedia.org/wiki/File:Little_Nemo_1905-11-05.jpg) · [November 26, 1905 scan](https://commons.wikimedia.org/wiki/File:Little_Nemo_1905-11-26.jpg) |
 
+### EPUB · Dark theme and typography
+
+[![Alice’s Adventures in Wonderland in Dark mode with the Typography panel open, showing five themes and the Palatino font selected](docs/screenshots/epub-dark-typography.png)](docs/screenshots/epub-dark-typography.png)
+
+Open **Typography & Theme** (`Aa`) to choose from System, Paper, Sepia, Dark, and OLED. Keep the publisher’s font or select an installed macOS font, such as Palatino, for this book or globally.
+
 ## Supported Formats
 
 - **CBZ** (`.cbz`, `.zip` image archives)
