@@ -764,4 +764,107 @@ struct EPUBEngineTests {
         let fn = await engine.extractFootnoteText(archivePath: "OEBPS/ch1.xhtml", fragment: "n2")
         #expect(fn?.text == "1 < 2, it's ok")
     }
+
+    @Test("EPUB3NavDelegate drops external/traversal hrefs promoting children and uses first child locator for grouping span")
+    func epub3NavDropsBadHrefsAndGroupsSpans() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "EPUB3NavBad")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let opfXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+          <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Nav Security</dc:title></metadata>
+          <manifest>
+            <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+            <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+            <item id="ch2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+          </manifest>
+          <spine><itemref idref="ch1"/><itemref idref="ch2"/></spine>
+        </package>
+        """
+        let navXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+        <body>
+          <nav epub:type="toc">
+            <ol>
+              <li>
+                <span>Part I</span>
+                <ol><li><a href="ch1.xhtml">Chapter 1</a></li></ol>
+              </li>
+              <li>
+                <a href="https://evil.example/escape">External</a>
+                <ol><li><a href="ch2.xhtml">Promoted Chapter 2</a></li></ol>
+              </li>
+              <li>
+                <a href="../../secret.xhtml">Traversal</a>
+              </li>
+              <li>
+                <span>Empty Group</span>
+              </li>
+            </ol>
+          </nav>
+        </body>
+        </html>
+        """
+        let pageHTML = "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>Body</p></body></html>"
+        let epubURL = dir.appendingPathComponent("nav_bad.epub")
+        try TestFixtures.buildZIP(items: [
+            .init(path: "META-INF/container.xml", data: Data("<container><rootfiles><rootfile full-path=\"OEBPS/content.opf\"/></rootfiles></container>".utf8)),
+            .init(path: "OEBPS/content.opf", data: Data(opfXML.utf8)),
+            .init(path: "OEBPS/nav.xhtml", data: Data(navXML.utf8)),
+            .init(path: "OEBPS/ch1.xhtml", data: Data(pageHTML.utf8)),
+            .init(path: "OEBPS/ch2.xhtml", data: Data(pageHTML.utf8))
+        ], to: epubURL)
+
+        let engine = try EPUBDocumentEngine(url: epubURL)
+        try #require(engine.toc.count == 2)
+        #expect(engine.toc[0].title == "Part I")
+        #expect(engine.toc[0].locator == .epub(resourceHref: "OEBPS/ch1.xhtml", anchor: nil, textOffset: nil, progression: nil))
+        #expect(engine.toc[1].title == "Promoted Chapter 2")
+        #expect(engine.toc[1].locator == .epub(resourceHref: "OEBPS/ch2.xhtml", anchor: nil, textOffset: nil, progression: nil))
+    }
+
+    @Test("EPUBSanitizer decodes extended HTML5 entities, footnote extraction ignores scripts/comments, and malformed Adobe font ID returns untouched bytes")
+    func extendedEntitiesFootnoteFilteringAndAdobeFontValidation() async throws {
+        let plain = EPUBSanitizer.extractPlainText(fromHTML: "<p>A &rarr; B, &alpha; &sup2; &ne; 0</p>")
+        #expect(plain.contains("→"))
+        #expect(plain.contains("α"))
+        #expect(plain.contains("²"))
+        #expect(plain.contains("≠"))
+
+        let fontBytes = Data((0..<64).map { UInt8($0) })
+        let untouched = EPUBDocumentEngine.deobfuscateFont(fontBytes, method: .adobe, uniqueIdentifier: "not-a-valid-hex-uuid!!")
+        #expect(untouched == fontBytes)
+
+        let dir = try TestFixtures.makeTempDir(prefix: "EPUBFootnoteStrip")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let opfXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+          <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Strip Test</dc:title></metadata>
+          <manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>
+          <spine><itemref idref="ch1"/></spine>
+        </package>
+        """
+        let ch1 = """
+        <html xmlns="http://www.w3.org/1999/xhtml"><body>
+          <!-- <aside id="fnX"><p>Commented decoy</p></aside> -->
+          <script>var s = '<aside id="fnX"><p>Script decoy</p></aside>';</script>
+          <style>.x { content: 'id="fnX"'; }</style>
+          <aside id="fnX"><p>Real footnote text.</p></aside>
+        </body></html>
+        """
+        let epubURL = dir.appendingPathComponent("fn_strip.epub")
+        try TestFixtures.buildZIP(items: [
+            .init(path: "META-INF/container.xml", data: Data("<container><rootfiles><rootfile full-path=\"OEBPS/content.opf\"/></rootfiles></container>".utf8)),
+            .init(path: "OEBPS/content.opf", data: Data(opfXML.utf8)),
+            .init(path: "OEBPS/ch1.xhtml", data: Data(ch1.utf8))
+        ], to: epubURL)
+
+        let engine = try EPUBDocumentEngine(url: epubURL)
+        let fn = await engine.extractFootnoteText(archivePath: "OEBPS/ch1.xhtml", fragment: "fnX")
+        #expect(fn?.text == "Real footnote text.")
+    }
 }

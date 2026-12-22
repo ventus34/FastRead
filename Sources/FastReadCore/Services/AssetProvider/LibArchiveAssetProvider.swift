@@ -8,31 +8,50 @@ public final class LibArchiveAssetProvider: AssetProvider, @unchecked Sendable {
 
     private let limits: ZIPSecurityLimits
     private let sortedArchiveInfos: [LibArchiveEntryInfo]
+    private let imageInfoByRawOrderIndex: [Int: LibArchiveEntryInfo]
     private let indexByID: [String: Int]
     private let rawCache = NSCache<NSString, NSData>()
     private let lock = NSLock()
+    private let sourceFileSize: UInt64
+    private let sourceModificationTimestamp: TimeInterval
+    private let sourceFileNumber: UInt64?
 
     private var streamArchive: OpaquePointer?
     private var streamCursorRawIndex: Int = 0
+    private var cumulativeExtractedBytes: UInt64 = 0
+    private var extractedUniquePaths = Set<String>()
 
-    public init(url: URL, limits: ZIPSecurityLimits = .default) throws {
+    private static let nearbyPrefetchWindow = 4
+    private static let nearbyPrefetchMaxBytes: UInt64 = 8 * 1024 * 1024
+
+    public convenience init(url: URL, limits: ZIPSecurityLimits = .default) throws {
+        try self.init(url: url, scanLimits: limits, runtimeLimits: limits)
+    }
+
+    internal init(url: URL, scanLimits: ZIPSecurityLimits, runtimeLimits: ZIPSecurityLimits) throws {
         let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
-        let scan = try LibArchiveReader.scan(url: resolved, limits: limits)
+        let attrs = try FileManager.default.attributesOfItem(atPath: resolved.path)
+        self.sourceFileSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        self.sourceModificationTimestamp = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        self.sourceFileNumber = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
+
+        let scan = try LibArchiveReader.scan(url: resolved, limits: scanLimits)
 
         var imageInfos = scan.entries.filter { entry in
             !entry.isDirectory
                 && !SupportedImageFormats.shouldIgnoreEntryPath(entry.path)
                 && SupportedImageFormats.isImagePath(entry.path)
         }
-        imageInfos.sort { NaturalSort.compare($0.path, $1.path) == .orderedAscending }
+        imageInfos = NaturalSort.sorted(imageInfos, by: \.path)
 
         guard !imageInfos.isEmpty else {
             throw DocumentError.corruptedArchive("No supported images found in archive '\(resolved.lastPathComponent)'")
         }
 
         self.rootURL = resolved
-        self.limits = limits
+        self.limits = runtimeLimits
         self.sortedArchiveInfos = imageInfos
+        self.imageInfoByRawOrderIndex = Dictionary(uniqueKeysWithValues: imageInfos.map { ($0.rawOrderIndex, $0) })
         self.entries = imageInfos.map { AssetEntry(relativePath: $0.path, byteSize: $0.byteSize) }
         self.comicInfo = scan.comicInfoData.flatMap { ComicInfo.parse(data: $0) }
 
@@ -43,8 +62,8 @@ public final class LibArchiveAssetProvider: AssetProvider, @unchecked Sendable {
         }
         self.indexByID = map
 
-        rawCache.totalCostLimit = 64 * 1024 * 1024
-        rawCache.countLimit = 64
+        rawCache.totalCostLimit = 128 * 1024 * 1024
+        rawCache.countLimit = 96
     }
 
     deinit {
@@ -74,6 +93,7 @@ public final class LibArchiveAssetProvider: AssetProvider, @unchecked Sendable {
 
         if streamArchive == nil || target.rawOrderIndex < streamCursorRawIndex {
             resetStreamLocked()
+            try verifySourceUnchangedLocked()
             streamArchive = try LibArchiveReader.openReadArchive(path: rootURL.path)
             streamCursorRawIndex = 0
         }
@@ -128,16 +148,41 @@ public final class LibArchiveAssetProvider: AssetProvider, @unchecked Sendable {
                     )
                 }
                 do {
+                    let cap = entryReadLimitLocked(for: target.path)
                     let data = try LibArchiveReader.readCurrentEntryData(
                         archive: archive,
-                        maxBytes: limits.maxUncompressedEntrySize,
+                        maxBytes: cap,
                         entryPath: target.path
                     )
+                    recordExtractedBytesLocked(UInt64(data.count), for: target.path)
                     rawCache.setObject(data as NSData, forKey: target.path as NSString, cost: max(1, data.count))
                     return data
                 } catch {
                     resetStreamLocked()
                     throw error
+                }
+            }
+
+            // Cache small nearby image entries passed while advancing forward (helps solid RAR/7z archives).
+            if currentIdx < target.rawOrderIndex,
+               target.rawOrderIndex - currentIdx <= Self.nearbyPrefetchWindow,
+               archive_entry_size_is_set(entry) != 0,
+               let nearby = imageInfoByRawOrderIndex[currentIdx],
+               nearby.byteSize > 0,
+               rawCache.object(forKey: nearby.path as NSString) == nil,
+               nearby.byteSize <= Self.nearbyPrefetchMaxBytes,
+               remainingTotalBudgetLocked() >= Self.nearbyPrefetchMaxBytes,
+               let validatedPath = try? ZIPArchive.validateAndNormalizeArchivePath(rawPath),
+               validatedPath == nearby.path {
+                let cap = min(Self.nearbyPrefetchMaxBytes, entryReadLimitLocked(for: nearby.path))
+                if let data = try? LibArchiveReader.readCurrentEntryData(
+                    archive: archive,
+                    maxBytes: cap,
+                    entryPath: nearby.path
+                ) {
+                    recordExtractedBytesLocked(UInt64(data.count), for: nearby.path)
+                    rawCache.setObject(data as NSData, forKey: nearby.path as NSString, cost: max(1, data.count))
+                    continue
                 }
             }
 
@@ -155,6 +200,40 @@ public final class LibArchiveAssetProvider: AssetProvider, @unchecked Sendable {
             throw DocumentError.missingResource(assetID)
         }
         return try readRawData(at: idx)
+    }
+
+    private func verifySourceUnchangedLocked() throws {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: rootURL.path) else {
+            throw DocumentError.corruptedArchive("The archive has changed on disk. Reopen the document.")
+        }
+        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let fileNumber = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
+        guard size == sourceFileSize,
+              mtime == sourceModificationTimestamp,
+              fileNumber == sourceFileNumber else {
+            throw DocumentError.corruptedArchive("The archive has changed on disk. Reopen the document.")
+        }
+    }
+
+    private func remainingTotalBudgetLocked() -> UInt64 {
+        cumulativeExtractedBytes >= limits.maxTotalUncompressedSize
+            ? 0
+            : (limits.maxTotalUncompressedSize - cumulativeExtractedBytes)
+    }
+
+    private func entryReadLimitLocked(for path: String) -> UInt64 {
+        if extractedUniquePaths.contains(path) {
+            return limits.maxUncompressedEntrySize
+        }
+        return min(limits.maxUncompressedEntrySize, remainingTotalBudgetLocked())
+    }
+
+    private func recordExtractedBytesLocked(_ count: UInt64, for path: String) {
+        if extractedUniquePaths.insert(path).inserted {
+            let (sum, overflow) = cumulativeExtractedBytes.addingReportingOverflow(count)
+            cumulativeExtractedBytes = overflow ? UInt64.max : sum
+        }
     }
 
     private func resetStreamLocked() {

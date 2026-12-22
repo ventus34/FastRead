@@ -35,7 +35,7 @@ public struct ZIPSecurityLimits: Sendable {
         self.maxCompressionRatio = maxCompressionRatio
         self.maxTextCompressionRatio = max(maxCompressionRatio, maxTextCompressionRatio)
         self.ratioCheckMinUncompressedBytes = ratioCheckMinUncompressedBytes
-        self.maxScanDurationSeconds = max(1.0, maxScanDurationSeconds)
+        self.maxScanDurationSeconds = max(0.0, maxScanDurationSeconds)
     }
 
     public func effectiveMaxCompressionRatio(forPath path: String) -> Double {
@@ -202,6 +202,9 @@ public final class ZIPArchive: @unchecked Sendable {
 
         switch entry.compressionMethod {
         case 0: // Stored
+            guard entry.compressedSize == entry.uncompressedSize else {
+                throw DocumentError.corruptedArchive("Stored entry size mismatch for '\(entry.path)'")
+            }
             guard UInt64(compressedData.count) <= limits.maxUncompressedEntrySize else {
                 throw DocumentError.resourceLimitExceeded("Entry '\(entry.path)' exceeds size limit")
             }
@@ -215,23 +218,15 @@ public final class ZIPArchive: @unchecked Sendable {
                 entryPath: entry.path,
                 limits: limits
             )
+            guard UInt64(output.count) == entry.uncompressedSize else {
+                throw DocumentError.corruptedArchive("Uncompressed size mismatch for '\(entry.path)'")
+            }
 
         default:
             throw DocumentError.corruptedArchive("Unsupported ZIP compression method \(entry.compressionMethod) for '\(entry.path)'")
         }
 
-        let computedCRC = output.withUnsafeBytes { rawBuf -> UInt32 in
-            guard let base = rawBuf.bindMemory(to: Bytef.self).baseAddress else { return 0 }
-            var c: uLong = 0
-            var offset = 0
-            let maxChunk = 64 * 1024 * 1024
-            while offset < rawBuf.count {
-                let step = min(maxChunk, rawBuf.count - offset)
-                c = zlib.crc32(c, base.advanced(by: offset), uInt(step))
-                offset += step
-            }
-            return UInt32(truncatingIfNeeded: c)
-        }
+        let computedCRC = CRC32.compute(output)
 
         guard computedCRC == entry.crc32 else {
             throw DocumentError.corruptedArchive("CRC-32 mismatch for '\(entry.path)'")
@@ -413,9 +408,16 @@ public final class ZIPArchive: @unchecked Sendable {
         var cursor = 0
         var entries: [ZIPEntry] = []
         var totalDeclaredUncompressed: UInt64 = 0
+        let startedAt = Date()
         entries.reserveCapacity(min(Int(totalEntries), 4_096))
 
         while cursor < cdData.count {
+            if entries.count > 0 && entries.count & 63 == 0,
+               Date().timeIntervalSince(startedAt) > limits.maxScanDurationSeconds {
+                throw DocumentError.resourceLimitExceeded(
+                    "Archive scan exceeded time limit (\(Int(limits.maxScanDurationSeconds))s)"
+                )
+            }
             guard entries.count < limits.maxEntryCount else {
                 throw DocumentError.resourceLimitExceeded("Archive exceeds max entry limit (\(limits.maxEntryCount))")
             }
@@ -445,7 +447,7 @@ public final class ZIPArchive: @unchecked Sendable {
             }
 
             let nameData = cdData.subdata(in: varStart..<(varStart + nameLen))
-            let rawName = Self.decodeEntryName(nameData)
+            let rawName = Self.decodeEntryName(nameData, isUTF8: (gpFlag & 0x0800) != 0)
             guard let rawName else {
                 throw DocumentError.corruptedArchive("Unreadable entry filename")
             }
@@ -590,9 +592,12 @@ public final class ZIPArchive: @unchecked Sendable {
         return normalized.joined(separator: "/")
     }
 
-    private static func decodeEntryName(_ data: Data) -> String? {
+    private static func decodeEntryName(_ data: Data, isUTF8: Bool) -> String? {
         if let utf8 = String(data: data, encoding: .utf8) {
             return utf8
+        }
+        if isUTF8 {
+            return String(data: data, encoding: .isoLatin1)
         }
         if let shiftJIS = String(data: data, encoding: .shiftJIS) {
             return shiftJIS

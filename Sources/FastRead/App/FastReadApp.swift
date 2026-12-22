@@ -129,7 +129,7 @@ final class FastReadAppDelegate: NSObject, NSApplicationDelegate {
                             }
                         }
                         if FileManager.default.fileExists(atPath: targetURL.path) {
-                            self.enqueueOpen(targetURL, formatHint: nil)
+                            self.enqueueOpen(targetURL, formatHint: prefs.lastOpenDocumentFormats[path])
                         }
                     }
                 }
@@ -159,6 +159,7 @@ final class FastReadAppDelegate: NSObject, NSApplicationDelegate {
         let activeSessions = ActiveSessionRegistry.shared.activeSessions()
         var paths: [String] = []
         var bookmarks: [String: Data] = [:]
+        var formats: [String: DocumentFormat] = [:]
         for session in activeSessions {
             let path = session.identity.canonicalPath
             if !paths.contains(path) {
@@ -167,10 +168,12 @@ final class FastReadAppDelegate: NSObject, NSApplicationDelegate {
             if let bm = session.identity.securityScopedBookmark {
                 bookmarks[path] = bm
             }
+            formats[path] = session.metadata.format
         }
         var prefs = AppPreferences.shared.data
         prefs.lastOpenDocumentPaths = paths
         prefs.lastOpenDocumentBookmarks = bookmarks
+        prefs.lastOpenDocumentFormats = formats
         AppPreferences.shared.data = prefs
         AppPreferences.shared.flushNow()
         CanvasSupport.clearDragFiles()

@@ -193,6 +193,13 @@ public enum PDFImageExtractor {
             return nil
         }
 
+        // Fast pre-check on declared raw /Length before asking CoreGraphics to copy/decompress the stream.
+        var declaredLength: CGPDFInteger = 0
+        if CGPDFDictionaryGetInteger(dict, "Length", &declaredLength),
+           declaredLength > maxExtractedStreamBytes {
+            return nil
+        }
+        // Note: CoreGraphics CGPDFStreamCopyData decompresses FlateDecode before returning the buffer.
         var format: CGPDFDataFormat = .raw
         guard let cfData = CGPDFStreamCopyData(stream, &format) else { return nil }
         let rawData = cfData as Data
@@ -230,7 +237,7 @@ public enum PDFImageExtractor {
             } else {
                 finalImage = cgImage
             }
-            guard let finalImage, let pngData = try? ExportService.encodeImage(finalImage, format: .png) else {
+            guard let finalImage, let pngData = try? ImageEncoder.encode(finalImage, format: .png) else {
                 return nil
             }
             outputData = pngData
@@ -456,7 +463,8 @@ public enum PDFImageExtractor {
                     if CGPDFDictionaryGetInteger(profileDict, "N", &nInt) {
                         var fmt: CGPDFDataFormat = .raw
                         if let iccData = CGPDFStreamCopyData(profileStream, &fmt),
-                           let iccSpace = CGColorSpace(iccData: iccData) {
+                           let iccSpace = CGColorSpace(iccData: iccData),
+                           iccSpace.numberOfComponents == Int(nInt) {
                             return (iccSpace, Int(nInt))
                         }
                         switch nInt {
@@ -475,10 +483,5 @@ public enum PDFImageExtractor {
     private static func hasDictionaryOrStream(_ dict: CGPDFDictionaryRef, key: String) -> Bool {
         var obj: CGPDFObjectRef?
         return CGPDFDictionaryGetObject(dict, key, &obj)
-    }
-
-    private static func hasArray(_ dict: CGPDFDictionaryRef, key: String) -> Bool {
-        var arr: CGPDFArrayRef?
-        return CGPDFDictionaryGetArray(dict, key, &arr)
     }
 }

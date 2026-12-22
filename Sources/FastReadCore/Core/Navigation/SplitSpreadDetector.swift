@@ -3,6 +3,9 @@ import Foundation
 
 /// Keeps only small luminance profiles. No second archive pass or full-page bitmaps.
 actor SplitSpreadDetector {
+    private static let maxCachedPages = 256
+    private static let retainedPagesAfterPrune = 192
+
     private var pages: [Int: PageEdges] = [:]
     private var matches: [ReadingDirection: Set<Int>] = [:]
 
@@ -13,6 +16,11 @@ actor SplitSpreadDetector {
                 guard let first = pages[start], let second = pages[start + 1] else { continue }
                 if first.joins(right: second) { matches[.leftToRight, default: []].insert(start) }
                 if second.joins(right: first) { matches[.rightToLeft, default: []].insert(start) }
+            }
+            if pages.count > Self.maxCachedPages {
+                let kept = pages.keys.sorted { abs($0 - index) < abs($1 - index) }.prefix(Self.retainedPagesAfterPrune)
+                let keptSet = Set(kept)
+                pages = pages.filter { keptSet.contains($0.key) }
             }
         }
         var candidates: [Int] = []

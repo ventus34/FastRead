@@ -1,4 +1,6 @@
+import AppKit
 import CoreGraphics
+import CoreText
 @testable import FastReadCore
 import Foundation
 import Testing
@@ -686,5 +688,132 @@ struct CoreTests {
 
         session.unregisterContinuousKeyboardScrollHandler(ownerID: ownerB)
         #expect(session.continuousKeyboardScrollHandler == nil)
+    }
+
+    @Test("NaturalSort.sorted matches NaturalSort.compare across Unicode and numeric segments")
+    func naturalSortSortedMatchesCompare() {
+        let input = [
+            "ch10/page2.png",
+            "rozdział_10.jpg".precomposedStringWithCanonicalMapping,
+            "2.jpg",
+            "ch2/page10.png",
+            "rozdział_2.jpg".decomposedStringWithCanonicalMapping,
+            "1.jpg",
+            "a.png",
+            "A.png",
+            "ch2/page2.png"
+        ]
+        let expected = input.sorted { NaturalSort.compare($0, $1) == .orderedAscending }
+        let actual = NaturalSort.sorted(input) { $0 }
+        #expect(actual == expected)
+    }
+
+    @Test("AppPreferences recovers corrupt JSON preserving backup, protects future schemaVersion, and decodes legacy string lastExportFormat")
+    @MainActor
+    func appPreferencesRecoveryAndLegacyFormat() throws {
+        let suite = "FastReadTests.Prefs.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let key = "com.fastread.preferences.v1"
+        let backupKey = "com.fastread.preferences.v1.backup"
+
+        // 1. Legacy JSON string lastExportFormat decodes into ExportImageFormat
+        defaults.set(Data(#"{"schemaVersion":1,"lastExportFormat":"jpeg"}"#.utf8), forKey: key)
+        let legacyPrefs = AppPreferences(defaults: defaults)
+        #expect(legacyPrefs.data.lastExportFormat == .jpeg)
+        #expect(legacyPrefs.didRecoverFromCorruptStorage == false)
+
+        // 2. Corrupt JSON backs up existing bytes and preserves an existing backup under a timestamped key
+        let originalBackup = Data("existing-backup".utf8)
+        defaults.set(originalBackup, forKey: backupKey)
+        let corrupt = Data("{not-valid-json".utf8)
+        defaults.set(corrupt, forKey: key)
+        let recovered = AppPreferences(defaults: defaults)
+        #expect(recovered.didRecoverFromCorruptStorage == true)
+        #expect(defaults.data(forKey: backupKey) == originalBackup)
+        let extraBackups = defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix("\(backupKey).") }
+        #expect(extraBackups.count == 1)
+
+        // 3. Future schemaVersion must not be overwritten
+        let future = Data(#"{"schemaVersion":99,"lastExportFormat":"tiff"}"#.utf8)
+        defaults.set(future, forKey: key)
+        let futurePrefs = AppPreferences(defaults: defaults)
+        futurePrefs.data.lastExportGutter = 40
+        futurePrefs.flushNow()
+        #expect(defaults.data(forKey: key) == future)
+    }
+
+    @Test("ReadingStateStore.consumeRecoveryNotice returns notice once and next/previous search results do not flood backHistory")
+    @MainActor
+    func recoveryNoticeAndSearchHistory() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "RecoveryNotice")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let stateURL = dir.appendingPathComponent("state.json")
+        try Data("{corrupt".utf8).write(to: stateURL)
+        let store = ReadingStateStore(fileURL: stateURL)
+        let firstNotice = await store.consumeRecoveryNotice()
+        #expect(firstNotice != nil)
+        let secondNotice = await store.consumeRecoveryNotice()
+        #expect(secondNotice == nil)
+
+        // Search stepping must not append one backHistory entry per match
+        let pdfData = NSMutableData()
+        var mediaBox = CGRect(x: 0, y: 0, width: 400, height: 600)
+        let consumer = CGDataConsumer(data: pdfData)!
+        let ctx = CGContext(consumer: consumer, mediaBox: &mediaBox, nil)!
+        for i in 1...3 {
+            ctx.beginPDFPage(nil)
+            let attr = NSAttributedString(string: "Page \(i) targetword", attributes: [.font: NSFont.systemFont(ofSize: 14)])
+            ctx.textPosition = CGPoint(x: 40, y: 500)
+            CTLineDraw(CTLineCreateWithAttributedString(attr), ctx)
+            ctx.endPDFPage()
+        }
+        ctx.closePDF()
+        let pdfURL = dir.appendingPathComponent("search_hist.pdf")
+        try (pdfData as Data).write(to: pdfURL)
+
+        let cleanStore = ReadingStateStore(fileURL: dir.appendingPathComponent("clean_state.json"))
+        let session = try await ReaderSession.open(url: pdfURL, stateStore: cleanStore)
+        let initialBackCount = session.backHistory.count
+        await session.performSearch("targetword")
+        try #require(session.searchResults.count == 3)
+        let afterSearchCount = session.backHistory.count
+        #expect(afterSearchCount <= initialBackCount + 1)
+        session.nextSearchResult()
+        session.nextSearchResult()
+        session.previousSearchResult()
+        #expect(session.backHistory.count == afterSearchCount)
+    }
+
+    @Test("CoverThumbnailService expires transient failures after TTL and retries once file is readable")
+    func coverThumbnailServiceExpiresFailures() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "CoverTTL")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let img = try TestFixtures.makeSolidCGImage(width: 48, height: 64, red: 40, green: 160, blue: 90)
+        let jpg = try TestFixtures.encodeJPEG(img)
+        let cbzURL = dir.appendingPathComponent("book.cbz")
+        try TestFixtures.buildZIP(items: [.init(path: "01.jpg", data: jpg)], to: cbzURL)
+
+        let cacheDir = dir.appendingPathComponent("covers", isDirectory: true)
+        let service = CoverThumbnailService(cacheDirectory: cacheDir, failedRetryInterval: 0.05)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: cbzURL.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: cbzURL.path) }
+
+        let failedResult = await service.coverImageData(for: cbzURL, maxPixelSize: 120)
+        #expect(failedResult == nil)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: cbzURL.path)
+        // Still within TTL -> returns cached failure
+        let stillCachedFailure = await service.coverImageData(for: cbzURL, maxPixelSize: 120)
+        #expect(stillCachedFailure == nil)
+
+        // Wait past TTL -> retries and succeeds
+        try await Task.sleep(for: .milliseconds(90))
+        let recovered = await service.coverImageData(for: cbzURL, maxPixelSize: 120)
+        #expect(recovered != nil && !(recovered?.isEmpty ?? true))
     }
 }

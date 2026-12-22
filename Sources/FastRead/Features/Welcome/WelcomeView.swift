@@ -9,6 +9,7 @@ struct WelcomeView: View {
     @State private var existingPaths: Set<String> = []
     @State private var covers: [String: NSImage] = [:]
     @State private var isDropTargeted = false
+    @State private var reloadTrigger = 0
 
     var body: some View {
         HStack(spacing: 0) {
@@ -177,12 +178,12 @@ struct WelcomeView: View {
             handleDrop(providers)
         }
         .onReceive(NotificationCenter.default.publisher(for: ReadingStateStore.didChangeNotification)) { _ in
-            Task { await reloadRecentDocs() }
+            reloadTrigger += 1
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            Task { await reloadRecentDocs() }
+            reloadTrigger += 1
         }
-        .task {
+        .task(id: reloadTrigger) {
             await reloadRecentDocs()
         }
     }
@@ -262,20 +263,9 @@ struct WelcomeView: View {
     }
 
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
-        var handled = false
-        for provider in providers {
-            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                handled = true
-                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                    guard let data = item as? Data,
-                          let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
-                    Task { @MainActor in
-                        openWindow(id: "reader", value: url)
-                    }
-                }
-            }
+        CanvasSupport.loadDroppedFileURLs(from: providers) { url in
+            openWindow(id: "reader", value: url)
         }
-        return handled
     }
 
     private func iconName(for format: DocumentFormat) -> String {

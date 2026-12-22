@@ -693,7 +693,28 @@ public enum EPUBSanitizer {
         "igrave": "ì", "iacute": "í", "icirc": "î", "iuml": "ï", "ntilde": "ñ",
         "ograve": "ò", "oacute": "ó", "ocirc": "ô", "otilde": "õ", "ouml": "ö", "oslash": "ø",
         "ugrave": "ù", "uacute": "ú", "ucirc": "û", "uuml": "ü", "yacute": "ý", "yuml": "ÿ", "szlig": "ß",
-        "OElig": "Œ", "oelig": "œ", "Scaron": "Š", "scaron": "š", "Yuml": "Ÿ"
+        "OElig": "Œ", "oelig": "œ", "Scaron": "Š", "scaron": "š", "Yuml": "Ÿ",
+        // Extended HTML5 typography, arrows, Greek letters, and math symbols
+        "larr": "←", "uarr": "↑", "rarr": "→", "darr": "↓", "harr": "↔", "crarr": "↵",
+        "lArr": "⇐", "rArr": "⇒",
+        "Alpha": "Α", "Beta": "Β", "Gamma": "Γ", "Delta": "Δ", "Epsilon": "Ε", "Zeta": "Ζ",
+        "Eta": "Η", "Theta": "Θ", "Iota": "Ι", "Kappa": "Κ", "Lambda": "Λ", "Mu": "Μ",
+        "Nu": "Ν", "Xi": "Ξ", "Omicron": "Ο", "Pi": "Π", "Rho": "Ρ", "Sigma": "Σ",
+        "Tau": "Τ", "Upsilon": "Υ", "Phi": "Φ", "Chi": "Χ", "Psi": "Ψ", "Omega": "Ω",
+        "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ", "epsilon": "ε", "zeta": "ζ",
+        "eta": "η", "theta": "θ", "iota": "ι", "kappa": "κ", "lambda": "λ", "mu": "μ",
+        "nu": "ν", "xi": "ξ", "omicron": "ο", "pi": "π", "rho": "ρ", "sigmaf": "ς", "sigma": "σ",
+        "tau": "τ", "upsilon": "υ", "phi": "φ", "chi": "χ", "psi": "ψ", "omega": "ω",
+        "le": "≤", "ge": "≥", "ne": "≠", "equiv": "≡", "approx": "≈", "infin": "∞",
+        "sum": "∑", "prod": "∏", "radic": "√", "int": "∫", "part": "∂", "empty": "∅",
+        "nabla": "∇", "isin": "∈", "notin": "∉", "cap": "∩", "cup": "∪",
+        "sub": "⊂", "sup": "⊃", "sube": "⊆", "supe": "⊇", "oplus": "⊕", "otimes": "⊗",
+        "perp": "⊥", "sdot": "⋅", "micro": "µ", "not": "¬", "ordf": "ª", "ordm": "º",
+        "sup1": "¹", "sup2": "²", "sup3": "³", "brvbar": "¦", "macr": "¯", "acute": "´",
+        "cedil": "¸", "iexcl": "¡", "iquest": "¿",
+        "dagger": "†", "Dagger": "‡", "permil": "‰", "loz": "◊",
+        "spades": "♠", "clubs": "♣", "hearts": "♥", "diams": "♦",
+        "hairsp": " ", "numsp": " ", "puncsp": " ", "lrm": "\u{200E}", "rlm": "\u{200F}"
     ]
 
     private static func decodeEntityToken(_ token: String) -> Character? {

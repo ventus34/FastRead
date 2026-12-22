@@ -796,30 +796,50 @@ private final class EPUB3NavDelegate: NSObject, XMLParserDelegate {
                 textBuffer = ""
             }
         } else if local == "li", let finished = liStack.popLast() {
-            counter += 1
-            let resolvedHref: String
-            let anchor: String?
+            let locator: ReadingLocator?
             if let raw = finished.href {
                 let parts = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
                 let relPath = String(parts[0])
+                let anchor: String?
                 if parts.count > 1 {
                     let rawAnchor = String(parts[1])
                     anchor = rawAnchor.removingPercentEncoding ?? rawAnchor
                 } else {
                     anchor = nil
                 }
-                resolvedHref = relPath.isEmpty
-                    ? navPath
-                    : (EPUBSanitizer.resolvePath(relPath, relativeTo: navPath) ?? navPath)
+                if relPath.isEmpty {
+                    locator = .epub(resourceHref: navPath, anchor: anchor, textOffset: nil, progression: nil)
+                } else if let resolved = EPUBSanitizer.resolvePath(relPath, relativeTo: navPath) {
+                    locator = .epub(resourceHref: resolved, anchor: anchor, textOffset: nil, progression: nil)
+                } else {
+                    locator = nil
+                }
             } else {
-                resolvedHref = navPath
-                anchor = nil
+                // Grouping span without an <a>: point to its first child rather than nav.xhtml.
+                locator = finished.children.first?.locator
             }
 
+            guard let resolvedLocator = locator else {
+                // Skip unsafe/external or empty non-link TOC entries and promote any valid children.
+                if let parent = liStack.last {
+                    parent.children.append(contentsOf: finished.children)
+                } else {
+                    currentNavItems.append(contentsOf: finished.children)
+                }
+                return
+            }
+
+            counter += 1
+            let hrefForID: String
+            if case .epub(let h, _, _, _) = resolvedLocator {
+                hrefForID = h
+            } else {
+                hrefForID = navPath
+            }
             let item = TOCItem(
-                id: "nav-\(counter)-\(resolvedHref)",
+                id: "nav-\(counter)-\(hrefForID)",
                 title: finished.title.isEmpty ? "Untitled" : finished.title,
-                locator: .epub(resourceHref: resolvedHref, anchor: anchor, textOffset: nil, progression: nil),
+                locator: resolvedLocator,
                 children: finished.children
             )
 

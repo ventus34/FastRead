@@ -24,9 +24,9 @@ struct SettingsView: View {
 
             Section("Export Defaults") {
                 Picker("Default Export Format", selection: $preferences.data.lastExportFormat) {
-                    Text("PNG").tag("png")
-                    Text("JPEG").tag("jpeg")
-                    Text("TIFF").tag("tiff")
+                    Text("PNG").tag(ExportImageFormat.png)
+                    Text("JPEG").tag(ExportImageFormat.jpeg)
+                    Text("TIFF").tag(ExportImageFormat.tiff)
                 }
                 .pickerStyle(.segmented)
 

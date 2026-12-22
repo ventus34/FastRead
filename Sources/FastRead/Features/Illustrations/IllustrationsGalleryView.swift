@@ -405,6 +405,9 @@ struct IllustrationsGalleryView: View {
 
     private func exportOriginal(_ item: IllustrationItem) {
         let panel = NSSavePanel()
+        if let dir = CanvasSupport.resolveExportDirectoryURL(from: session.preferences) {
+            panel.directoryURL = dir
+        }
         panel.nameFieldStringValue = ExportNaming.illustrationFilename(
             bookTitle: session.metadata.title,
             oneBasedIndex: item.occurrenceIndex,
@@ -419,6 +422,8 @@ struct IllustrationsGalleryView: View {
                 try await ExportService.runCancellable {
                     try ExportService.exportOriginalBytes(raw, to: destination, sourceDocumentURL: sourceURL)
                 }
+                CanvasSupport.saveExportDirectoryBookmark(destination.deletingLastPathComponent(), to: session.preferences)
+                exportStatus = "Saved \(destination.lastPathComponent)."
             } catch is CancellationError {
                 return
             } catch {

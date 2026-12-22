@@ -20,6 +20,7 @@ struct PDFReaderCanvasView: View {
     @State private var cropRects: [Int: CGRect] = [:]
     @State private var inFlightDPI: [Int: Int] = [:]
     @State private var renderTasks: [Int: Task<Void, Never>] = [:]
+    @State private var cropTask: Task<Void, Never>?
     @State private var failedPages: Set<Int> = []
     @State private var visiblePageIndices: Set<Int> = []
     @State private var isProgrammaticScrolling = false
@@ -127,8 +128,13 @@ struct PDFReaderCanvasView: View {
             preloadVisible()
         }
         .onDisappear {
+            cropTask?.cancel()
+            cropTask = nil
+            programmaticScrollResetTask?.cancel()
+            programmaticScrollResetTask = nil
             for task in renderTasks.values { task.cancel() }
             renderTasks.removeAll()
+            inFlightDPI.removeAll()
         }
     }
 
@@ -399,26 +405,13 @@ struct PDFReaderCanvasView: View {
     }
 
     private func computeTargetSize(pointSize: CGSize, availableSize: CGSize) -> CGSize {
-        guard pointSize.width > 0, pointSize.height > 0 else { return availableSize }
-        if session.layout == .webtoon {
-            let ratio = availableSize.width / pointSize.width
-            return CGSize(width: availableSize.width, height: pointSize.height * ratio)
-        }
-        switch session.zoomMode {
-        case .fitPage:
-            let ratio = min(availableSize.width / pointSize.width, availableSize.height / pointSize.height)
-            return CGSize(width: pointSize.width * ratio, height: pointSize.height * ratio)
-        case .fitWidth:
-            let ratio = availableSize.width / pointSize.width
-            return CGSize(width: availableSize.width, height: pointSize.height * ratio)
-        case .fitHeight:
-            let ratio = availableSize.height / pointSize.height
-            return CGSize(width: pointSize.width * ratio, height: availableSize.height)
-        case .originalSize:
-            return pointSize
-        case .custom(let factor):
-            return CGSize(width: pointSize.width * factor, height: pointSize.height * factor)
-        }
+        CanvasSupport.computeTargetSize(
+            contentSize: pointSize,
+            availableSize: availableSize,
+            layout: session.layout,
+            zoomMode: session.zoomMode,
+            backingScale: 1.0
+        )
     }
 
     private func desiredRenderDPI(pointSize: CGSize?) -> Int {
@@ -476,28 +469,29 @@ struct PDFReaderCanvasView: View {
             return (idx, cg)
         }
         guard !missing.isEmpty else { return }
-        Task.detached(priority: .userInitiated) {
-            let computed = missing.map { ($0.0, ImageDecoder.detectWhiteMarginCropRect(for: $0.1)) }
-            await MainActor.run {
-                let keep = keepRange(around: session.currentPageIndex)
-                for (idx, rect) in computed where keep.contains(idx) {
-                    cropRects[idx] = rect
-                    if let entry = renderedPages[idx],
-                       let cropped = buildCroppedImage(from: entry.image, normRect: activeCropRect(for: idx) ?? rect) {
-                        croppedPages[idx] = cropped
-                    }
+        cropTask?.cancel()
+        cropTask = Task { @MainActor in
+            let computed = await Task.detached(priority: .userInitiated) {
+                missing.map { ($0.0, ImageDecoder.detectWhiteMarginCropRect(for: $0.1)) }
+            }.value
+            guard !Task.isCancelled else { return }
+            let keep = keepRange(around: session.currentPageIndex)
+            for (idx, rect) in computed where keep.contains(idx) {
+                cropRects[idx] = rect
+                if let entry = renderedPages[idx],
+                   let cropped = buildCroppedImage(from: entry.image, normRect: activeCropRect(for: idx) ?? rect) {
+                    croppedPages[idx] = cropped
                 }
             }
         }
     }
 
     private func keepRange(around center: Int) -> Set<Int> {
-        guard session.totalPages > 0 else { return [] }
-        let lo = max(0, center - 3)
-        let hi = min(session.totalPages - 1, center + 3)
-        var keep = Set(lo...hi)
-        keep.formUnion(visiblePageIndices)
-        return keep
+        CanvasSupport.keepRange(
+            around: center,
+            totalPages: session.totalPages,
+            visible: visiblePageIndices
+        )
     }
 
     private func pruneCache(around center: Int) {

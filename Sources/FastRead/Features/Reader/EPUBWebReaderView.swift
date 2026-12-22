@@ -99,6 +99,8 @@ final class EPUBWebCanvas: NSView {
     let webViews: [FastReadWKWebView]
     private(set) var displayedWebView: FastReadWKWebView?
     private let frameCover = FrameCover()
+    var onBoundsBecameNonZero: (() -> Void)?
+    private var hadNonZeroBounds = false
 
     init(configuration: WKWebViewConfiguration) {
         webViews = [
@@ -158,6 +160,26 @@ final class EPUBWebCanvas: NSView {
         frameCover.image = nil
     }
 
+    override func layout() {
+        super.layout()
+        notifyBoundsIfNeeded()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        notifyBoundsIfNeeded()
+    }
+
+    private func notifyBoundsIfNeeded() {
+        let isNonZero = bounds.width > 0 && bounds.height > 0
+        if isNonZero && !hadNonZeroBounds {
+            hadNonZeroBounds = true
+            onBoundsBecameNonZero?()
+        } else if !isNonZero {
+            hadNonZeroBounds = false
+        }
+    }
+
     private func fillCanvas(with view: NSView) {
         view.translatesAutoresizingMaskIntoConstraints = false
         addSubview(view)
@@ -204,6 +226,9 @@ struct EPUBWebReaderView: NSViewRepresentable {
 
         let canvas = EPUBWebCanvas(configuration: config)
         coordinator.canvas = canvas
+        canvas.onBoundsBecameNonZero = { [weak coordinator] in
+            coordinator?.handleBoundsBecameNonZero()
+        }
         canvas.setBackgroundColor(presentation.palette.backgroundColor)
         for webView in canvas.webViews {
             webView.navigationDelegate = coordinator
@@ -231,7 +256,7 @@ struct EPUBWebReaderView: NSViewRepresentable {
         session.epubWebStepHandler = { [weak coordinator] delta in
             coordinator?.stepInDocument(delta: delta, byPage: true) ?? false
         }
-        session.continuousKeyboardScrollHandler = { [weak coordinator] delta, byPage in
+        session.registerContinuousKeyboardScrollHandler(ownerID: coordinator.keyboardOwnerID) { [weak coordinator] delta, byPage in
             coordinator?.stepInDocument(delta: delta, byPage: byPage) ?? false
         }
 
@@ -295,7 +320,7 @@ struct EPUBWebReaderView: NSViewRepresentable {
         coordinator.session.openSupplementalEPUBResourceHandler = nil
         coordinator.session.clearEPUBSearchHighlightHandler = nil
         coordinator.session.isDisplayingSupplementalEPUBPage = false
-        coordinator.session.continuousKeyboardScrollHandler = nil
+        coordinator.session.unregisterContinuousKeyboardScrollHandler(ownerID: coordinator.keyboardOwnerID)
         coordinator.session.captureWebSnapshotHandler = nil
         coordinator.session.captureEPUBSelectionHandler = nil
         coordinator.cancelPendingPage()
@@ -325,10 +350,12 @@ struct EPUBWebReaderView: NSViewRepresentable {
 
         let session: ReaderSession
         let epubEngine: EPUBDocumentEngine
+        let keyboardOwnerID = UUID()
         weak var canvas: EPUBWebCanvas?
         var presentation: EPUBReaderPresentation
 
         var isContentRuleListInstalled = false
+        private var needsRetryOnValidBounds = false
         private var pendingPage: PendingPage?
         private var preparation: Task<Void, Never>?
         private var displayedSpineIndex: Int?
@@ -341,6 +368,12 @@ struct EPUBWebReaderView: NSViewRepresentable {
             self.session = session
             self.epubEngine = epubEngine
             self.presentation = presentation
+        }
+
+        func handleBoundsBecameNonZero() {
+            guard needsRetryOnValidBounds else { return }
+            needsRetryOnValidBounds = false
+            syncNavigationAndAppearance()
         }
 
         func syncNavigationAndAppearance() {
@@ -369,6 +402,7 @@ struct EPUBWebReaderView: NSViewRepresentable {
                 guard failedRequestID != requestID,
                       let href = epubEngine.spineHref(at: targetIndex),
                       let url = EPUBResourceURL.make(archivePath: href) else { return }
+                needsRetryOnValidBounds = false
                 loadPage(at: url, spineIndex: targetIndex)
                 return
             }
@@ -464,6 +498,7 @@ struct EPUBWebReaderView: NSViewRepresentable {
         }
 
         func openSupplementalResource(href: String, fragment: String?) -> Bool {
+            guard isContentRuleListInstalled else { return false }
             guard let resourceURL = EPUBResourceURL.make(archivePath: href),
                   var components = URLComponents(url: resourceURL, resolvingAgainstBaseURL: false) else { return false }
             components.fragment = fragment
@@ -554,7 +589,21 @@ struct EPUBWebReaderView: NSViewRepresentable {
             }
 
             if clickedInDisplayedPage, let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
-                NSWorkspace.shared.open(url)
+                let alert = NSAlert()
+                alert.messageText = "Open External Link?"
+                alert.informativeText = "This link points outside the book:\n\(url.absoluteString)"
+                alert.addButton(withTitle: "Open Link")
+                alert.addButton(withTitle: "Cancel")
+                alert.alertStyle = .informational
+                if let window = canvas?.window {
+                    alert.beginSheetModal(for: window) { response in
+                        if response == .alertFirstButtonReturn {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                } else if alert.runModal() == .alertFirstButtonReturn {
+                    NSWorkspace.shared.open(url)
+                }
             }
             decisionHandler(.cancel)
         }
@@ -593,15 +642,18 @@ struct EPUBWebReaderView: NSViewRepresentable {
         private func prepareAndDisplay(_ page: PendingPage, in webView: WKWebView) async throws {
             var installedPresentation: EPUBReaderPresentation?
             var attempts = 0
+            var lastViewportWasZero = false
             while !Task.isCancelled, pendingPage?.navigation === page.navigation, attempts < 8 {
                 attempts += 1
                 let requestedPresentation = presentation
                 let requestID = session.navigationRequestID
                 let viewport = webView.bounds.size
                 if viewport.width <= 0 || viewport.height <= 0 {
+                    lastViewportWasZero = true
                     try await Task.sleep(for: .milliseconds(16))
                     continue
                 }
+                lastViewportWasZero = false
 
                 var preparedFrameState: String?
                 if page.spineIndex != nil {
@@ -679,6 +731,10 @@ struct EPUBWebReaderView: NSViewRepresentable {
                     syncNavigationAndAppearance()
                     return
                 }
+                if webView.bounds.width <= 0 || webView.bounds.height <= 0 {
+                    lastViewportWasZero = true
+                    continue
+                }
                 if webView.bounds.size != viewport && attempts < 8 { continue }
                 if page.spineIndex != nil, (requestID != session.navigationRequestID || requestedPresentation != presentation) && attempts < 8 {
                     continue
@@ -713,8 +769,29 @@ struct EPUBWebReaderView: NSViewRepresentable {
             if pendingPage?.navigation === page.navigation {
                 pendingPage = nil
                 preparation = nil
-                failedRequestID = session.navigationRequestID
-                session.errorBannerMessage = "Unable to finish preparing this EPUB section for display."
+                let currentSize = webView.bounds.size
+                let hasValidBounds = currentSize.width > 0 && currentSize.height > 0
+                if !hasValidBounds {
+                    needsRetryOnValidBounds = true
+                } else if lastViewportWasZero {
+                    // Bounds became non-zero during the final attempt's sleep after onBoundsBecameNonZero already fired.
+                    needsRetryOnValidBounds = false
+                    if page.spineIndex != nil {
+                        syncNavigationAndAppearance()
+                    } else if let url = webView.url {
+                        if let anchor = page.anchor, !anchor.isEmpty,
+                           var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                           components.fragment == nil {
+                            components.fragment = anchor
+                            loadPage(at: components.url ?? url, spineIndex: nil)
+                        } else {
+                            loadPage(at: url, spineIndex: nil)
+                        }
+                    }
+                } else {
+                    failedRequestID = session.navigationRequestID
+                    session.errorBannerMessage = "Unable to finish preparing this EPUB section for display."
+                }
             }
         }
 

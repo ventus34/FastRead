@@ -360,4 +360,169 @@ struct ArchiveSecurityTests {
         #expect(try provider.readRawData(at: 1) == png)
         #expect(try provider.readRawData(at: 0) == png)
     }
+
+    @Test("ZIP rejects stored and deflate uncompressed size mismatches, respects UTF-8 gpFlag, and enforces scan duration")
+    func zipSizeMismatchUTF8FlagAndScanDuration() throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "ZipHardening")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Stored size mismatch
+        let storedURL = dir.appendingPathComponent("stored_mismatch.zip")
+        try TestFixtures.buildZIP(items: [
+            .init(path: "a.bin", data: Data(repeating: 0x11, count: 16), deflate: false)
+        ], to: storedURL)
+        var storedBytes = try Data(contentsOf: storedURL)
+        if let cdPos = storedBytes.range(of: Data([0x50, 0x4B, 0x01, 0x02]))?.lowerBound {
+            // uncompressedSize at cdPos + 24 -> claim 32 instead of 16
+            storedBytes[cdPos + 24] = 32
+        }
+        try storedBytes.write(to: storedURL)
+        let storedZip = try ZIPArchive(url: storedURL)
+        let storedEntry = try #require(storedZip.entry(for: "a.bin"))
+        #expect(throws: (any Error).self) {
+            _ = try storedZip.readEntryData(storedEntry)
+        }
+
+        // 2. Deflate uncompressed size mismatch
+        let deflateURL = dir.appendingPathComponent("deflate_mismatch.zip")
+        try TestFixtures.buildZIP(items: [
+            .init(path: "b.bin", data: Data(repeating: 0x22, count: 1024), deflate: true)
+        ], to: deflateURL)
+        var deflateBytes = try Data(contentsOf: deflateURL)
+        if let cdPos = deflateBytes.range(of: Data([0x50, 0x4B, 0x01, 0x02]))?.lowerBound {
+            // uncompressedSize at cdPos + 24 -> claim 2048 instead of 1024
+            deflateBytes[cdPos + 24] = 0x00
+            deflateBytes[cdPos + 25] = 0x08
+            deflateBytes[cdPos + 26] = 0x00
+            deflateBytes[cdPos + 27] = 0x00
+        }
+        try deflateBytes.write(to: deflateURL)
+        let deflateZip = try ZIPArchive(url: deflateURL)
+        let deflateEntry = try #require(deflateZip.entry(for: "b.bin"))
+        #expect(throws: (any Error).self) {
+            _ = try deflateZip.readEntryData(deflateEntry)
+        }
+
+        // 3. UTF-8 general purpose flag (bit 11 = 0x0800) with invalid UTF-8 falls back to ISO-Latin-1
+        let utf8URL = dir.appendingPathComponent("utf8_flag.zip")
+        try TestFixtures.buildZIP(items: [
+            .init(path: "cafx.txt", data: Data([1, 2, 3]))
+        ], to: utf8URL)
+        var utf8Bytes = try Data(contentsOf: utf8URL)
+        if let cdPos = utf8Bytes.range(of: Data([0x50, 0x4B, 0x01, 0x02]))?.lowerBound {
+            utf8Bytes[cdPos + 9] |= 0x08 // set bit 11 (UTF-8 flag)
+            utf8Bytes[cdPos + 46 + 3] = 0xE9 // "café.txt" in Latin-1
+        }
+        try utf8Bytes.write(to: utf8URL)
+        let utf8Zip = try ZIPArchive(url: utf8URL)
+        #expect(utf8Zip.entries.first?.path == "café.txt")
+
+        // 4. maxScanDurationSeconds enforced during central directory parsing (checked every 64 entries)
+        let manyURL = dir.appendingPathComponent("many.zip")
+        let manyItems = (0..<70).map { i in
+            TestFixtures.ZIPBuildItem(path: "p\(i).jpg", data: Data([1, 2, 3]))
+        }
+        try TestFixtures.buildZIP(items: manyItems, to: manyURL)
+        let zeroScanLimit = ZIPSecurityLimits(maxScanDurationSeconds: 0)
+        #expect {
+            _ = try ZIPArchive(url: manyURL, limits: zeroScanLimit)
+        } throws: { error in
+            if case DocumentError.resourceLimitExceeded = error { return true }
+            return false
+        }
+    }
+
+    @Test("LibArchiveAssetProvider detects replaced archive on stream rewind and enforces cumulative byte budget")
+    func libArchiveDetectsReplacementAndCumulativeBudget() throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "CB7Replace")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let img1 = try TestFixtures.makeSolidCGImage(width: 40, height: 40, red: 255, green: 0, blue: 0)
+        let img2 = try TestFixtures.makeSolidCGImage(width: 40, height: 40, red: 0, green: 255, blue: 0)
+        let png1 = try TestFixtures.encodePNG(img1)
+        let png2 = try TestFixtures.encodePNG(img2)
+
+        // 1. Real stream rewind replacement detection:
+        // Use 6 entries so reading index 5 skips index 0 outside nearbyPrefetchWindow (4), keeping index 0 uncached.
+        let cb7URL = dir.appendingPathComponent("mutable.cb7")
+        try TestFixtures.buildCB7(items: [
+            .init(path: "01.png", data: png1),
+            .init(path: "02.png", data: png2),
+            .init(path: "03.png", data: png1),
+            .init(path: "04.png", data: png2),
+            .init(path: "05.png", data: png1),
+            .init(path: "06.png", data: png2)
+        ], to: cb7URL)
+
+        let provider = try LibArchiveAssetProvider(url: cb7URL)
+        #expect(try provider.readRawData(at: 5) == png2)
+
+        // Replace archive on disk after stream cursor is at the end (raw index 6)
+        let replacementURL = dir.appendingPathComponent("replacement.cb7")
+        try TestFixtures.buildCB7(items: [
+            .init(path: "01.png", data: png2),
+            .init(path: "02.png", data: png1),
+            .init(path: "03.png", data: png2)
+        ], to: replacementURL)
+        try FileManager.default.removeItem(at: cb7URL)
+        try FileManager.default.moveItem(at: replacementURL, to: cb7URL)
+
+        #expect {
+            _ = try provider.readRawData(at: 0)
+        } throws: { error in
+            if case DocumentError.corruptedArchive = error { return true }
+            return false
+        }
+
+        // 2. Scan-time cumulative byte budget rejection
+        let budgetCB7 = dir.appendingPathComponent("budget.cb7")
+        let bigA = Data(repeating: 0xAA, count: 800)
+        let bigB = Data(repeating: 0xBB, count: 800)
+        try TestFixtures.buildCB7(items: [
+            .init(path: "01.png", data: bigA),
+            .init(path: "02.png", data: bigB)
+        ], to: budgetCB7)
+        let tightBudget = ZIPSecurityLimits(maxUncompressedEntrySize: 2000, maxTotalUncompressedSize: 1000)
+        #expect {
+            _ = try LibArchiveAssetProvider(url: budgetCB7, limits: tightBudget)
+        } throws: { error in
+            if case DocumentError.resourceLimitExceeded = error { return true }
+            return false
+        }
+
+        // 3. Runtime cumulative decompression budget enforcement (bypassing scan-time limit)
+        let runtimeProvider = try LibArchiveAssetProvider(
+            url: budgetCB7,
+            scanLimits: .default,
+            runtimeLimits: tightBudget
+        )
+        #expect(try runtimeProvider.readRawData(at: 0) == bigA)
+        #expect {
+            _ = try runtimeProvider.readRawData(at: 1)
+        } throws: { error in
+            if case DocumentError.resourceLimitExceeded = error { return true }
+            return false
+        }
+    }
+
+    @Test("FolderAssetProvider finds ComicInfo.xml one subfolder deep and skips non-image files")
+    func folderFindsNestedComicInfo() throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "FolderComicInfo")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let root = dir.appendingPathComponent("MangaRoot", isDirectory: true)
+        let sub = root.appendingPathComponent("Volume1", isDirectory: true)
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+
+        let img = try TestFixtures.makeSolidCGImage(width: 30, height: 40, red: 50, green: 100, blue: 150)
+        try TestFixtures.encodePNG(img).write(to: sub.appendingPathComponent("01.png"))
+        try Data("<ComicInfo><Title>Nested Vol 1</Title><Manga>Yes</Manga></ComicInfo>".utf8)
+            .write(to: sub.appendingPathComponent("ComicInfo.xml"))
+        try Data("readme".utf8).write(to: root.appendingPathComponent("notes.txt"))
+
+        let provider = try FolderAssetProvider(folderURL: root)
+        #expect(provider.entries.count == 1)
+        #expect(provider.comicInfo?.title == "Nested Vol 1")
+        #expect(provider.comicInfo?.isMangaRTL == true)
+    }
 }

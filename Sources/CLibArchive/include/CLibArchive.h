@@ -1,6 +1,13 @@
 #ifndef FASTREAD_CLIBARCHIVE_H
 #define FASTREAD_CLIBARCHIVE_H
 
+/*
+ * macOS ships /usr/lib/libarchive.2.dylib in the OS runtime, but standard Xcode /
+ * CommandLineTools SDKs do not include <archive.h> or <archive_entry.h>.
+ * These declarations mirror the stable libarchive.2 C ABI used by FastRead.
+ * Keep signatures synchronized when bumping minimum macOS or auditing SDK updates.
+ */
+
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>

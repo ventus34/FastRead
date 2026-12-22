@@ -1,7 +1,6 @@
 import CoreGraphics
 import CryptoKit
 import Foundation
-@preconcurrency import PDFKit
 
 public actor CoverThumbnailService {
     public static let shared = CoverThumbnailService()
@@ -9,12 +8,16 @@ public actor CoverThumbnailService {
     private let cacheDirectory: URL
     private let memoryCache = NSCache<NSString, NSData>()
     private var inFlight: [String: Task<Data?, Never>] = [:]
+    private var failedCacheKeys: [String: Date] = [:]
+    private let failedRetryInterval: TimeInterval
+    private let maxFailedKeys = 256
     private let maxConcurrentExtractions = 4
     private var activeExtractions = 0
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private var writesSincePrune = 0
 
-    public init(cacheDirectory: URL? = nil) {
+    public init(cacheDirectory: URL? = nil, failedRetryInterval: TimeInterval = 30) {
+        self.failedRetryInterval = max(0, failedRetryInterval)
         if let cacheDirectory {
             self.cacheDirectory = cacheDirectory
         } else {
@@ -29,13 +32,23 @@ public actor CoverThumbnailService {
     }
 
     public func coverImageData(for url: URL, maxPixelSize: Int = 240) async -> Data? {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+
         let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
-        guard let cacheKey = await computeCacheKey(for: resolved, maxPixelSize: maxPixelSize) else {
+        guard let cacheInfo = await computeCacheKey(for: resolved, maxPixelSize: maxPixelSize) else {
             return nil
         }
+        let cacheKey = cacheInfo.key
 
         if let mem = memoryCache.object(forKey: cacheKey as NSString) {
             return mem as Data
+        }
+        if let failedAt = failedCacheKeys[cacheKey] {
+            if Date().timeIntervalSince(failedAt) < failedRetryInterval {
+                return nil
+            }
+            failedCacheKeys.removeValue(forKey: cacheKey)
         }
 
         let diskURL = cacheDirectory.appendingPathComponent("\(cacheKey).jpg")
@@ -48,19 +61,28 @@ public actor CoverThumbnailService {
             return await existing.value
         }
 
+        let firstFolderImageURL = cacheInfo.firstFolderImageURL
         let task = Task.detached(priority: .utility) { () -> Data? in
             await self.acquireSlot()
-            defer { Task { await self.releaseSlot() } }
-            guard let cg = Self.extractCoverCGImage(url: resolved, maxPixelSize: maxPixelSize) else {
-                return nil
+            let data: Data?
+            if let cg = Self.extractCoverCGImage(
+                url: resolved,
+                maxPixelSize: maxPixelSize,
+                preScannedFolderCoverURL: firstFolderImageURL
+            ) {
+                data = try? ImageEncoder.encode(cg, format: .jpeg, jpegQuality: 0.84)
+            } else {
+                data = nil
             }
-            return try? ExportService.encodeImage(cg, format: .jpeg, jpegQuality: 0.84)
+            await self.releaseSlot()
+            return data
         }
         inFlight[cacheKey] = task
         let generated = await task.value
         inFlight.removeValue(forKey: cacheKey)
 
         if let generated, !generated.isEmpty {
+            failedCacheKeys.removeValue(forKey: cacheKey)
             memoryCache.setObject(generated as NSData, forKey: cacheKey as NSString, cost: generated.count)
             try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
             try? generated.write(to: diskURL, options: .atomic)
@@ -69,8 +91,23 @@ public actor CoverThumbnailService {
                 writesSincePrune = 0
                 pruneDiskCacheIfNeeded()
             }
+        } else {
+            recordFailure(forKey: cacheKey)
         }
         return generated
+    }
+
+    private func recordFailure(forKey key: String) {
+        let now = Date()
+        failedCacheKeys[key] = now
+        if failedCacheKeys.count > maxFailedKeys {
+            let cutoff = now.addingTimeInterval(-failedRetryInterval)
+            failedCacheKeys = failedCacheKeys.filter { $0.value > cutoff }
+            while failedCacheKeys.count > maxFailedKeys,
+                  let oldest = failedCacheKeys.min(by: { $0.value < $1.value })?.key {
+                failedCacheKeys.removeValue(forKey: oldest)
+            }
+        }
     }
 
     private func acquireSlot() async {
@@ -119,7 +156,7 @@ public actor CoverThumbnailService {
         }
     }
 
-    private func computeCacheKey(for resolved: URL, maxPixelSize: Int) async -> String? {
+    private func computeCacheKey(for resolved: URL, maxPixelSize: Int) async -> (key: String, firstFolderImageURL: URL?)? {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDir) else {
             return nil
@@ -129,7 +166,10 @@ public actor CoverThumbnailService {
                 Self.computeDirectoryCacheKey(for: resolved, maxPixelSize: maxPixelSize)
             }.value
         }
-        return Self.computeRegularFileCacheKey(for: resolved, maxPixelSize: maxPixelSize)
+        guard let key = Self.computeRegularFileCacheKey(for: resolved, maxPixelSize: maxPixelSize) else {
+            return nil
+        }
+        return (key, nil)
     }
 
     private static func computeRegularFileCacheKey(for resolved: URL, maxPixelSize: Int) -> String? {
@@ -142,30 +182,37 @@ public actor CoverThumbnailService {
         return SHA256.hash(data: Data(raw.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func computeDirectoryCacheKey(for resolved: URL, maxPixelSize: Int) -> String? {
+    private static func computeDirectoryCacheKey(for resolved: URL, maxPixelSize: Int) -> (key: String, firstFolderImageURL: URL?)? {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: resolved.path) else {
             return nil
         }
         let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
         let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
         var extra = ""
+        var firstImageURL: URL?
         if let scanned = try? FolderAssetProvider.scanImages(in: resolved),
            let first = scanned.first {
             extra = "|\(first.entry.relativePath)|\(first.entry.byteSize)|\(first.modificationTimestamp)"
+            firstImageURL = first.url
         }
         let raw = "\(resolved.path)|\(size)|\(mtime)|\(maxPixelSize)\(extra)"
-        return SHA256.hash(data: Data(raw.utf8)).map { String(format: "%02x", $0) }.joined()
+        let key = SHA256.hash(data: Data(raw.utf8)).map { String(format: "%02x", $0) }.joined()
+        return (key, firstImageURL)
     }
 
-    private static func extractCoverCGImage(url: URL, maxPixelSize: Int) -> CGImage? {
+    private static func extractCoverCGImage(
+        url: URL,
+        maxPixelSize: Int,
+        preScannedFolderCoverURL: URL?
+    ) -> CGImage? {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
             return nil
         }
 
         if isDir.boolValue {
-            guard let provider = try? FolderAssetProvider(folderURL: url),
-                  let raw = try? provider.readRawData(at: 0) else { return nil }
+            guard let coverURL = preScannedFolderCoverURL,
+                  let raw = try? Data(contentsOf: coverURL) else { return nil }
             return try? ImageDecoder.decodeThumbnail(data: raw, maxPixelSize: maxPixelSize)
         }
 
@@ -181,64 +228,36 @@ public actor CoverThumbnailService {
             return try? ImageDecoder.decodeThumbnail(data: raw, maxPixelSize: maxPixelSize)
 
         case "pdf":
-            guard let pdf = PDFDocument(url: url),
-                  !pdf.isLocked,
-                  let page = pdf.page(at: 0) else { return nil }
-            let bounds = page.bounds(for: .cropBox)
-            let rot = ((page.rotation % 360) + 360) % 360
-            let sizePt = (rot == 90 || rot == 270)
-                ? CGSize(width: bounds.height, height: bounds.width)
-                : bounds.size
-            let maxPt = max(1.0, max(sizePt.width, sizePt.height))
-            let scale = Double(max(32, maxPixelSize)) / maxPt
-            let pixelW = max(1, Int((sizePt.width * scale).rounded()))
-            let pixelH = max(1, Int((sizePt.height * scale).rounded()))
-            guard (try? ImageDecoder.validateDimensions(width: pixelW, height: pixelH)) != nil else { return nil }
-            guard let srgb = CGColorSpace(name: CGColorSpace.sRGB),
-                  let ctx = CGContext(
-                    data: nil,
-                    width: pixelW,
-                    height: pixelH,
-                    bitsPerComponent: 8,
-                    bytesPerRow: 0,
-                    space: srgb,
-                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-                  ) else { return nil }
-            ctx.interpolationQuality = .high
-            ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
-            ctx.fill(CGRect(x: 0, y: 0, width: pixelW, height: pixelH))
-            ctx.saveGState()
-            ctx.scaleBy(x: scale, y: scale)
-            page.draw(with: .cropBox, to: ctx)
-            ctx.restoreGState()
-            return ctx.makeImage()
+            return PDFDocumentEngine.renderCoverThumbnail(url: url, maxPixelSize: maxPixelSize)
 
         case "epub":
-            guard let epub = try? EPUBDocumentEngine(url: url) else { return nil }
-            let pkg = epub.package
+            guard let archive = try? ZIPArchive(url: url),
+                  let pkg = try? EPUBParser.parse(archive: archive, fallbackTitle: url.deletingPathExtension().lastPathComponent) else {
+                return nil
+            }
             if let coverHref = pkg.coverHref,
-               let entry = epub.archive.entry(for: coverHref),
-               let raw = try? epub.archive.readEntryData(entry),
+               let entry = archive.entry(for: coverHref),
+               let raw = try? archive.readEntryData(entry),
                let thumb = try? ImageDecoder.decodeThumbnail(data: raw, maxPixelSize: maxPixelSize) {
                 return thumb
             }
             for item in pkg.spine {
                 if let path = item.directImageAssetPath,
-                   let entry = epub.archive.entry(for: path),
-                   let raw = try? epub.archive.readEntryData(entry),
+                   let entry = archive.entry(for: path),
+                   let raw = try? archive.readEntryData(entry),
                    let thumb = try? ImageDecoder.decodeThumbnail(data: raw, maxPixelSize: maxPixelSize) {
                     return thumb
                 }
             }
-            // Fallback: first image in manifest or first spine XHTML image ref
+            // Fallback: first spine XHTML image reference
             for item in pkg.spine {
-                if let entry = epub.archive.entry(for: item.href),
-                   let data = try? epub.archive.readEntryData(entry),
+                if let entry = archive.entry(for: item.href),
+                   let data = try? archive.readEntryData(entry),
                    let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
                     for ref in EPUBParser.extractImageReferences(fromHTML: html) {
                         if let resolvedPath = EPUBSanitizer.resolvePath(ref, relativeTo: item.href),
-                           let imgEntry = epub.archive.entry(for: resolvedPath),
-                           let raw = try? epub.archive.readEntryData(imgEntry),
+                           let imgEntry = archive.entry(for: resolvedPath),
+                           let raw = try? archive.readEntryData(imgEntry),
                            let thumb = try? ImageDecoder.decodeThumbnail(data: raw, maxPixelSize: maxPixelSize) {
                             return thumb
                         }

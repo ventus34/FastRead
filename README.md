@@ -24,6 +24,8 @@ Open **Typography & Theme** (`Aa`) to choose from System, Paper, Sepia, Dark, an
 ## Supported Formats
 
 - **CBZ** (`.cbz`, `.zip` image archives)
+- **CBR** (`.cbr`, `.rar` image archives via `libarchive`)
+- **CB7** (`.cb7`, `.7z` image archives via `libarchive`)
 - **Image Folders** (loose pages and illustrations, naturally sorted `1, 2, 10`)
 - **PDF** (via PDFKit & CoreGraphics high-DPI rendering, outline TOC, text search)
 - **EPUB Fixed-Layout** (EPUB 2/3, RTL/LTR, single-image lossless asset extraction + WebKit fallback for composite XHTML/SVG pages)
@@ -56,7 +58,7 @@ Open **Typography & Theme** (`Aa`) to choose from System, Paper, Sepia, Dark, an
 | `S` | Shift page pairing |
 | `⌘ E` | Export current page / spread |
 | `⌘ ⇧ E` | Export spread |
-| `⌘ +` / `⌘ -` / `⌘ 0` | Zoom / font size in, out, reset |
+| `⌘ =` / `⌘ -` / `⌘ 0` | Zoom / font size in, out, reset |
 | `⌘ F` | Find in book |
 | `⌘ G` | Go to page |
 | `⌘ B` | Toggle bookmark |
@@ -79,4 +81,4 @@ swift test
 ./scripts/build-app.sh
 ```
 
-Note on CommandLineTools-only macOS hosts without Xcode: `scripts/build-app.sh` automatically selects `MacOSX26.5.sdk` if present and passes `-F /Library/Developer/CommandLineTools/Library/Developer/Frameworks` when needed.
+Note on CommandLineTools-only macOS hosts without Xcode: `scripts/build-app.sh` automatically selects `MacOSX26.5.sdk` if present, passes `-F /Library/Developer/CommandLineTools/Library/Developer/Frameworks` when needed, and ad-hoc signs the bundle (`codesign --sign -`). For direct SwiftPM invocations on such hosts, pass `SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk` and `--build-system native` (if SwiftBuild cannot access the working directory in a restricted sandbox).

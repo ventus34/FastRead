@@ -1,6 +1,7 @@
 import CoreGraphics
 @testable import FastReadCore
 import Foundation
+import ImageIO
 import Testing
 
 @Suite("Export Pipeline & Spread Composition Tests")
@@ -322,5 +323,88 @@ struct ExportTests {
         await #expect(throws: CancellationError.self) {
             _ = try await task.value
         }
+    }
+
+    @Test("exportSubsetCBZ with requireOriginal throws when original payload is missing")
+    @MainActor
+    func subsetCBZRequireOriginalThrows() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "SubsetRequireOrig")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let src = dir.appendingPathComponent("src.pdf")
+        try TestFixtures.makeSyntheticPDF(to: src)
+        let dest = dir.appendingPathComponent("out.cbz")
+
+        await #expect {
+            try await DocumentSubsetExporter.exportSubsetCBZ(
+                pageIndices: [0],
+                sourceURL: src,
+                destinationURL: dest,
+                format: .png,
+                jpegQuality: 0.9,
+                preferOriginal: true,
+                requireOriginal: true,
+                originalPayload: { _ in nil },
+                renderPage: { _ in
+                    try TestFixtures.makeSolidCGImage(width: 20, height: 20, red: 255, green: 0, blue: 0)
+                }
+            )
+        } throws: { error in
+            if case DocumentError.exportFailed = error { return true }
+            return false
+        }
+        #expect(!FileManager.default.fileExists(atPath: dest.path))
+    }
+
+    @Test("canRenderSpreadExport checks both pages in mixed fixed-layout EPUB")
+    @MainActor
+    func mixedFixedEPUBSpreadExportEligibility() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "MixedFixedSpread")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let img1 = try TestFixtures.makeSolidCGImage(width: 200, height: 300, red: 180, green: 60, blue: 60)
+        let img2 = try TestFixtures.makeSolidCGImage(width: 200, height: 300, red: 60, green: 180, blue: 60)
+        let epubURL = dir.appendingPathComponent("mixed.epub")
+        try TestFixtures.makeFixedLayoutRTLEPUB(
+            to: epubURL,
+            page1JPEG: try TestFixtures.encodeJPEG(img1),
+            page2PNG: try TestFixtures.encodePNG(img2)
+        )
+
+        let store = ReadingStateStore(fileURL: dir.appendingPathComponent("state.json"))
+        let session = try await ReaderSession.open(url: epubURL, stateStore: store)
+        #expect(session.canRenderExport(forPage: 0) == true)
+        #expect(session.canRenderExport(forPage: 1) == false)
+        #expect(session.canRenderSpreadExport(leftPageIndex: 0, rightPageIndex: 1) == false)
+        #expect(session.canRenderSpreadExport(leftPageIndex: 0, rightPageIndex: 0) == true)
+    }
+
+    @Test("ImageEncoder preserves 16-bit depth for PNG exports")
+    func imageEncoderPreserves16BitPNG() throws {
+        let srgb = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        #if _endian(little)
+        let byteOrder16 = CGBitmapInfo.byteOrder16Little.rawValue
+        #else
+        let byteOrder16 = CGBitmapInfo.byteOrder16Big.rawValue
+        #endif
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | byteOrder16
+        let ctx = try #require(CGContext(
+            data: nil,
+            width: 16,
+            height: 16,
+            bitsPerComponent: 16,
+            bytesPerRow: 16 * 8,
+            space: srgb,
+            bitmapInfo: bitmapInfo
+        ))
+        ctx.setFillColor(red: 0.2, green: 0.5, blue: 0.8, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+        let img16 = try #require(ctx.makeImage())
+        #expect(img16.bitsPerComponent == 16)
+
+        let pngData = try ImageEncoder.encode(img16, format: .png)
+        let source = try #require(CGImageSourceCreateWithData(pngData as CFData, nil))
+        let decoded = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        #expect(decoded.bitsPerComponent == 16)
     }
 }

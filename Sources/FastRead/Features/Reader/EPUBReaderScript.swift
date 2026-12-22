@@ -367,17 +367,50 @@ enum EPUBReaderScript {
       return range;
     }
 
+    function foldSearchString(str) {
+      let folded = '';
+      const starts = [];
+      const ends = [];
+      for (let i = 0; i < str.length; ) {
+        const cp = str.codePointAt(i);
+        const charLen = cp > 0xFFFF ? 2 : 1;
+        const piece = str.slice(i, i + charLen).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+        for (let j = 0; j < piece.length; j++) {
+          starts.push(i);
+          ends.push(i + charLen);
+        }
+        folded += piece;
+        i += charLen;
+      }
+      return { folded, starts, ends };
+    }
+
     function revealMatch(needle, occurrence) {
       clearSearchHighlight();
       if (!needle) return false;
       const text = normalizedDocumentText();
       let index = 0;
+      let matchLength = needle.length;
+      let found = true;
       for (let match = 0; match <= occurrence; match++) {
         index = text.plain.indexOf(needle, index);
-        if (index < 0) return false;
+        if (index < 0) { found = false; break; }
         if (match < occurrence) index += needle.length;
       }
-      const range = normalizedMatchRange(text, index, needle.length);
+      if (!found) {
+        const foldedNeedle = needle.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+        if (!foldedNeedle) return false;
+        const mapped = foldSearchString(text.plain);
+        let foldedIndex = 0;
+        for (let match = 0; match <= occurrence; match++) {
+          foldedIndex = mapped.folded.indexOf(foldedNeedle, foldedIndex);
+          if (foldedIndex < 0) return false;
+          if (match < occurrence) foldedIndex += foldedNeedle.length;
+        }
+        index = mapped.starts[foldedIndex];
+        matchLength = mapped.ends[foldedIndex + foldedNeedle.length - 1] - index;
+      }
+      const range = normalizedMatchRange(text, index, matchLength);
       const rect = range?.getClientRects()[0];
       if (!rect) return false;
       revealRect(rect);

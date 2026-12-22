@@ -101,8 +101,10 @@ public enum LibArchiveReader {
                     )
 
                     if comicInfoData == nil, isComicInfoPath(validatedPath), byteSize <= 2 * 1024 * 1024 {
+                        var readCompleted = false
                         do {
                             comicInfoData = try readCurrentEntryData(archive: archive, maxBytes: 2 * 1024 * 1024, entryPath: validatedPath)
+                            readCompleted = true
                         } catch let error as DocumentError {
                             switch error {
                             case .drmProtected, .resourceLimitExceeded:
@@ -111,8 +113,10 @@ public enum LibArchiveReader {
                                 break
                             }
                         }
-                        rawIndex += 1
-                        continue
+                        if readCompleted {
+                            rawIndex += 1
+                            continue
+                        }
                     }
                 }
             }

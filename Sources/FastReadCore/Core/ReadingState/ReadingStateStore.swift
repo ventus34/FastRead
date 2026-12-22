@@ -249,6 +249,7 @@ public actor ReadingStateStore {
     private let maxStoredDocuments: Int
     private var cache: ReadingStateDatabase?
     private var recoveryBackup: Data?
+    private var pendingRecoveryNotice: String?
     private var loadError: (any Error)?
 
     public init(fileURL: URL? = nil, maxRecentCount: Int = 25, maxStoredDocuments: Int = 500) {
@@ -299,6 +300,12 @@ public actor ReadingStateStore {
             }
         }
         return nil
+    }
+
+    public func consumeRecoveryNotice() -> String? {
+        _ = loadDatabase()
+        defer { pendingRecoveryNotice = nil }
+        return pendingRecoveryNotice
     }
 
     public func savedProgress() -> [String: Double] {
@@ -447,6 +454,7 @@ public actor ReadingStateStore {
             archivedDocuments: recovered?.archivedDocuments?.compactMapValues(\.value) ?? [:]
         )
         recoveryBackup = data
+        pendingRecoveryNotice = "Your reading history file was damaged and has been recovered. A backup of the original file will be preserved next to reading-state.json."
         cache = db
         return db
     }

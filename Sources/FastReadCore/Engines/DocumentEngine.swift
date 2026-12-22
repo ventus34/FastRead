@@ -13,7 +13,6 @@ public struct LoadedDocument: Sendable {
     public let engine: DocumentEngineKind
     public let toc: [TOCItem]
     public let widePageIndices: Set<Int>
-    public let illustrationsCount: Int
 }
 
 public struct FolderBook: Identifiable, Sendable, Equatable {
@@ -42,6 +41,15 @@ public struct FolderBook: Identifiable, Sendable, Equatable {
 public enum DocumentLoader {
     public enum FileKind: String {
         case cbz, zip, cbr, rar, cb7, sevenZip = "7z", pdf, epub
+
+        public var imageArchiveFormat: DocumentFormat? {
+            switch self {
+            case .cbz, .zip: return .cbz
+            case .cbr, .rar: return .cbr
+            case .cb7, .sevenZip: return .cb7
+            case .pdf, .epub: return nil
+            }
+        }
     }
 
     public static func books(inFolderAt url: URL) async throws -> [FolderBook] {
@@ -76,8 +84,7 @@ public enum DocumentLoader {
                 )
             )
         }
-        books.sort { NaturalSort.compare($0.relativePath, $1.relativePath) == .orderedAscending }
-        return books
+        return NaturalSort.sorted(books, by: \.relativePath)
     }
 
     public static func folderContents(at url: URL) async throws -> (books: [FolderBook], hasImages: Bool) {
@@ -119,8 +126,7 @@ public enum DocumentLoader {
                 hasImages = true
             }
         }
-        books.sort { NaturalSort.compare($0.relativePath, $1.relativePath) == .orderedAscending }
-        return (books, hasImages)
+        return (NaturalSort.sorted(books, by: \.relativePath), hasImages)
     }
 
     public static func open(url: URL, password: String? = nil, includeBookmark: Bool = false) async throws -> LoadedDocument {
@@ -144,8 +150,7 @@ public enum DocumentLoader {
                 capabilities: .imageDocument(hasTOC: !engine.toc.isEmpty),
                 engine: .image(engine),
                 toc: engine.toc,
-                widePageIndices: engine.comicInfoWidePages,
-                illustrationsCount: 0
+                widePageIndices: engine.comicInfoWidePages
             )
         }
 
@@ -165,12 +170,11 @@ public enum DocumentLoader {
                 capabilities: .imageDocument(hasTOC: !engine.toc.isEmpty),
                 engine: .image(engine),
                 toc: engine.toc,
-                widePageIndices: engine.comicInfoWidePages,
-                illustrationsCount: 0
+                widePageIndices: engine.comicInfoWidePages
             )
 
         case .pdf:
-            let engine = try PDFDocumentEngine(url: resolved, password: password)
+            let engine = try PDFDocumentEngine(url: resolved, password: password, identity: identity)
             let caps = ReaderCapabilities.pdfDocument(hasTOC: !engine.toc.isEmpty)
             return LoadedDocument(
                 identity: identity,
@@ -178,8 +182,7 @@ public enum DocumentLoader {
                 capabilities: caps,
                 engine: .pdf(engine),
                 toc: engine.toc,
-                widePageIndices: [],
-                illustrationsCount: 0
+                widePageIndices: []
             )
 
         case .epub:
@@ -198,8 +201,7 @@ public enum DocumentLoader {
                     capabilities: caps,
                     engine: .epub(engine),
                     toc: engine.toc,
-                    widePageIndices: [],
-                    illustrationsCount: 0
+                    widePageIndices: []
                 )
             } else {
                 let caps = ReaderCapabilities.epubReflowable(
@@ -212,8 +214,7 @@ public enum DocumentLoader {
                     capabilities: caps,
                     engine: .epub(engine),
                     toc: engine.toc,
-                    widePageIndices: [],
-                    illustrationsCount: 0
+                    widePageIndices: []
                 )
             }
         }

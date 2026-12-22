@@ -33,12 +33,14 @@ public final class FolderAssetProvider: AssetProvider, @unchecked Sendable {
         var seenResolvedPaths = Set<String>()
 
         while let itemURL = enumerator?.nextObject() as? URL {
-            let values = try itemURL.resourceValues(forKeys: [
+            guard let values = try? itemURL.resourceValues(forKeys: [
                 .isRegularFileKey,
                 .isSymbolicLinkKey,
                 .fileSizeKey,
                 .contentModificationDateKey
-            ])
+            ]) else {
+                continue
+            }
             let resolvedFile = itemURL.standardizedFileURL.resolvingSymlinksInPath()
             let isImageCandidate = SupportedImageFormats.isImagePath(itemURL.path)
                 || SupportedImageFormats.isImagePath(resolvedFile.path)
@@ -82,8 +84,7 @@ public final class FolderAssetProvider: AssetProvider, @unchecked Sendable {
             )
         }
 
-        discovered.sort { NaturalSort.compare($0.entry.relativePath, $1.entry.relativePath) == .orderedAscending }
-        return discovered
+        return NaturalSort.sorted(discovered, by: { $0.entry.relativePath })
     }
 
     public init(folderURL: URL, preScanned: [ScannedImage]? = nil) throws {
@@ -132,18 +133,40 @@ public final class FolderAssetProvider: AssetProvider, @unchecked Sendable {
     }
 
     private static func findComicInfoURL(in root: URL) -> URL? {
-        guard let children = try? FileManager.default.contentsOfDirectory(
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .isDirectoryKey, .fileSizeKey]
+        guard let children = try? fm.contentsOfDirectory(
             at: root,
-            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            includingPropertiesForKeys: keys,
             options: [.skipsHiddenFiles]
         ) else { return nil }
-        return children.first { item in
+
+        func isValidComicInfo(_ item: URL) -> Bool {
             guard item.lastPathComponent.lowercased() == "comicinfo.xml",
-                  let vals = try? item.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+                  let vals = try? item.resourceValues(forKeys: Set(keys)),
                   vals.isRegularFile == true,
                   vals.isSymbolicLink != true,
                   (vals.fileSize ?? 0) <= 2 * 1024 * 1024 else { return false }
             return true
         }
+
+        if let rootMatch = children.first(where: isValidComicInfo) {
+            return rootMatch
+        }
+
+        // Also check one subdirectory level deep to match CBZ/CBR/CB7 archives.
+        for child in children {
+            guard let vals = try? child.resourceValues(forKeys: Set(keys)),
+                  vals.isDirectory == true,
+                  vals.isSymbolicLink != true,
+                  let subChildren = try? fm.contentsOfDirectory(
+                      at: child,
+                      includingPropertiesForKeys: keys,
+                      options: [.skipsHiddenFiles]
+                  ),
+                  let subMatch = subChildren.first(where: isValidComicInfo) else { continue }
+            return subMatch
+        }
+        return nil
     }
 }

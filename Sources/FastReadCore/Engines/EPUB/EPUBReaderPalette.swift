@@ -1,4 +1,3 @@
-@preconcurrency import AppKit
 import Foundation
 
 public struct EPUBReaderPalette: Equatable, Sendable {
@@ -9,16 +8,19 @@ public struct EPUBReaderPalette: Equatable, Sendable {
     }
 
     public var isDark: Bool { theme == .dark || theme == .oled }
-    public var backgroundColor: NSColor { Self.color(hex: theme.backgroundHex) }
-    public var foregroundColor: NSColor { Self.color(hex: theme.textHex) }
+    public var backgroundRGBA: RGBAColor { Self.rgba(hex: theme.backgroundHex, fallback: .white) }
+    public var foregroundRGBA: RGBAColor { Self.rgba(hex: theme.textHex, fallback: .black) }
 
-    private static func color(hex: String) -> NSColor {
-        let rgb = UInt32(hex.dropFirst(), radix: 16) ?? 0
-        return NSColor(
-            srgbRed: CGFloat((rgb >> 16) & 255) / 255,
-            green: CGFloat((rgb >> 8) & 255) / 255,
-            blue: CGFloat(rgb & 255) / 255,
-            alpha: 1
+    private static func rgba(hex: String, fallback: RGBAColor) -> RGBAColor {
+        guard hex.hasPrefix("#"), hex.count == 7,
+              let rgb = UInt32(hex.dropFirst(), radix: 16) else {
+            return fallback
+        }
+        return RGBAColor(
+            red: Double((rgb >> 16) & 255) / 255.0,
+            green: Double((rgb >> 8) & 255) / 255.0,
+            blue: Double(rgb & 255) / 255.0,
+            alpha: 1.0
         )
     }
 }

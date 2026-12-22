@@ -34,16 +34,12 @@ public actor ImageDocumentEngine {
             comicInfo = folderProvider.comicInfo
         } else {
             let ext = resolved.pathExtension.lowercased()
-            switch ext {
-            case "cbr", "rar":
+            let archiveFormat = DocumentLoader.FileKind(rawValue: ext)?.imageArchiveFormat ?? .cbz
+            switch archiveFormat {
+            case .cbr, .cb7:
                 let libProvider = try LibArchiveAssetProvider(url: resolved)
                 provider = libProvider
-                format = .cbr
-                comicInfo = libProvider.comicInfo
-            case "cb7", "7z":
-                let libProvider = try LibArchiveAssetProvider(url: resolved)
-                provider = libProvider
-                format = .cb7
+                format = archiveFormat
                 comicInfo = libProvider.comicInfo
             default:
                 let cbzProvider = try CBZAssetProvider(cbzURL: resolved)
@@ -58,9 +54,12 @@ public actor ImageDocumentEngine {
         self.comicInfo = comicInfo
 
         let fallbackTitle = resolved.deletingPathExtension().lastPathComponent
-        let title = (comicInfo?.title?.isEmpty == false)
-            ? comicInfo!.title!
-            : (fallbackTitle.isEmpty ? resolved.lastPathComponent : fallbackTitle)
+        let title: String
+        if let rawTitle = comicInfo?.title, !rawTitle.isEmpty {
+            title = rawTitle
+        } else {
+            title = fallbackTitle.isEmpty ? resolved.lastPathComponent : fallbackTitle
+        }
 
         self.metadata = DocumentMetadata(
             title: title,

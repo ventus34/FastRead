@@ -10,15 +10,7 @@ public enum ExportService {
         priority: TaskPriority = .userInitiated,
         _ operation: @escaping @Sendable () throws -> T
     ) async throws -> T {
-        let task = Task.detached(priority: priority) { () throws -> T in
-            try Task.checkCancellation()
-            return try operation()
-        }
-        return try await withTaskCancellationHandler {
-            try await task.value
-        } onCancel: {
-            task.cancel()
-        }
+        try await BackgroundWork.runCancellable(priority: priority, operation)
     }
 
     /// Verifies that the export destination will never overwrite the open source file or anything inside a source folder,
@@ -180,28 +172,7 @@ public enum ExportService {
         format: ExportImageFormat,
         jpegQuality: Double = 0.92
     ) throws -> Data {
-        let effectiveFormat: ExportImageFormat = (format == .original) ? .png : format
-        guard let utType = effectiveFormat.utType else {
-            throw DocumentError.exportFailed("Unsupported target export format")
-        }
-
-        let srgbImage = convertToSRGBIfNeeded(image)
-        let mutableData = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(mutableData, utType.identifier as CFString, 1, nil) else {
-            throw DocumentError.exportFailed("Unable to create image destination for \(effectiveFormat.displayName)")
-        }
-
-        var properties: [CFString: Any] = [:]
-        if effectiveFormat == .jpeg {
-            properties[kCGImageDestinationLossyCompressionQuality] = min(1.0, max(0.05, jpegQuality))
-        }
-
-        CGImageDestinationAddImage(dest, srgbImage, properties as CFDictionary)
-        guard CGImageDestinationFinalize(dest) else {
-            throw DocumentError.exportFailed("Failed to encode \(effectiveFormat.displayName) image")
-        }
-
-        return mutableData as Data
+        try ImageEncoder.encode(image, format: format, jpegQuality: jpegQuality)
     }
 
     public static func exportRenderedImage(
@@ -267,25 +238,5 @@ public enum ExportService {
         }
 
         return exportedURLs
-    }
-
-    private static func convertToSRGBIfNeeded(_ image: CGImage) -> CGImage {
-        guard let srgb = CGColorSpace(name: CGColorSpace.sRGB) else { return image }
-        if image.colorSpace?.name == CGColorSpace.sRGB {
-            return image
-        }
-        guard let ctx = CGContext(
-            data: nil,
-            width: image.width,
-            height: image.height,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: srgb,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return image
-        }
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-        return ctx.makeImage() ?? image
     }
 }

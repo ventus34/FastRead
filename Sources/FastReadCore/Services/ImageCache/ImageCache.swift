@@ -8,6 +8,56 @@ private final class CachedCGImageBox: NSObject {
     }
 }
 
+private final class ImageCacheMemoryCoordinator: @unchecked Sendable {
+    static let shared = ImageCacheMemoryCoordinator()
+
+    private final class WeakCacheBox {
+        weak var cache: ImageCache?
+        init(_ cache: ImageCache) { self.cache = cache }
+    }
+
+    private let lock = NSLock()
+    private var boxes: [ObjectIdentifier: WeakCacheBox] = [:]
+    private let pressureSource: DispatchSourceMemoryPressure
+
+    private init() {
+        pressureSource = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: .global(qos: .utility)
+        )
+        pressureSource.setEventHandler { [weak self] in
+            guard let self else { return }
+            let event = self.pressureSource.data
+            let caches = self.activeCaches()
+            if event.contains(.critical) {
+                for cache in caches { cache.clearAll() }
+            } else if event.contains(.warning) {
+                for cache in caches { cache.clearFullImages() }
+            }
+        }
+        pressureSource.resume()
+    }
+
+    func register(_ cache: ImageCache) {
+        lock.lock()
+        boxes[ObjectIdentifier(cache)] = WeakCacheBox(cache)
+        pruneDeadLocked()
+        lock.unlock()
+    }
+
+    private func activeCaches() -> [ImageCache] {
+        lock.lock()
+        pruneDeadLocked()
+        let result = boxes.values.compactMap(\.cache)
+        lock.unlock()
+        return result
+    }
+
+    private func pruneDeadLocked() {
+        boxes = boxes.filter { $0.value.cache != nil }
+    }
+}
+
 public final class ImageCache: @unchecked Sendable {
     private let fullCache = NSCache<NSString, CachedCGImageBox>()
     private let thumbCache = NSCache<NSString, CachedCGImageBox>()
@@ -23,6 +73,7 @@ public final class ImageCache: @unchecked Sendable {
         fullCache.countLimit = 48
         thumbCache.totalCostLimit = max(512 * 1024, thumbnailMemoryBudgetBytes)
         thumbCache.countLimit = 400
+        ImageCacheMemoryCoordinator.shared.register(self)
     }
 
     public func fullImage(forKey key: String) -> CGImage? {
@@ -41,6 +92,10 @@ public final class ImageCache: @unchecked Sendable {
     public func setThumbnail(_ image: CGImage, forKey key: String) {
         let cost = Self.bitmapByteCost(of: image)
         thumbCache.setObject(CachedCGImageBox(image), forKey: key as NSString, cost: cost)
+    }
+
+    public func clearFullImages() {
+        fullCache.removeAllObjects()
     }
 
     public func clearAll() {

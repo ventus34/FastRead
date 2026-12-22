@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import os
 
 public struct AppPreferencesData: Codable, Sendable, Equatable {
     public var schemaVersion: Int
@@ -11,9 +12,10 @@ public struct AppPreferencesData: Codable, Sendable, Equatable {
     public var reopenLastSession: Bool
     public var lastOpenDocumentPaths: [String]
     public var lastOpenDocumentBookmarks: [String: Data]
+    public var lastOpenDocumentFormats: [String: DocumentFormat]
     public var lastExportDirectoryPath: String?
     public var lastExportDirectoryBookmark: Data?
-    public var lastExportFormat: String
+    public var lastExportFormat: ExportImageFormat
     public var lastExportJPEGQuality: Double
     public var lastExportPDFDPI: Double
     public var lastExportGutter: Int
@@ -28,9 +30,10 @@ public struct AppPreferencesData: Codable, Sendable, Equatable {
         reopenLastSession: Bool = false,
         lastOpenDocumentPaths: [String] = [],
         lastOpenDocumentBookmarks: [String: Data] = [:],
+        lastOpenDocumentFormats: [String: DocumentFormat] = [:],
         lastExportDirectoryPath: String? = nil,
         lastExportDirectoryBookmark: Data? = nil,
-        lastExportFormat: String = "png",
+        lastExportFormat: ExportImageFormat = .png,
         lastExportJPEGQuality: Double = 0.92,
         lastExportPDFDPI: Double = 300,
         lastExportGutter: Int = 0
@@ -44,9 +47,10 @@ public struct AppPreferencesData: Codable, Sendable, Equatable {
         self.reopenLastSession = reopenLastSession
         self.lastOpenDocumentPaths = lastOpenDocumentPaths
         self.lastOpenDocumentBookmarks = lastOpenDocumentBookmarks
+        self.lastOpenDocumentFormats = lastOpenDocumentFormats
         self.lastExportDirectoryPath = lastExportDirectoryPath
         self.lastExportDirectoryBookmark = lastExportDirectoryBookmark
-        self.lastExportFormat = lastExportFormat
+        self.lastExportFormat = lastExportFormat == .original ? .png : lastExportFormat
         self.lastExportJPEGQuality = lastExportJPEGQuality
         self.lastExportPDFDPI = lastExportPDFDPI
         self.lastExportGutter = lastExportGutter
@@ -55,7 +59,7 @@ public struct AppPreferencesData: Codable, Sendable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, globalTypography, defaultLayout, defaultCoverStandalone
         case defaultUniformMarginCrop, clickEdgesToTurnPages, reopenLastSession
-        case lastOpenDocumentPaths, lastOpenDocumentBookmarks
+        case lastOpenDocumentPaths, lastOpenDocumentBookmarks, lastOpenDocumentFormats
         case lastExportDirectoryPath, lastExportDirectoryBookmark
         case lastExportFormat, lastExportJPEGQuality, lastExportPDFDPI, lastExportGutter
     }
@@ -71,9 +75,15 @@ public struct AppPreferencesData: Codable, Sendable, Equatable {
         reopenLastSession = try c.decodeIfPresent(Bool.self, forKey: .reopenLastSession) ?? false
         lastOpenDocumentPaths = try c.decodeIfPresent([String].self, forKey: .lastOpenDocumentPaths) ?? []
         lastOpenDocumentBookmarks = try c.decodeIfPresent([String: Data].self, forKey: .lastOpenDocumentBookmarks) ?? [:]
+        lastOpenDocumentFormats = try c.decodeIfPresent([String: DocumentFormat].self, forKey: .lastOpenDocumentFormats) ?? [:]
         lastExportDirectoryPath = try c.decodeIfPresent(String.self, forKey: .lastExportDirectoryPath)
         lastExportDirectoryBookmark = try c.decodeIfPresent(Data.self, forKey: .lastExportDirectoryBookmark)
-        lastExportFormat = try c.decodeIfPresent(String.self, forKey: .lastExportFormat) ?? "png"
+        if let rawFormat = try? c.decodeIfPresent(ExportImageFormat.self, forKey: .lastExportFormat),
+           rawFormat != .original {
+            lastExportFormat = rawFormat
+        } else {
+            lastExportFormat = .png
+        }
         let rawQuality = try c.decodeIfPresent(Double.self, forKey: .lastExportJPEGQuality) ?? 0.92
         lastExportJPEGQuality = rawQuality.isFinite ? min(1.0, max(0.4, rawQuality)) : 0.92
         let rawDPI = try c.decodeIfPresent(Double.self, forKey: .lastExportPDFDPI) ?? 300
@@ -87,6 +97,7 @@ public struct AppPreferencesData: Codable, Sendable, Equatable {
 @MainActor
 @Observable
 public final class AppPreferences {
+    private static let logger = Logger(subsystem: "com.fastread.app", category: "AppPreferences")
     public static let shared = AppPreferences()
     public static let globalTypographyDidChangeNotification = Notification.Name("com.fastread.globalTypographyDidChange")
 
@@ -95,6 +106,8 @@ public final class AppPreferences {
     @ObservationIgnored private let backupKey = "com.fastread.preferences.v1.backup"
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var canOverwriteStorage = true
+    public private(set) var didRecoverFromCorruptStorage = false
+    public private(set) var lastSaveError: String?
 
     public var data: AppPreferencesData {
         didSet {
@@ -116,7 +129,12 @@ public final class AppPreferences {
                     self.canOverwriteStorage = false
                 }
             } else {
-                defaults.set(raw, forKey: backupKey)
+                let targetBackupKey = defaults.data(forKey: backupKey) == nil
+                    ? backupKey
+                    : "\(backupKey).\(Int(Date().timeIntervalSince1970))"
+                defaults.set(raw, forKey: targetBackupKey)
+                self.didRecoverFromCorruptStorage = true
+                Self.logger.error("Corrupt preferences data backed up to \(targetBackupKey, privacy: .public); resetting to defaults.")
                 self.data = AppPreferencesData()
             }
         } else {
@@ -126,6 +144,7 @@ public final class AppPreferences {
 
     public func resetToDefaults() {
         canOverwriteStorage = true
+        didRecoverFromCorruptStorage = false
         data = AppPreferencesData()
         flushNow()
     }
@@ -147,8 +166,13 @@ public final class AppPreferences {
 
     private func save() {
         guard canOverwriteStorage else { return }
-        if let encoded = try? JSONEncoder().encode(data) {
+        do {
+            let encoded = try JSONEncoder().encode(data)
             defaults.set(encoded, forKey: storageKey)
+            lastSaveError = nil
+        } catch {
+            lastSaveError = error.localizedDescription
+            Self.logger.error("Failed to encode preferences: \(error.localizedDescription, privacy: .public)")
         }
     }
 }

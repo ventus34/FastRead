@@ -161,7 +161,7 @@ struct ScrollViewPanHelper: NSViewRepresentable {
         var onSpatialStep: ((Bool) -> Void)?
         var onDoubleClick: (() -> Void)?
 
-        private var monitor: Any?
+        nonisolated(unsafe) private var monitor: Any?
         private var isDragging = false
         private var didPanDistance = false
         private var dragStartScreenPoint: NSPoint = .zero
@@ -179,15 +179,18 @@ struct ScrollViewPanHelper: NSViewRepresentable {
         }
 
         deinit {
-            MainActor.assumeIsolated {
-                removeMonitor()
+            if let monitor {
+                DispatchQueue.main.async {
+                    NSEvent.removeMonitor(monitor)
+                }
             }
         }
 
         fileprivate func removeMonitor() {
             if isDragging {
                 isDragging = false
-                NSCursor.pop()
+                NSCursor.arrow.set()
+                window?.invalidateCursorRects(for: self)
             }
             if let monitor {
                 NSEvent.removeMonitor(monitor)
@@ -207,7 +210,8 @@ struct ScrollViewPanHelper: NSViewRepresentable {
             // Always clean up an active drag on mouseUp even if focus moved or a sheet opened.
             if event.type == .leftMouseUp && isDragging {
                 isDragging = false
-                NSCursor.pop()
+                NSCursor.arrow.set()
+                window?.invalidateCursorRects(for: self)
                 let wasPan = didPanDistance
                 didPanDistance = false
                 if wasPan,
@@ -234,7 +238,7 @@ struct ScrollViewPanHelper: NSViewRepresentable {
             case .leftMouseDown:
                 guard insideCanvas, event.clickCount == 1 || event.clickCount == 2 else { return event }
                 if let hitView = hostWindow.contentView?.hitTest(event.locationInWindow),
-                   hitView is NSScroller {
+                   hitView is NSControl {
                     return event
                 }
                 if event.clickCount == 2 {
@@ -246,7 +250,7 @@ struct ScrollViewPanHelper: NSViewRepresentable {
                     didPanDistance = false
                     dragStartScreenPoint = NSEvent.mouseLocation
                     dragStartOrigin = scrollView.contentView.bounds.origin
-                    NSCursor.closedHand.push()
+                    NSCursor.closedHand.set()
                 }
                 return event
 
@@ -270,6 +274,10 @@ struct ScrollViewPanHelper: NSViewRepresentable {
                 return nil
 
             case .leftMouseUp:
+                if let hitView = hostWindow.contentView?.hitTest(event.locationInWindow),
+                   hitView is NSControl {
+                    return event
+                }
                 if insideCanvas && clickEdgesToTurnPages && isPagedMode && event.clickCount == 1 {
                     let svLoc = scrollView.convert(event.locationInWindow, from: nil)
                     let width = scrollView.bounds.width

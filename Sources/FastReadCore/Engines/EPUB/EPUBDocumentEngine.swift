@@ -9,10 +9,12 @@ public actor EPUBDocumentEngine {
     public let metadata: DocumentMetadata
     public let cache: ImageCache
 
+    private static let maxPlainTextCacheEntries = 64
     private var cachedIllustrations: [IllustrationItem]?
     private var cachedIllustrationReferenceCount: Int?
     private var dimensionsCache: [Int: PixelDimensions] = [:]
     private var plainTextCache: [String: String] = [:]
+    private var plainTextCacheOrder: [String] = []
     private lazy var tocTitleByHref: [String: String] = Self.buildTOCTitleMap(from: package.toc)
 
     public init(url: URL, cache: ImageCache = ImageCache(), limits: ZIPSecurityLimits = .default) throws {
@@ -76,7 +78,7 @@ public actor EPUBDocumentEngine {
                 names.append((item.href as NSString).lastPathComponent)
             }
         }
-        return names.sorted { NaturalSort.compare($0, $1) == .orderedAscending }
+        return NaturalSort.sorted(names, by: { $0 })
     }
 
     public func illustrationReferenceCount() async -> Int {
@@ -157,10 +159,11 @@ public actor EPUBDocumentEngine {
         guard !fragment.isEmpty,
               let entry = archive.entry(for: normalized),
               let raw = try? archive.readEntryData(entry),
-              let html = String(data: raw, encoding: .utf8) ?? String(data: raw, encoding: .isoLatin1) else {
+              let rawHTML = String(data: raw, encoding: .utf8) ?? String(data: raw, encoding: .isoLatin1) else {
             return nil
         }
 
+        let html = EPUBSanitizer.stripCommentsAndActiveBlocks(fromHTML: rawHTML)
         guard let match = Self.findOpeningTag(in: html, matchingID: fragment) else {
             return nil
         }
@@ -409,12 +412,13 @@ public actor EPUBDocumentEngine {
             bytes.reserveCapacity(16)
             var idx = cleaned.startIndex
             while bytes.count < 16, let next = cleaned.index(idx, offsetBy: 2, limitedBy: cleaned.endIndex) {
-                if let byte = UInt8(cleaned[idx..<next], radix: 16) {
-                    bytes.append(byte)
+                guard let byte = UInt8(cleaned[idx..<next], radix: 16) else {
+                    return data
                 }
+                bytes.append(byte)
                 idx = next
             }
-            guard !bytes.isEmpty else { return data }
+            guard bytes.count == 16 else { return data }
             key = bytes
             prefixLength = 1024
         }
@@ -545,6 +549,12 @@ public actor EPUBDocumentEngine {
                 }
                 let extracted = EPUBSanitizer.extractPlainText(fromHTML: EPUBSanitizer.sanitizeHTML(html))
                 plainTextCache[spineItem.href] = extracted
+                plainTextCacheOrder.removeAll { $0 == spineItem.href }
+                plainTextCacheOrder.append(spineItem.href)
+                while plainTextCacheOrder.count > Self.maxPlainTextCacheEntries {
+                    let evicted = plainTextCacheOrder.removeFirst()
+                    plainTextCache.removeValue(forKey: evicted)
+                }
                 plain = extracted
             }
             guard !plain.isEmpty else { continue }

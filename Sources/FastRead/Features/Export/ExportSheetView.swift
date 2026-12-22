@@ -58,10 +58,12 @@ struct ExportSheetView: View {
     @State private var batchTarget: ExportBatchTarget = .imagesFolder
 
     @State private var previewImage: NSImage?
+    @State private var previewError: String?
     @State private var outputSizeText: String = "—"
     @State private var statusMessage: String?
     @State private var isCancelling = false
     @State private var exportProgress: Double = 0
+    @State private var lastReportedProgressCount = 0
     @State private var previewTask: Task<Void, Never>?
     @State private var exportTask: Task<Void, Never>?
     @State private var autoTrimTask: Task<Void, Never>?
@@ -118,9 +120,9 @@ struct ExportSheetView: View {
         let formattedRange = PageRangeParser.format(config.batchIndices)
         _rangeText = State(initialValue: formattedRange.isEmpty ? "\(config.leftPageIndex + 1)" : formattedRange)
 
-        let prefs = AppPreferences.shared.data
-        if let savedFmt = ExportImageFormat(rawValue: prefs.lastExportFormat), savedFmt != .original {
-            _format = State(initialValue: savedFmt)
+        let prefs = session.preferences.data
+        if prefs.lastExportFormat != .original {
+            _format = State(initialValue: prefs.lastExportFormat)
         } else {
             _format = State(initialValue: .png)
         }
@@ -134,6 +136,20 @@ struct ExportSheetView: View {
         } else {
             _gutterPixels = State(initialValue: prefs.lastExportGutter)
         }
+    }
+
+    private var canCopyCurrent: Bool {
+        if operation == .spread {
+            return session.canRenderSpreadExport(leftPageIndex: leftPageIndex, rightPageIndex: rightPageIndex)
+        }
+        return session.canRenderExport(forPage: leftPageIndex)
+    }
+
+    private var canPerformSingleExport: Bool {
+        if operation == .original {
+            return session.canExportOriginal(forPage: leftPageIndex)
+        }
+        return canCopyCurrent
     }
 
     var availableOperations: [ExportOperation] {
@@ -201,6 +217,12 @@ struct ExportSheetView: View {
                                         .padding(12)
                                     }
                                 }
+                        } else if let previewError {
+                            ContentUnavailableView(
+                                "Preview Unavailable",
+                                systemImage: "photo.badge.exclamationmark",
+                                description: Text(previewError)
+                            )
                         } else {
                             ProgressView()
                         }
@@ -283,13 +305,13 @@ struct ExportSheetView: View {
                 Button("Copy to Clipboard") {
                     copyResultToClipboard()
                 }
-                .disabled(isExporting || !session.canRenderExport(forPage: leftPageIndex))
+                .disabled(isExporting || !canCopyCurrent)
 
                 Button("Save As…") {
                     runSingleFileExport()
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(isExporting || (operation != .original && !session.canRenderExport(forPage: leftPageIndex)))
+                .disabled(isExporting || !canPerformSingleExport)
             }
             .padding()
         }
@@ -400,9 +422,9 @@ struct ExportSheetView: View {
             DisclosureGroup("Crop Edges (px)") {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Left Page").font(.caption2).foregroundStyle(.secondary)
-                    cropGrid(crop: $leftCrop)
+                    cropGrid(crop: $leftCrop, sourceSize: leftSourceSize)
                     Text("Right Page").font(.caption2).foregroundStyle(.secondary)
-                    cropGrid(crop: $rightCrop)
+                    cropGrid(crop: $rightCrop, sourceSize: rightSourceSize)
                 }
                 .padding(.top, 4)
             }
@@ -471,18 +493,32 @@ struct ExportSheetView: View {
         }
     }
 
-    private func cropGrid(crop: Binding<EdgeInsetsPx>) -> some View {
-        Grid(horizontalSpacing: 6, verticalSpacing: 4) {
+    private func cropGrid(crop: Binding<EdgeInsetsPx>, sourceSize: CGSize) -> some View {
+        let maxX = sourceSize.width > 0 ? max(0, Int((sourceSize.width * 0.45).rounded(.down))) : 2000
+        let maxY = sourceSize.height > 0 ? max(0, Int((sourceSize.height * 0.45).rounded(.down))) : 2000
+        return Grid(horizontalSpacing: 6, verticalSpacing: 4) {
             GridRow {
-                Stepper("T:\(crop.wrappedValue.top)", value: crop.top, in: 0...2000, step: 10)
-                Stepper("B:\(crop.wrappedValue.bottom)", value: crop.bottom, in: 0...2000, step: 10)
+                Stepper("T:\(crop.wrappedValue.top)", value: crop.top, in: 0...maxY, step: 10)
+                Stepper("B:\(crop.wrappedValue.bottom)", value: crop.bottom, in: 0...maxY, step: 10)
             }
             GridRow {
-                Stepper("L:\(crop.wrappedValue.left)", value: crop.left, in: 0...2000, step: 10)
-                Stepper("R:\(crop.wrappedValue.right)", value: crop.right, in: 0...2000, step: 10)
+                Stepper("L:\(crop.wrappedValue.left)", value: crop.left, in: 0...maxX, step: 10)
+                Stepper("R:\(crop.wrappedValue.right)", value: crop.right, in: 0...maxX, step: 10)
             }
         }
         .font(.caption2)
+    }
+
+    private func clampedCrop(_ crop: EdgeInsetsPx, for sourceSize: CGSize) -> EdgeInsetsPx {
+        guard sourceSize.width > 0, sourceSize.height > 0 else { return crop }
+        let maxX = max(0, Int((sourceSize.width * 0.45).rounded(.down)))
+        let maxY = max(0, Int((sourceSize.height * 0.45).rounded(.down)))
+        return EdgeInsetsPx(
+            top: min(max(0, crop.top), maxY),
+            left: min(max(0, crop.left), maxX),
+            bottom: min(max(0, crop.bottom), maxY),
+            right: min(max(0, crop.right), maxX)
+        )
     }
 
     private func currentSpreadOptions() -> SpreadCompositionOptions {
@@ -506,12 +542,8 @@ struct ExportSheetView: View {
                 format = .original
             }
         } else if format == .original {
-            if let saved = ExportImageFormat(rawValue: AppPreferences.shared.data.lastExportFormat),
-               saved != .original {
-                format = saved
-            } else {
-                format = .png
-            }
+            let saved = session.preferences.data.lastExportFormat
+            format = saved == .original ? .png : saved
         }
     }
 
@@ -560,31 +592,27 @@ struct ExportSheetView: View {
     }
 
     private func configurePanelInitialDirectory(_ panel: NSSavePanel) {
-        if let dir = CanvasSupport.resolveExportDirectoryURL() {
+        if let dir = CanvasSupport.resolveExportDirectoryURL(from: session.preferences) {
             panel.directoryURL = dir
         }
     }
 
     private func persistExportPreferences(_ settings: ExportSettings, directoryURL: URL) {
-        var data = AppPreferences.shared.data
+        var data = session.preferences.data
         data.lastExportJPEGQuality = settings.jpegQuality
         data.lastExportPDFDPI = settings.pdfDPI
         data.lastExportGutter = settings.spreadOptions.gutterPixels
         if settings.format != .original {
-            data.lastExportFormat = settings.format.rawValue
+            data.lastExportFormat = settings.format
         }
-        data.lastExportDirectoryPath = directoryURL.path
-        data.lastExportDirectoryBookmark = try? directoryURL.bookmarkData(
-            options: [],
-            includingResourceValuesForKeys: nil,
-            relativeTo: nil
-        )
-        AppPreferences.shared.data = data
+        session.preferences.data = data
+        CanvasSupport.saveExportDirectoryBookmark(directoryURL, to: session.preferences)
     }
 
     private func refreshPreview(debounced: Bool) {
         previewTask?.cancel()
         statusMessage = nil
+        previewError = nil
         if !debounced {
             previewImage = nil
         }
@@ -609,11 +637,15 @@ struct ExportSheetView: View {
                     let payload = try await session.originalExportPayload(forPage: leftIdx)
                     guard !Task.isCancelled else { return }
                     guard let payload else {
-                        statusMessage = "Original asset is not available for this page."
+                        let msg = "Original asset is not available for this page."
+                        statusMessage = msg
+                        previewError = msg
                         return
                     }
                     guard let cg = try? ImageDecoder.decodeThumbnail(data: payload.data, maxPixelSize: 900) else {
-                        statusMessage = "Unable to preview original image (\(payload.fileExtension.uppercased()))."
+                        let msg = "Unable to preview original image (\(payload.fileExtension.uppercased()))."
+                        statusMessage = msg
+                        previewError = msg
                         outputSizeText = "\(payload.data.count) bytes (\(payload.fileExtension.uppercased()))"
                         return
                     }
@@ -654,14 +686,26 @@ struct ExportSheetView: View {
                     let fullRightH = Int((Double(rightCG.height) * scaleBack).rounded())
                     leftSourceSize = CGSize(width: fullLeftW, height: fullLeftH)
                     rightSourceSize = CGSize(width: fullRightW, height: fullRightH)
-
-                    let previewOpts = SpreadCompositionOptions(
-                        gutterPixels: max(0, Int((Double(spreadOpts.gutterPixels) / scaleBack).rounded())),
+                    let clampedLeft = clampedCrop(leftCrop, for: leftSourceSize)
+                    let clampedRight = clampedCrop(rightCrop, for: rightSourceSize)
+                    if clampedLeft != leftCrop { leftCrop = clampedLeft }
+                    if clampedRight != rightCrop { rightCrop = clampedRight }
+                    let effectiveSpreadOpts = SpreadCompositionOptions(
+                        gutterPixels: spreadOpts.gutterPixels,
                         scalingMode: spreadOpts.scalingMode,
                         alignment: spreadOpts.alignment,
                         backgroundColor: spreadOpts.backgroundColor,
-                        leftCrop: scaleInsets(spreadOpts.leftCrop, by: 1.0 / scaleBack),
-                        rightCrop: scaleInsets(spreadOpts.rightCrop, by: 1.0 / scaleBack)
+                        leftCrop: clampedLeft,
+                        rightCrop: clampedRight
+                    )
+
+                    let previewOpts = SpreadCompositionOptions(
+                        gutterPixels: max(0, Int((Double(effectiveSpreadOpts.gutterPixels) / scaleBack).rounded())),
+                        scalingMode: effectiveSpreadOpts.scalingMode,
+                        alignment: effectiveSpreadOpts.alignment,
+                        backgroundColor: effectiveSpreadOpts.backgroundColor,
+                        leftCrop: scaleInsets(effectiveSpreadOpts.leftCrop, by: 1.0 / scaleBack),
+                        rightCrop: scaleInsets(effectiveSpreadOpts.rightCrop, by: 1.0 / scaleBack)
                     )
                     let comp = try await ExportService.runCancellable {
                         try SpreadCompositor.composite(left: leftCG, right: rightCG, options: previewOpts)
@@ -669,14 +713,14 @@ struct ExportSheetView: View {
                     guard !Task.isCancelled else { return }
                     let fullLayout = SpreadCompositor.computeLayout(
                         leftSize: CGSize(
-                            width: max(1, fullLeftW - spreadOpts.leftCrop.left - spreadOpts.leftCrop.right),
-                            height: max(1, fullLeftH - spreadOpts.leftCrop.top - spreadOpts.leftCrop.bottom)
+                            width: max(1, fullLeftW - effectiveSpreadOpts.leftCrop.left - effectiveSpreadOpts.leftCrop.right),
+                            height: max(1, fullLeftH - effectiveSpreadOpts.leftCrop.top - effectiveSpreadOpts.leftCrop.bottom)
                         ),
                         rightSize: CGSize(
-                            width: max(1, fullRightW - spreadOpts.rightCrop.left - spreadOpts.rightCrop.right),
-                            height: max(1, fullRightH - spreadOpts.rightCrop.top - spreadOpts.rightCrop.bottom)
+                            width: max(1, fullRightW - effectiveSpreadOpts.rightCrop.left - effectiveSpreadOpts.rightCrop.right),
+                            height: max(1, fullRightH - effectiveSpreadOpts.rightCrop.top - effectiveSpreadOpts.rightCrop.bottom)
                         ),
-                        options: spreadOpts
+                        options: effectiveSpreadOpts
                     )
                     previewImage = NSImage(cgImage: comp, size: NSSize(width: comp.width, height: comp.height))
                     outputSizeText = "\(fullLayout.canvasWidth) × \(fullLayout.canvasHeight) px"
@@ -686,6 +730,7 @@ struct ExportSheetView: View {
             } catch {
                 guard !Task.isCancelled else { return }
                 statusMessage = error.localizedDescription
+                previewError = error.localizedDescription
             }
         }
     }
@@ -798,8 +843,10 @@ struct ExportSheetView: View {
                         let pageIndex = indices[i]
                         let data: Data
                         let fileExtension: String
-                        if settings.operation == .original,
-                           let payload = try await activeSession.originalExportPayload(forPage: pageIndex) {
+                        if settings.operation == .original {
+                            guard let payload = try await activeSession.originalExportPayload(forPage: pageIndex) else {
+                                throw DocumentError.exportFailed("Original asset is not available for page \(pageIndex + 1).")
+                            }
                             try Task.checkCancellation()
                             (data, fileExtension) = payload
                         } else {
@@ -863,6 +910,7 @@ struct ExportSheetView: View {
                     format: settings.outputFormat,
                     jpegQuality: settings.jpegQuality,
                     preferOriginal: settings.operation == .original,
+                    requireOriginal: settings.operation == .original,
                     originalPayload: { try await activeSession.originalExportPayload(forPage: $0) },
                     renderPage: renderPage,
                     progress: progressReporter("Packed")
@@ -881,6 +929,7 @@ struct ExportSheetView: View {
         guard !isExporting else { return }
         isCancelling = false
         exportProgress = 0
+        lastReportedProgressCount = 0
         statusMessage = message
         exportTask = Task {
             defer {
@@ -900,7 +949,8 @@ struct ExportSheetView: View {
     private func progressReporter(_ verb: String) -> @Sendable (Int, Int) -> Void {
         { done, total in
             Task { @MainActor in
-                guard isExporting, !isCancelling else { return }
+                guard isExporting, !isCancelling, done >= lastReportedProgressCount else { return }
+                lastReportedProgressCount = done
                 exportProgress = Double(done) / Double(max(1, total))
                 statusMessage = "\(verb) \(done) of \(total)…"
             }
@@ -938,216 +988,5 @@ struct ExportSheetView: View {
                 statusMessage = error.localizedDescription
             }
         }
-    }
-}
-
-private struct PageNumberStepperField: View {
-    let label: String
-    @Binding var pageIndex: Int
-    let totalPages: Int
-
-    var body: some View {
-        HStack(spacing: 4) {
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            TextField(
-                "",
-                value: Binding(
-                    get: { pageIndex + 1 },
-                    set: { newVal in
-                        pageIndex = max(0, min(max(0, totalPages - 1), newVal - 1))
-                    }
-                ),
-                format: .number
-            )
-            .textFieldStyle(.roundedBorder)
-            .frame(width: 56)
-            .monospacedDigit()
-            Stepper(
-                "",
-                value: Binding(
-                    get: { pageIndex },
-                    set: { pageIndex = max(0, min(max(0, totalPages - 1), $0)) }
-                ),
-                in: 0...max(0, totalPages - 1)
-            )
-            .labelsHidden()
-            Text("/ \(max(1, totalPages))")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-        }
-    }
-}
-
-private struct SpreadInteractiveCropOverlay: View {
-    let previewImageSize: CGSize
-    let leftSourceSize: CGSize
-    let rightSourceSize: CGSize
-    let gutterPixels: Int
-    let scalingMode: SpreadScalingMode
-    let alignment: SpreadVerticalAlignment
-    @Binding var leftCrop: EdgeInsetsPx
-    @Binding var rightCrop: EdgeInsetsPx
-
-    @State private var activeDragStart: (key: String, value: Int, pxPerPt: CGFloat)?
-
-    var body: some View {
-        GeometryReader { geo in
-            let fitRect = fittedRect(imageSize: previewImageSize, in: geo.size)
-            let leftCroppedSize = CGSize(
-                width: max(1, leftSourceSize.width - CGFloat(leftCrop.left + leftCrop.right)),
-                height: max(1, leftSourceSize.height - CGFloat(leftCrop.top + leftCrop.bottom))
-            )
-            let rightCroppedSize = CGSize(
-                width: max(1, rightSourceSize.width - CGFloat(rightCrop.left + rightCrop.right)),
-                height: max(1, rightSourceSize.height - CGFloat(rightCrop.top + rightCrop.bottom))
-            )
-            let opts = SpreadCompositionOptions(gutterPixels: gutterPixels, scalingMode: scalingMode, alignment: alignment)
-            let layout = SpreadCompositor.computeLayout(leftSize: leftCroppedSize, rightSize: rightCroppedSize, options: opts)
-            let scaleX = fitRect.width / max(1, CGFloat(layout.canvasWidth))
-            let scaleY = fitRect.height / max(1, CGFloat(layout.canvasHeight))
-            // CoreGraphics origins are bottom-left; SwiftUI positions are top-left.
-            let leftRect = CGRect(
-                x: fitRect.minX + layout.leftOrigin.x * scaleX,
-                y: fitRect.minY + (CGFloat(layout.canvasHeight) - layout.leftOrigin.y - layout.leftDrawSize.height) * scaleY,
-                width: max(1, layout.leftDrawSize.width * scaleX),
-                height: max(1, layout.leftDrawSize.height * scaleY)
-            )
-            let rightRect = CGRect(
-                x: fitRect.minX + layout.rightOrigin.x * scaleX,
-                y: fitRect.minY + (CGFloat(layout.canvasHeight) - layout.rightOrigin.y - layout.rightDrawSize.height) * scaleY,
-                width: max(1, layout.rightDrawSize.width * scaleX),
-                height: max(1, layout.rightDrawSize.height * scaleY)
-            )
-
-            ZStack {
-                // Left page interactive handles
-                pageCropHandles(
-                    sideKey: "L",
-                    rect: leftRect,
-                    sourceSize: leftSourceSize,
-                    croppedSize: leftCroppedSize,
-                    crop: $leftCrop
-                )
-
-                // Right page interactive handles
-                pageCropHandles(
-                    sideKey: "R",
-                    rect: rightRect,
-                    sourceSize: rightSourceSize,
-                    croppedSize: rightCroppedSize,
-                    crop: $rightCrop
-                )
-            }
-        }
-    }
-
-    private func pageCropHandles(
-        sideKey: String,
-        rect: CGRect,
-        sourceSize: CGSize,
-        croppedSize: CGSize,
-        crop: Binding<EdgeInsetsPx>
-    ) -> some View {
-        let maxCropX = max(0, Int(sourceSize.width * 0.45))
-        let maxCropY = max(0, Int(sourceSize.height * 0.45))
-        let currentPxPerPtX = croppedSize.width / max(1, rect.width)
-        let currentPxPerPtY = croppedSize.height / max(1, rect.height)
-
-        return ZStack {
-            Rectangle()
-                .strokeBorder(Color.accentColor.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                .frame(width: rect.width, height: rect.height)
-                .position(x: rect.midX, y: rect.midY)
-                .allowsHitTesting(false)
-
-            // Left handle
-            dragPill(vertical: true)
-                .position(x: rect.minX + 6, y: rect.midY)
-                .gesture(
-                    DragGesture()
-                        .onChanged { value in
-                            let key = "\(sideKey)-left"
-                            let drag = startDrag(for: key, current: crop.wrappedValue.left, pxPerPt: currentPxPerPtX)
-                            let deltaPx = Int((value.translation.width * drag.pxPerPt).rounded())
-                            crop.wrappedValue.left = max(0, min(maxCropX, drag.value + deltaPx))
-                        }
-                        .onEnded { _ in activeDragStart = nil }
-                )
-
-            // Right handle
-            dragPill(vertical: true)
-                .position(x: rect.maxX - 6, y: rect.midY)
-                .gesture(
-                    DragGesture()
-                        .onChanged { value in
-                            let key = "\(sideKey)-right"
-                            let drag = startDrag(for: key, current: crop.wrappedValue.right, pxPerPt: currentPxPerPtX)
-                            let deltaPx = Int((-value.translation.width * drag.pxPerPt).rounded())
-                            crop.wrappedValue.right = max(0, min(maxCropX, drag.value + deltaPx))
-                        }
-                        .onEnded { _ in activeDragStart = nil }
-                )
-
-            // Top handle
-            dragPill(vertical: false)
-                .position(x: rect.midX, y: rect.minY + 6)
-                .gesture(
-                    DragGesture()
-                        .onChanged { value in
-                            let key = "\(sideKey)-top"
-                            let drag = startDrag(for: key, current: crop.wrappedValue.top, pxPerPt: currentPxPerPtY)
-                            let deltaPx = Int((value.translation.height * drag.pxPerPt).rounded())
-                            crop.wrappedValue.top = max(0, min(maxCropY, drag.value + deltaPx))
-                        }
-                        .onEnded { _ in activeDragStart = nil }
-                )
-
-            // Bottom handle
-            dragPill(vertical: false)
-                .position(x: rect.midX, y: rect.maxY - 6)
-                .gesture(
-                    DragGesture()
-                        .onChanged { value in
-                            let key = "\(sideKey)-bottom"
-                            let drag = startDrag(for: key, current: crop.wrappedValue.bottom, pxPerPt: currentPxPerPtY)
-                            let deltaPx = Int((-value.translation.height * drag.pxPerPt).rounded())
-                            crop.wrappedValue.bottom = max(0, min(maxCropY, drag.value + deltaPx))
-                        }
-                        .onEnded { _ in activeDragStart = nil }
-                )
-        }
-    }
-
-    private func startDrag(for key: String, current: Int, pxPerPt: CGFloat) -> (value: Int, pxPerPt: CGFloat) {
-        if let active = activeDragStart, active.key == key {
-            return (active.value, active.pxPerPt)
-        }
-        activeDragStart = (key, current, pxPerPt)
-        return (current, pxPerPt)
-    }
-
-    private func dragPill(vertical: Bool) -> some View {
-        Capsule()
-            .fill(Color.accentColor)
-            .frame(width: vertical ? 6 : 26, height: vertical ? 26 : 6)
-            .shadow(color: .black.opacity(0.3), radius: 2)
-            .contentShape(Rectangle().inset(by: -8))
-    }
-
-    private func fittedRect(imageSize: CGSize, in container: CGSize) -> CGRect {
-        guard imageSize.width > 0, imageSize.height > 0, container.width > 0, container.height > 0 else {
-            return .zero
-        }
-        let scale = min(container.width / imageSize.width, container.height / imageSize.height)
-        let w = imageSize.width * scale
-        let h = imageSize.height * scale
-        return CGRect(
-            x: (container.width - w) / 2,
-            y: (container.height - h) / 2,
-            width: w,
-            height: h
-        )
     }
 }

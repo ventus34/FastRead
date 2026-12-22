@@ -60,7 +60,7 @@ final class IllustrationBrowserState {
     private func applyFilters() {
         guard items != nil else { return }
         let previous = current?.occurrenceIndex
-        let filtered = EPUBIllustrationExtractor.filter(
+        let filtered = IllustrationFilter.filter(
             allItems,
             hideSmallOrnaments: hidesSmallImages,
             hideDuplicates: hidesDuplicates

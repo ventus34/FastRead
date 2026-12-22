@@ -76,50 +76,6 @@ struct ReaderWindowContainer: View {
     }
 }
 
-@MainActor
-private final class ReaderWindowBox {
-    weak var window: NSWindow?
-    weak var illustrationBrowser: IllustrationBrowserState?
-    var isPresentingOverlay: Bool = false
-    var toggleLoupe: ((Bool) -> Void)?
-    var handleEscape: (() -> Bool)?
-    var handleExtraKey: ((NSEvent) -> Bool)?
-}
-
-private struct HostingWindowFinder: NSViewRepresentable {
-    let windowBox: ReaderWindowBox
-
-    func makeNSView(context: Context) -> WindowTrackingNSView {
-        let view = WindowTrackingNSView()
-        view.onWindowChange = { [weak windowBox] win in
-            windowBox?.window = win
-        }
-        return view
-    }
-
-    func updateNSView(_ nsView: WindowTrackingNSView, context: Context) {
-        if windowBox.window !== nsView.window {
-            windowBox.window = nsView.window
-        }
-    }
-
-    final class WindowTrackingNSView: NSView {
-        var onWindowChange: ((NSWindow?) -> Void)?
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            onWindowChange?(window)
-        }
-    }
-}
-
-private struct AddNoteDraft: Identifiable {
-    let id = UUID()
-    let quote: String
-    let textOffset: Int?
-    let textLength: Int?
-}
-
 struct ReaderWindowView: View {
     @Bindable var session: ReaderSession
     @Environment(\.openWindow) private var openWindow
@@ -277,18 +233,9 @@ struct ReaderWindowView: View {
             }
         }
         .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-            var handled = false
-            for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                handled = true
-                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                    guard let data = item as? Data,
-                          let droppedURL = URL(dataRepresentation: data, relativeTo: nil) else { return }
-                    Task { @MainActor in
-                        openWindow(id: "reader", value: droppedURL)
-                    }
-                }
+            CanvasSupport.loadDroppedFileURLs(from: providers) { droppedURL in
+                openWindow(id: "reader", value: droppedURL)
             }
-            return handled
         }
         .focusedSceneValue(\.activeReaderActions, makeActions())
         .sheet(item: $exportSheetConfig) { config in
@@ -593,12 +540,16 @@ struct ReaderWindowView: View {
                 }
             }
             .pickerStyle(.inline)
-            if session.supportsSplitSpreads {
+            if session.supportsSplitSpreads || session.capabilities.supportsDoublePage {
                 Divider()
-                Toggle("Auto-Join Split Spreads", isOn: $session.autoJoinSpreads)
-                    .disabled(session.layout.isContinuousScroll)
-                Toggle("Standalone Cover Page", isOn: $session.coverIsStandalone)
-                    .disabled(session.layout.isContinuousScroll)
+                if session.supportsSplitSpreads {
+                    Toggle("Auto-Join Split Spreads", isOn: $session.autoJoinSpreads)
+                        .disabled(session.layout.isContinuousScroll)
+                }
+                if session.capabilities.supportsDoublePage {
+                    Toggle("Standalone Cover Page", isOn: $session.coverIsStandalone)
+                        .disabled(session.layout.isContinuousScroll)
+                }
             }
         } label: {
             Label("Reading Layout", systemImage: layoutSymbol)
@@ -623,7 +574,7 @@ struct ReaderWindowView: View {
             Button("Fit Height (H)") { session.zoomMode = .fitHeight }
             Button("Original Size (100%)") { session.zoomMode = .originalSize }
             Divider()
-            Button("Zoom In (⌘+)") { session.zoomIn() }
+            Button("Zoom In (⌘=)") { session.zoomIn() }
             Button("Zoom Out (⌘-)") { session.zoomOut() }
             if session.capabilities.supportsMarginCrop {
                 Divider()
@@ -777,6 +728,9 @@ struct ReaderWindowView: View {
             || showShortcutsSheet
             || (noteDraft != nil)
             || (exportSheetConfig != nil)
+        if windowBox.isPresentingOverlay {
+            isLoupeActive = false
+        }
         windowBox.illustrationBrowser = isBrowsingIllustrations ? illustrationBrowser : nil
     }
 
@@ -894,7 +848,7 @@ struct ReaderWindowView: View {
         guard session.canExportOriginal(forPage: pageIdx) else { return }
 
         let targetDir: URL
-        if let resolvedDir = CanvasSupport.resolveExportDirectoryURL() {
+        if let resolvedDir = CanvasSupport.resolveExportDirectoryURL(from: session.preferences) {
             targetDir = resolvedDir
         } else {
             let panel = NSOpenPanel()
@@ -903,10 +857,7 @@ struct ReaderWindowView: View {
             panel.canCreateDirectories = true
             panel.prompt = "Choose Quick Export Folder"
             guard panel.runModal() == .OK, let picked = panel.url else { return }
-            var prefs = AppPreferences.shared.data
-            prefs.lastExportDirectoryPath = picked.path
-            prefs.lastExportDirectoryBookmark = try? picked.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
-            AppPreferences.shared.data = prefs
+            CanvasSupport.saveExportDirectoryBookmark(picked, to: session.preferences)
             targetDir = picked
         }
 
@@ -914,7 +865,10 @@ struct ReaderWindowView: View {
         let sourceURL = session.sourceURL
         Task {
             do {
-                guard let payload = try await session.originalExportPayload(forPage: pageIdx) else { return }
+                guard let payload = try await session.originalExportPayload(forPage: pageIdx) else {
+                    session.errorBannerMessage = "Original asset is not available for this page."
+                    return
+                }
                 let filename = ExportNaming.singlePageFilename(
                     bookTitle: title, oneBasedPage: pageIdx + 1, fileExtension: payload.fileExtension
                 )
@@ -1145,181 +1099,13 @@ struct ReaderWindowView: View {
     }
 
     private func installKeyMonitor() {
-        let box = windowBox
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak session, weak box] event in
-            guard let session, let box, let hostWindow = box.window else { return event }
-            guard event.window === hostWindow,
-                  NSApp.keyWindow === hostWindow,
-                  hostWindow.attachedSheet == nil,
-                  !box.isPresentingOverlay else {
-                return event
-            }
-            if event.keyCode == 53, box.handleEscape?() == true {
-                return nil
-            }
-            if let responder = hostWindow.firstResponder,
-               responder is NSText || responder is NSTextField || responder is NSTextView ||
-               responder is NSTableView || responder is NSSegmentedControl || responder is NSSlider {
-                return event
-            }
-            let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            if modifiers.contains(.command) || modifiers.contains(.control) || modifiers.contains(.option) {
-                return event
-            }
-
-            if let browser = box.illustrationBrowser {
-                guard !browser.showsGrid else { return event }
-                switch event.keyCode {
-                case 123: browser.step(-1)
-                case 124: browser.step(1)
-                case 49: browser.step(modifiers.contains(.shift) ? -1 : 1)
-                default: return event
-                }
-                return nil
-            }
-
-            if session.layout.isContinuousScroll {
-                let backwardIsLeft = session.metadata.format == .epubReflowable || session.direction == .leftToRight
-                let step: (delta: Int, byPage: Bool)? = switch event.keyCode {
-                case 123: (backwardIsLeft ? -1 : 1, true)
-                case 124: (backwardIsLeft ? 1 : -1, true)
-                case 125: (1, false)
-                case 126: (-1, false)
-                case 49: (modifiers.contains(.shift) ? -1 : 1, true)
-                default: nil
-                }
-                if let step, session.continuousKeyboardScrollHandler?(step.delta, step.byPage) == true {
-                    return nil
-                }
-            }
-
-            switch event.keyCode {
-            case 123: // Left Arrow
-                if session.metadata.format == .epubReflowable {
-                    session.previousPage()
-                } else {
-                    session.navigateSpatial(left: true)
-                }
-                return nil
-            case 124: // Right Arrow
-                if session.metadata.format == .epubReflowable {
-                    session.nextPage()
-                } else {
-                    session.navigateSpatial(left: false)
-                }
-                return nil
-            case 49: // Space
-                if modifiers.contains(.shift) {
-                    session.previousPage()
-                } else {
-                    session.nextPage()
-                }
-                return nil
-            default:
-                break
-            }
-
-            if box.handleExtraKey?(event) == true {
-                return nil
-            }
-
-            guard let chars = event.charactersIgnoringModifiers?.lowercased() else { return event }
-            switch chars {
-            case "d":
-                session.toggleDoublePage()
-                return nil
-            case "r":
-                session.toggleReadingDirection()
-                return nil
-            case "s":
-                session.togglePairingShift()
-                return nil
-            default:
-                return event
-            }
-        }
-
-        keyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak box] event in
-            if event.window === box?.window, event.charactersIgnoringModifiers?.lowercased() == "z" {
-                box?.toggleLoupe?(false)
-            }
-            return event
-        }
+        removeKeyMonitor()
+        let monitors = ReaderKeyMonitorHelper.install(session: session, box: windowBox)
+        keyMonitor = monitors.keyDown
+        keyUpMonitor = monitors.keyUp
     }
 
     private func removeKeyMonitor() {
-        if let monitor = keyMonitor {
-            NSEvent.removeMonitor(monitor)
-            keyMonitor = nil
-        }
-        if let upMonitor = keyUpMonitor {
-            NSEvent.removeMonitor(upMonitor)
-            keyUpMonitor = nil
-        }
-    }
-}
-
-private struct AddNoteSheetView: View {
-    @Environment(\.dismiss) private var dismiss
-    @State private var quote: String
-    @State private var note = ""
-    @State private var color: AnnotationColor = .yellow
-    let onSave: (String, String, AnnotationColor) -> Void
-
-    init(initialQuote: String, onSave: @escaping (String, String, AnnotationColor) -> Void) {
-        _quote = State(initialValue: initialQuote)
-        self.onSave = onSave
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Add Highlight / Note")
-                .font(.headline)
-
-            Picker("Color", selection: $color) {
-                ForEach(AnnotationColor.allCases) { item in
-                    Text(item.displayName).tag(item)
-                }
-            }
-            .pickerStyle(.segmented)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Excerpt / Quote (optional)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                TextField("Selected text or quote…", text: $quote, axis: .vertical)
-                    .lineLimit(2...4)
-                    .textFieldStyle(.roundedBorder)
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Note")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                TextEditor(text: $note)
-                    .font(.callout)
-                    .frame(height: 110)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .strokeBorder(Color.secondary.opacity(0.25))
-                    )
-            }
-
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button("Save") {
-                    onSave(quote, note, color)
-                    dismiss()
-                }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-                .disabled(quote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-                          note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-        .padding(18)
-        .frame(width: 400)
+        ReaderKeyMonitorHelper.remove(keyDown: &keyMonitor, keyUp: &keyUpMonitor)
     }
 }

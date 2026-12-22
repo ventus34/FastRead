@@ -15,18 +15,23 @@ public actor PDFDocumentEngine {
     private var cachedIllustrationItems: [IllustrationItem]?
     private var illustrationItemByID: [String: IllustrationItem] = [:]
     private let illustrationDataCache = NSCache<NSString, NSData>()
-    private let sourceIdentity: DocumentIdentity
+    let sourceIdentity: DocumentIdentity
     private let sourceFileNumber: UInt64?
     private var extractionTask: Task<[IllustrationItem], Error>?
     private var extractionID: UUID?
     private var extractionWaiters: Set<UUID> = []
 
-    public init(url: URL, password: String? = nil, cache: ImageCache = ImageCache()) throws {
+    public init(
+        url: URL,
+        password: String? = nil,
+        cache: ImageCache = ImageCache(),
+        identity precomputedIdentity: DocumentIdentity? = nil
+    ) throws {
         let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
         guard FileManager.default.fileExists(atPath: resolved.path) else {
             throw DocumentError.fileNotFound(resolved.path)
         }
-        let identity = try DocumentIdentity.compute(for: resolved)
+        let identity = try precomputedIdentity ?? DocumentIdentity.compute(for: resolved)
         let fileNumber = try Self.fileNumber(at: resolved)
         guard let pdf = PDFDocument(url: resolved) else {
             throw DocumentError.corruptedDocument("Unable to open PDF '\(resolved.lastPathComponent)'")
@@ -53,9 +58,12 @@ public actor PDFDocumentEngine {
         let attrs = pdf.documentAttributes ?? [:]
         let attrTitle = (attrs[PDFDocumentAttribute.titleAttribute] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let title = (attrTitle?.isEmpty == false)
-            ? attrTitle!
-            : resolved.deletingPathExtension().lastPathComponent
+        let title: String
+        if let attrTitle, !attrTitle.isEmpty {
+            title = attrTitle
+        } else {
+            title = resolved.deletingPathExtension().lastPathComponent
+        }
         let author = (attrs[PDFDocumentAttribute.authorAttribute] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -85,26 +93,50 @@ public actor PDFDocumentEngine {
         return bounds.size
     }
 
-    public func detectWidePages() -> Set<Int> {
+    public func detectWidePages() async -> Set<Int> {
         var wide = Set<Int>()
         for idx in 0..<pageCount {
             if Task.isCancelled { return wide }
             if let sz = try? pageSizePoints(at: idx), sz.height > 0, (sz.width / sz.height) >= 1.2 {
                 wide.insert(idx)
             }
+            if idx & 3 == 3 {
+                await Task.yield()
+            }
         }
         return wide
     }
 
-    public func computeUniformWhiteMarginCropRect(sampleIndices: [Int]) -> CGRect? {
+    public func computeUniformWhiteMarginCropRect(sampleIndices: [Int]) async -> CGRect? {
         var unionRect: CGRect?
         for idx in sampleIndices where idx >= 0 && idx < pageCount {
             if Task.isCancelled { return nil }
             guard let img = try? renderPage(at: idx, dpi: 72) else { continue }
-            let rect = ImageDecoder.detectWhiteMarginCropRect(for: img)
+            let rect = await Task.detached(priority: .utility) {
+                ImageDecoder.detectWhiteMarginCropRect(for: img)
+            }.value
+            if Task.isCancelled { return nil }
             unionRect = unionRect.map { $0.union(rect) } ?? rect
         }
         return unionRect?.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+    }
+
+    /// Lightweight cover thumbnail helper reusing the shared CoreGraphics PDF renderer.
+    public static func renderCoverThumbnail(url: URL, maxPixelSize: Int) -> CGImage? {
+        guard let pdf = PDFDocument(url: url),
+              !pdf.isLocked,
+              let page = pdf.page(at: 0) else { return nil }
+        let bounds = page.bounds(for: .cropBox)
+        let rotation = ((page.rotation % 360) + 360) % 360
+        let sizePt = (rotation == 90 || rotation == 270)
+            ? CGSize(width: bounds.height, height: bounds.width)
+            : bounds.size
+        let maxPt = max(1.0, max(sizePt.width, sizePt.height))
+        let scale = Double(max(32, maxPixelSize)) / maxPt
+        let pixelW = max(1, Int((sizePt.width * scale).rounded()))
+        let pixelH = max(1, Int((sizePt.height * scale).rounded()))
+        guard (try? ImageDecoder.validateDimensions(width: pixelW, height: pixelH)) != nil else { return nil }
+        return try? draw(page: page, pixelWidth: pixelW, pixelHeight: pixelH, scale: scale, backgroundColor: .white)
     }
 
     /// Renders a PDF page at an exact DPI (72 PDF points = 1 inch) into an sRGB `CGImage`.
@@ -180,22 +212,73 @@ public actor PDFDocumentEngine {
         return thumb
     }
 
-    public func search(query: String, maxResults: Int = 200) -> [SearchResult] {
+    public func search(query: String, maxResults: Int = 200) async -> [SearchResult] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, maxResults > 0 else { return [] }
 
+        struct RangeKey: Hashable {
+            let pageIndex: Int
+            let location: Int
+            let length: Int
+        }
+        struct HitKey: Hashable {
+            let pageIndex: Int
+            let ranges: [RangeKey]
+            let xBits: UInt64
+            let yBits: UInt64
+            let wBits: UInt64
+            let hBits: UInt64
+            let text: String
+        }
+
         var results: [SearchResult] = []
         var cursor: PDFSelection?
+        var seenHits = Set<HitKey>()
 
         while results.count < maxResults {
             if Task.isCancelled { break }
             guard let selection = document.findString(trimmed, fromSelection: cursor, withOptions: [.caseInsensitive]) else {
                 break
             }
-            cursor = selection
-            guard let page = selection.pages.first else { continue }
+            guard let page = selection.pages.first else {
+                if selection === cursor { break }
+                cursor = selection
+                continue
+            }
             let pageIdx = document.index(for: page)
-            guard pageIdx != NSNotFound else { continue }
+            guard pageIdx != NSNotFound else {
+                if selection === cursor { break }
+                cursor = selection
+                continue
+            }
+
+            var rangeKeys: [RangeKey] = []
+            for p in selection.pages {
+                let pIdx = document.index(for: p)
+                guard pIdx != NSNotFound else { continue }
+                let count = selection.numberOfTextRanges(on: p)
+                for i in 0..<count {
+                    let r = selection.range(at: i, on: p)
+                    rangeKeys.append(RangeKey(pageIndex: pIdx, location: r.location, length: r.length))
+                }
+            }
+
+            let rawBounds = selection.bounds(for: page)
+            let useBoundsFallback = rangeKeys.isEmpty
+            let hitKey = HitKey(
+                pageIndex: pageIdx,
+                ranges: rangeKeys,
+                xBits: useBoundsFallback ? Double(rawBounds.origin.x).bitPattern : 0,
+                yBits: useBoundsFallback ? Double(rawBounds.origin.y).bitPattern : 0,
+                wBits: useBoundsFallback ? Double(rawBounds.size.width).bitPattern : 0,
+                hBits: useBoundsFallback ? Double(rawBounds.size.height).bitPattern : 0,
+                text: selection.string ?? ""
+            )
+            // Guard against PDFKit findString returning the same match repeatedly on quirky ligatures/text.
+            if !seenHits.insert(hitKey).inserted {
+                break
+            }
+            cursor = selection
 
             let snippet = Self.extractSelectionSnippet(selection: selection, page: page, fallbackMatch: trimmed)
             let rects = Self.highlightRects(for: selection, on: page)
@@ -207,6 +290,9 @@ public actor PDFDocumentEngine {
                     pdfHighlightRects: rects
                 )
             )
+            if results.count % 10 == 0 {
+                await Task.yield()
+            }
         }
         return results
     }
@@ -218,7 +304,7 @@ public actor PDFDocumentEngine {
         hideDuplicates: Bool = false
     ) async throws -> [IllustrationItem] {
         let items = try await ensureExtractedIllustrationItems()
-        return EPUBIllustrationExtractor.filter(
+        return IllustrationFilter.filter(
             items,
             hideSmallOrnaments: hideSmallOrnaments,
             hideDuplicates: hideDuplicates
@@ -242,7 +328,7 @@ public actor PDFDocumentEngine {
         let pageIndex = item.pageIndex
         let identity = sourceIdentity
         let fileNumber = sourceFileNumber
-        let extracted = try await ExportService.runCancellable {
+        let extracted = try await BackgroundWork.runCancellable {
             guard try Self.sourceMatches(url: pdfURL, identity: identity, fileNumber: fileNumber) else {
                 throw DocumentError.exportFailed("The PDF has changed. Reopen the document.")
             }

@@ -40,7 +40,12 @@ struct SidebarView: View {
     @State private var isSelectingPages = false
     @State private var selectionAnchorIndex: Int?
     @State private var thumbnails: [Int: NSImage] = [:]
-    @State private var inFlightThumbnails: Set<Int> = []
+    private struct ThumbnailTaskEntry {
+        let id: UUID
+        let task: Task<Void, Never>
+    }
+
+    @State private var thumbnailTasks: [Int: ThumbnailTaskEntry] = [:]
     @State private var visibleThumbnailIndices: Set<Int> = []
     @State private var editingBookmarkID: UUID?
     @State private var editBookmarkTitle = ""
@@ -101,6 +106,10 @@ struct SidebarView: View {
             if !availableTabs.contains(selectedTab), let first = availableTabs.first {
                 selectedTab = first
             }
+        }
+        .onDisappear {
+            for entry in thumbnailTasks.values { entry.task.cancel() }
+            thumbnailTasks.removeAll()
         }
     }
 
@@ -666,9 +675,16 @@ struct SidebarView: View {
     }
 
     private func pruneOffscreenThumbnailsIfNeeded() {
+        let center = session.currentPageIndex
+        for key in Array(thumbnailTasks.keys) where !visibleThumbnailIndices.contains(key) && abs(key - center) > 20 {
+            thumbnailTasks.removeValue(forKey: key)?.task.cancel()
+        }
         let maxViewResidentThumbnails = 120
         guard thumbnails.count > maxViewResidentThumbnails else { return }
-        for key in Array(thumbnails.keys) where !visibleThumbnailIndices.contains(key) {
+        let candidates = thumbnails.keys
+            .filter { !visibleThumbnailIndices.contains($0) }
+            .sorted { abs($0 - center) > abs($1 - center) }
+        for key in candidates {
             thumbnails.removeValue(forKey: key)
             if thumbnails.count <= maxViewResidentThumbnails / 2 {
                 break
@@ -677,10 +693,14 @@ struct SidebarView: View {
     }
 
     private func loadThumbnail(for index: Int) {
-        guard thumbnails[index] == nil, !inFlightThumbnails.contains(index) else { return }
-        inFlightThumbnails.insert(index)
-        Task {
-            defer { inFlightThumbnails.remove(index) }
+        guard thumbnails[index] == nil, thumbnailTasks[index] == nil else { return }
+        let token = UUID()
+        let task = Task {
+            defer {
+                if thumbnailTasks[index]?.id == token {
+                    thumbnailTasks.removeValue(forKey: index)
+                }
+            }
             let cg: CGImage?
             switch session.engine {
             case .image(let img):
@@ -690,11 +710,13 @@ struct SidebarView: View {
             case .epub(let epub):
                 cg = try? await epub.fixedImageThumbnail(atSpineIndex: index, maxPixelSize: 220)
             }
+            guard !Task.isCancelled else { return }
             if let cg {
                 thumbnails[index] = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
                 pruneOffscreenThumbnailsIfNeeded()
             }
         }
+        thumbnailTasks[index] = ThumbnailTaskEntry(id: token, task: task)
     }
 }
 

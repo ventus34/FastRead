@@ -1,6 +1,5 @@
 import CoreGraphics
 import Foundation
-import zlib
 
 public enum DocumentSubsetExporter {
     public static func exportSubsetPDF(
@@ -71,6 +70,7 @@ public enum DocumentSubsetExporter {
         format: ExportImageFormat,
         jpegQuality: Double,
         preferOriginal: Bool,
+        requireOriginal: Bool = false,
         originalPayload: @Sendable (Int) async throws -> (data: Data, fileExtension: String)?,
         renderPage: @Sendable (Int) async throws -> CGImage,
         progress: (@Sendable (Int, Int) -> Void)? = nil
@@ -110,10 +110,12 @@ public enum DocumentSubsetExporter {
             if preferOriginal, let orig = try await originalPayload(pageIdx) {
                 itemData = orig.data
                 ext = orig.fileExtension.isEmpty ? "png" : orig.fileExtension
+            } else if preferOriginal && requireOriginal {
+                throw DocumentError.exportFailed("Original asset is unavailable for page \(pageIdx + 1).")
             } else {
                 let cg = try await renderPage(pageIdx)
                 let effectiveFormat: ExportImageFormat = (format == .original) ? .png : format
-                itemData = try ExportService.encodeImage(cg, format: effectiveFormat, jpegQuality: jpegQuality)
+                itemData = try ImageEncoder.encode(cg, format: effectiveFormat, jpegQuality: jpegQuality)
                 ext = effectiveFormat.fileExtension
             }
 
@@ -129,7 +131,7 @@ public enum DocumentSubsetExporter {
                 throw DocumentError.exportFailed("Archive entry '\(name)' exceeds CBZ ZIP32 size bounds.")
             }
 
-            let crc = crc32Value(of: itemData)
+            let crc = CRC32.compute(itemData)
             let size32 = UInt32(itemData.count)
             let localOffset = UInt32(currentOffset)
             let entryBytes = UInt64(30) + UInt64(nameData.count) + UInt64(itemData.count)
@@ -138,43 +140,13 @@ public enum DocumentSubsetExporter {
                 throw DocumentError.exportFailed("CBZ archive exceeds 4 GB ZIP32 offset limit.")
             }
 
-            var localHeader = Data()
-            localHeader.reserveCapacity(30 + nameData.count)
-            localHeader.appendLE(UInt32(0x0403_4B50))
-            localHeader.appendLE(UInt16(20))
-            localHeader.appendLE(UInt16(0x0800)) // UTF-8 filename flag
-            localHeader.appendLE(UInt16(0))      // Stored
-            localHeader.appendLE(UInt16(0))
-            localHeader.appendLE(UInt16(0))
-            localHeader.appendLE(crc)
-            localHeader.appendLE(size32)
-            localHeader.appendLE(size32)
-            localHeader.appendLE(UInt16(nameData.count))
-            localHeader.appendLE(UInt16(0))
-            localHeader.append(nameData)
-
-            try handle.write(contentsOf: localHeader)
+            try handle.write(contentsOf: makeLocalHeader(nameData: nameData, crc: crc, size: size32))
             try handle.write(contentsOf: itemData)
             currentOffset = nextOffset
 
-            centralDir.appendLE(UInt32(0x0201_4B50))
-            centralDir.appendLE(UInt16((3 << 8) | 20))
-            centralDir.appendLE(UInt16(20))
-            centralDir.appendLE(UInt16(0x0800))
-            centralDir.appendLE(UInt16(0))
-            centralDir.appendLE(UInt16(0))
-            centralDir.appendLE(UInt16(0))
-            centralDir.appendLE(crc)
-            centralDir.appendLE(size32)
-            centralDir.appendLE(size32)
-            centralDir.appendLE(UInt16(nameData.count))
-            centralDir.appendLE(UInt16(0))
-            centralDir.appendLE(UInt16(0))
-            centralDir.appendLE(UInt16(0))
-            centralDir.appendLE(UInt16(0))
-            centralDir.appendLE(UInt32(0o100644 << 16))
-            centralDir.appendLE(localOffset)
-            centralDir.append(nameData)
+            centralDir.append(
+                makeCentralDirectoryHeader(nameData: nameData, crc: crc, size: size32, localOffset: localOffset)
+            )
 
             progress?(step + 1, pageIndices.count)
         }
@@ -185,16 +157,11 @@ public enum DocumentSubsetExporter {
             throw DocumentError.exportFailed("CBZ archive exceeds 4 GB ZIP32 offset limit.")
         }
 
-        var eocd = Data()
-        eocd.reserveCapacity(22)
-        eocd.appendLE(UInt32(0x0605_4B50))
-        eocd.appendLE(UInt16(0))
-        eocd.appendLE(UInt16(0))
-        eocd.appendLE(UInt16(pageIndices.count))
-        eocd.appendLE(UInt16(pageIndices.count))
-        eocd.appendLE(UInt32(centralDir.count))
-        eocd.appendLE(UInt32(currentOffset))
-        eocd.appendLE(UInt16(0))
+        let eocd = makeEOCD(
+            entryCount: UInt16(pageIndices.count),
+            centralDirectorySize: UInt32(centralDir.count),
+            centralDirectoryOffset: UInt32(currentOffset)
+        )
 
         try handle.write(contentsOf: centralDir)
         try handle.write(contentsOf: eocd)
@@ -203,21 +170,6 @@ public enum DocumentSubsetExporter {
 
         try Task.checkCancellation()
         try replaceDestinationAtomically(with: tempURL, destinationURL: destinationURL)
-    }
-
-    private static func crc32Value(of data: Data) -> UInt32 {
-        data.withUnsafeBytes { raw -> UInt32 in
-            guard let base = raw.bindMemory(to: Bytef.self).baseAddress else { return 0 }
-            var c: uLong = 0
-            var offset = 0
-            let maxChunk = 64 * 1024 * 1024
-            while offset < raw.count {
-                let step = min(maxChunk, raw.count - offset)
-                c = zlib.crc32(c, base.advanced(by: offset), uInt(step))
-                offset += step
-            }
-            return UInt32(truncatingIfNeeded: c)
-        }
     }
 
     public static func buildStoredZIPData(entries: [(filename: String, data: Data)]) throws -> Data {
@@ -237,56 +189,16 @@ public enum DocumentSubsetExporter {
                 throw DocumentError.exportFailed("Archive entry '\(entry.filename)' exceeds CBZ size bounds.")
             }
 
-            let crc = entry.data.withUnsafeBytes { raw -> UInt32 in
-                guard let base = raw.bindMemory(to: Bytef.self).baseAddress else { return 0 }
-                var c: uLong = 0
-                var offset = 0
-                let maxChunk = 64 * 1024 * 1024
-                while offset < raw.count {
-                    let step = min(maxChunk, raw.count - offset)
-                    c = zlib.crc32(c, base.advanced(by: offset), uInt(step))
-                    offset += step
-                }
-                return UInt32(truncatingIfNeeded: c)
-            }
-
+            let crc = CRC32.compute(entry.data)
             let size32 = UInt32(entry.data.count)
             let localOffset = UInt32(fileBytes.count)
 
-            // Local File Header (30 bytes + name)
-            fileBytes.appendLE(UInt32(0x0403_4B50))
-            fileBytes.appendLE(UInt16(20))
-            fileBytes.appendLE(UInt16(0x0800)) // UTF-8 filename flag
-            fileBytes.appendLE(UInt16(0))      // Stored
-            fileBytes.appendLE(UInt16(0))
-            fileBytes.appendLE(UInt16(0))
-            fileBytes.appendLE(crc)
-            fileBytes.appendLE(size32)
-            fileBytes.appendLE(size32)
-            fileBytes.appendLE(UInt16(nameData.count))
-            fileBytes.appendLE(UInt16(0))
-            fileBytes.append(nameData)
+            fileBytes.append(makeLocalHeader(nameData: nameData, crc: crc, size: size32))
             fileBytes.append(entry.data)
 
-            // Central Directory Header (46 bytes + name)
-            centralDir.appendLE(UInt32(0x0201_4B50))
-            centralDir.appendLE(UInt16((3 << 8) | 20))
-            centralDir.appendLE(UInt16(20))
-            centralDir.appendLE(UInt16(0x0800))
-            centralDir.appendLE(UInt16(0))
-            centralDir.appendLE(UInt16(0))
-            centralDir.appendLE(UInt16(0))
-            centralDir.appendLE(crc)
-            centralDir.appendLE(size32)
-            centralDir.appendLE(size32)
-            centralDir.appendLE(UInt16(nameData.count))
-            centralDir.appendLE(UInt16(0))
-            centralDir.appendLE(UInt16(0))
-            centralDir.appendLE(UInt16(0))
-            centralDir.appendLE(UInt16(0))
-            centralDir.appendLE(UInt32(0o100644 << 16))
-            centralDir.appendLE(localOffset)
-            centralDir.append(nameData)
+            centralDir.append(
+                makeCentralDirectoryHeader(nameData: nameData, crc: crc, size: size32, localOffset: localOffset)
+            )
         }
 
         guard fileBytes.count <= Int(UInt32.max), centralDir.count <= Int(UInt32.max) else {
@@ -296,18 +208,80 @@ public enum DocumentSubsetExporter {
         let cdOffset = UInt32(fileBytes.count)
         let cdSize = UInt32(centralDir.count)
         fileBytes.append(centralDir)
-
-        // End of Central Directory (22 bytes)
-        fileBytes.appendLE(UInt32(0x0605_4B50))
-        fileBytes.appendLE(UInt16(0))
-        fileBytes.appendLE(UInt16(0))
-        fileBytes.appendLE(UInt16(entries.count))
-        fileBytes.appendLE(UInt16(entries.count))
-        fileBytes.appendLE(cdSize)
-        fileBytes.appendLE(cdOffset)
-        fileBytes.appendLE(UInt16(0))
+        fileBytes.append(
+            makeEOCD(
+                entryCount: UInt16(entries.count),
+                centralDirectorySize: cdSize,
+                centralDirectoryOffset: cdOffset
+            )
+        )
 
         return fileBytes
+    }
+
+    private static func makeLocalHeader(nameData: Data, crc: UInt32, size: UInt32) -> Data {
+        var header = Data()
+        header.reserveCapacity(30 + nameData.count)
+        header.appendLE(UInt32(0x0403_4B50))
+        header.appendLE(UInt16(20))
+        header.appendLE(UInt16(0x0800)) // UTF-8 filename flag
+        header.appendLE(UInt16(0))      // Stored
+        header.appendLE(UInt16(0))
+        header.appendLE(UInt16(0))
+        header.appendLE(crc)
+        header.appendLE(size)
+        header.appendLE(size)
+        header.appendLE(UInt16(nameData.count))
+        header.appendLE(UInt16(0))
+        header.append(nameData)
+        return header
+    }
+
+    private static func makeCentralDirectoryHeader(
+        nameData: Data,
+        crc: UInt32,
+        size: UInt32,
+        localOffset: UInt32
+    ) -> Data {
+        var header = Data()
+        header.reserveCapacity(46 + nameData.count)
+        header.appendLE(UInt32(0x0201_4B50))
+        header.appendLE(UInt16((3 << 8) | 20))
+        header.appendLE(UInt16(20))
+        header.appendLE(UInt16(0x0800))
+        header.appendLE(UInt16(0))
+        header.appendLE(UInt16(0))
+        header.appendLE(UInt16(0))
+        header.appendLE(crc)
+        header.appendLE(size)
+        header.appendLE(size)
+        header.appendLE(UInt16(nameData.count))
+        header.appendLE(UInt16(0))
+        header.appendLE(UInt16(0))
+        header.appendLE(UInt16(0))
+        header.appendLE(UInt16(0))
+        header.appendLE(UInt32(0o100644 << 16))
+        header.appendLE(localOffset)
+        header.append(nameData)
+        return header
+    }
+
+    private static func makeEOCD(
+        entryCount: UInt16,
+        centralDirectorySize: UInt32,
+        centralDirectoryOffset: UInt32
+    ) -> Data {
+        var eocd = Data()
+        eocd.reserveCapacity(22)
+        eocd.appendLE(UInt32(0x0605_4B50))
+        eocd.appendLE(UInt16(0))
+        eocd.appendLE(UInt16(0))
+        eocd.appendLE(entryCount)
+        eocd.appendLE(entryCount)
+        eocd.appendLE(centralDirectorySize)
+        eocd.appendLE(centralDirectoryOffset)
+        eocd.appendLE(UInt16(0))
+        return eocd
     }
 
     private static func replaceDestinationAtomically(with tempURL: URL, destinationURL: URL) throws {

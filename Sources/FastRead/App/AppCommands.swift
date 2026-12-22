@@ -134,7 +134,7 @@ struct FastReadCommands: Commands {
             Button("Zoom In / Increase Text Size") {
                 activeActions?.zoomIn()
             }
-            .keyboardShortcut("+", modifiers: .command)
+            .keyboardShortcut("=", modifiers: .command)
             .disabled(!isReadingBook)
 
             Button("Zoom Out / Decrease Text Size") {

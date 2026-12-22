@@ -311,4 +311,88 @@ struct PDFEngineTests {
         #expect(data0 == jpgA)
         #expect(data1 == jpgB)
     }
+
+    @Test("PDFImageExtractor handles mismatched /N in ICCBased without crashing and PDFDocumentEngine reuses precomputed identity")
+    @MainActor
+    func pdfMismatchedICCBasedAndPrecomputedIdentity() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "PDFICCMismatch")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Build minimal PDF with an ICCBased color space claiming /N 4 on a bogus stream (falls back safely to DeviceCMYK or skips cleanly)
+        var pdf = Data("%PDF-1.4\n".utf8)
+        var offsets: [Int] = [0]
+        func appendObj(_ num: Int, _ body: Data) {
+            offsets.append(pdf.count)
+            pdf.append(Data("\(num) 0 obj\n".utf8))
+            pdf.append(body)
+            pdf.append(Data("\nendobj\n".utf8))
+        }
+        let bogusICC = Data("not-an-icc-profile".utf8)
+        let rawPixels = Data(repeating: 128, count: 4 * 4 * 3)
+        let content = Data("q 4 0 0 4 0 0 cm /Im0 Do Q".utf8)
+        appendObj(1, Data("<< /Type /Catalog /Pages 2 0 R >>".utf8))
+        appendObj(2, Data("<< /Type /Pages /Kids [3 0 R] /Count 1 >>".utf8))
+        appendObj(3, Data("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 50 50] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 6 0 R >>".utf8))
+        var imgObj = Data("<< /Type /XObject /Subtype /Image /Width 4 /Height 4 /ColorSpace [/ICCBased 5 0 R] /BitsPerComponent 8 /Length \(rawPixels.count) >>\nstream\n".utf8)
+        imgObj.append(rawPixels)
+        imgObj.append(Data("\nendstream".utf8))
+        appendObj(4, imgObj)
+        var iccObj = Data("<< /N 3 /Length \(bogusICC.count) >>\nstream\n".utf8)
+        iccObj.append(bogusICC)
+        iccObj.append(Data("\nendstream".utf8))
+        appendObj(5, iccObj)
+        var cObj = Data("<< /Length \(content.count) >>\nstream\n".utf8)
+        cObj.append(content)
+        cObj.append(Data("\nendstream".utf8))
+        appendObj(6, cObj)
+        let xrefOffset = pdf.count
+        pdf.append(Data("xref\n0 \(offsets.count)\n".utf8))
+        pdf.append(Data("0000000000 65535 f \n".utf8))
+        for off in offsets.dropFirst() {
+            pdf.append(Data(String(format: "%010d 00000 n \n", off).utf8))
+        }
+        pdf.append(Data("trailer\n<< /Size \(offsets.count) /Root 1 0 R >>\nstartxref\n\(xrefOffset)\n%%EOF\n".utf8))
+
+        let pdfURL = dir.appendingPathComponent("icc_mismatch.pdf")
+        try pdf.write(to: pdfURL)
+        _ = PDFImageExtractor.extractImages(fromPDFAt: pdfURL)
+
+        let syntheticURL = dir.appendingPathComponent("id_test.pdf")
+        try TestFixtures.makeSyntheticPDF(to: syntheticURL)
+        let precomputed = DocumentIdentity(
+            canonicalPath: "/custom/path.pdf",
+            fileSize: 42,
+            modificationTimestamp: 123,
+            contentFingerprint: "custom-fp"
+        )
+        let engine = try PDFDocumentEngine(url: syntheticURL, identity: precomputed)
+        #expect(await engine.sourceIdentity == precomputed)
+    }
+
+    @Test("PDFDocumentEngine.search preserves distinct matches with closely-spaced overlapping coordinates")
+    @MainActor
+    func pdfSearchPreservesCloselySpacedMatches() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "PDFOverlapSearch")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pdfData = NSMutableData()
+        var mediaBox = CGRect(x: 0, y: 0, width: 300, height: 300)
+        let consumer = try #require(CGDataConsumer(data: pdfData))
+        let ctx = try #require(CGContext(consumer: consumer, mediaBox: &mediaBox, nil))
+        ctx.beginPDFPage(nil)
+        let attr = NSAttributedString(string: "echo", attributes: [.font: NSFont.systemFont(ofSize: 12)])
+        for offset in [0.0, 0.02, 0.04] {
+            ctx.textPosition = CGPoint(x: 40 + offset, y: 200)
+            CTLineDraw(CTLineCreateWithAttributedString(attr), ctx)
+        }
+        ctx.endPDFPage()
+        ctx.closePDF()
+
+        let pdfURL = dir.appendingPathComponent("overlap.pdf")
+        try (pdfData as Data).write(to: pdfURL)
+
+        let engine = try PDFDocumentEngine(url: pdfURL)
+        let results = await engine.search(query: "echo")
+        #expect(results.count == 3)
+    }
 }

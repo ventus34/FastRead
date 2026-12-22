@@ -21,7 +21,7 @@ public final class CBZAssetProvider: AssetProvider, @unchecked Sendable {
                 imageZipEntries.append(entry)
             }
         }
-        imageZipEntries.sort { NaturalSort.compare($0.path, $1.path) == .orderedAscending }
+        imageZipEntries = NaturalSort.sorted(imageZipEntries, by: \.path)
 
         guard !imageZipEntries.isEmpty else {
             throw DocumentError.corruptedArchive("No supported images found in CBZ '\(cbzURL.lastPathComponent)'")
