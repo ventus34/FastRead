@@ -36,7 +36,7 @@ struct DocumentInspectorView: View {
                         row("Format", info.format.displayName)
                         if let epubVersion = info.epubVersion { row("EPUB Spec", epubVersion) }
                         row("Pages / Sections", "\(info.pageCount)")
-                        row("File Size", ByteCountFormatter.string(fromByteCount: Int64(info.fileSizeBytes), countStyle: .file))
+                        row("File Size", ByteCountFormatter.string(fromByteCount: Int64(clamping: info.fileSizeBytes), countStyle: .file))
                         row("Modified", Date(timeIntervalSince1970: info.modificationTimestamp).formatted(date: .abbreviated, time: .shortened))
                         row("Path", (info.canonicalPath as NSString).abbreviatingWithTildeInPath)
                     }
@@ -47,7 +47,7 @@ struct DocumentInspectorView: View {
                         if let codec = info.currentPageCodec { row("Encoding / Codec", codec) }
                         if let colorSpace = info.currentPageColorSpace { row("Color Space", colorSpace) }
                         if let byteSize = info.currentPageByteSize {
-                            row("Asset Size", ByteCountFormatter.string(fromByteCount: Int64(byteSize), countStyle: .file))
+                            row("Asset Size", ByteCountFormatter.string(fromByteCount: Int64(clamping: byteSize), countStyle: .file))
                         }
                         if let wide = info.isCurrentPageWide {
                             row("Wide Spread", wide ? "Yes" : "No")

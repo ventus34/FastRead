@@ -183,7 +183,8 @@ public actor ImageDocumentEngine {
         var unionRect: CGRect?
         for idx in sampleIndices where idx >= 0 && idx < pageCount {
             if Task.isCancelled { return nil }
-            guard let img = try? decodedImage(at: idx) else { continue }
+            // Sample downscaled thumbnails to avoid decoding 12 full-res pages or evicting active reader images.
+            guard let img = try? thumbnail(at: idx, maxPixelSize: 600) else { continue }
             let rect = ImageDecoder.detectWhiteMarginCropRect(for: img)
             unionRect = unionRect.map { $0.union(rect) } ?? rect
         }

@@ -159,10 +159,10 @@ public enum ImageDecoder {
 
     /// Decodes a thumbnail directly at `maxPixelSize` without retaining the full-resolution bitmap.
     public static func decodeThumbnail(data: Data, maxPixelSize: Int) throws -> CGImage {
-        _ = try readImageSize(data: data)
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
             throw DocumentError.invalidImage("Unable to create image source for thumbnail")
         }
+        _ = try readImageSize(from: source)
 
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,

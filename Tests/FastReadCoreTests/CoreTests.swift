@@ -481,4 +481,210 @@ struct CoreTests {
         #expect(data1 != nil && data1 == data2)
         #expect(try TestFixtures.fileSHA256(cbzURL) == hashBefore)
     }
+
+    @Test("ReadingStateStore never evicts annotated books and archives replaced files at same path")
+    func stateStoreProtectsAnnotationsAndReplacedFiles() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "StateProtect")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let storeFile = dir.appendingPathComponent("state.json")
+        let store = ReadingStateStore(fileURL: storeFile, maxRecentCount: 2, maxStoredDocuments: 2)
+
+        // Create 4 books with bookmarks/annotations exceeding maxStoredDocuments = 2
+        var ids: [DocumentIdentity] = []
+        for i in 1...4 {
+            let id = DocumentIdentity(canonicalPath: "/book\(i).cbz", fileSize: UInt64(100 + i), modificationTimestamp: 0, contentFingerprint: "fp-\(i)")
+            ids.append(id)
+            let loc = ReadingLocator.image(assetID: "01.jpg", fallbackIndex: 0)
+            let state = DocumentReadingState(
+                canonicalPath: id.canonicalPath,
+                title: "Book \(i)",
+                format: .cbz,
+                fileSize: id.fileSize,
+                contentFingerprint: id.contentFingerprint,
+                locator: loc,
+                direction: .rightToLeft,
+                layout: .singlePage,
+                bookmarks: [BookBookmark(title: "BM \(i)", locator: loc)],
+                annotations: [BookAnnotation(locator: loc, quote: "Q\(i)", note: "N\(i)")]
+            )
+            try await store.saveState(state)
+        }
+        for id in ids {
+            let loaded = await store.state(for: id)
+            #expect(loaded != nil)
+            #expect(loaded?.bookmarks.count == 1)
+            #expect(loaded?.annotations.count == 1)
+        }
+
+        // Replace file at /book1.cbz with a completely different book; old annotations must be archived and recoverable
+        let replacement = DocumentIdentity(canonicalPath: "/book1.cbz", fileSize: 999, modificationTimestamp: 1, contentFingerprint: "fp-replaced")
+        let replacementState = DocumentReadingState(
+            canonicalPath: replacement.canonicalPath,
+            title: "Replaced Book",
+            format: .cbz,
+            fileSize: replacement.fileSize,
+            contentFingerprint: replacement.contentFingerprint,
+            locator: .image(assetID: "01.jpg", fallbackIndex: 0),
+            direction: .leftToRight,
+            layout: .singlePage
+        )
+        try await store.saveState(replacementState)
+        #expect(await store.state(for: replacement)?.title == "Replaced Book")
+        let restoredOriginal = await store.state(for: ids[0])
+        #expect(restoredOriginal?.title == "Book 1")
+        #expect(restoredOriginal?.annotations.first?.note == "N1")
+
+        // Moving the original book to a new path still finds its state by content identity
+        let movedOriginal = DocumentIdentity(canonicalPath: "/moved/book1.cbz", fileSize: ids[0].fileSize, modificationTimestamp: 0, contentFingerprint: ids[0].contentFingerprint)
+        #expect(await store.state(for: movedOriginal)?.bookmarks.first?.title == "BM 1")
+    }
+
+    @Test("DocumentIdentity fingerprint detects changes in the middle of large files")
+    func fingerprintDetectsMiddleModification() throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "MidFP")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileURL = dir.appendingPathComponent("large.cbz")
+        var payload = Data(repeating: 0xAA, count: 600_000)
+        try payload.write(to: fileURL)
+        let idBefore = try DocumentIdentity.compute(for: fileURL)
+
+        // Modify byte strictly in the middle while keeping file size, head, and tail identical
+        payload[300_000] = 0x55
+        try payload.write(to: fileURL)
+        let idAfter = try DocumentIdentity.compute(for: fileURL)
+        #expect(idBefore.fileSize == idAfter.fileSize)
+        #expect(idBefore.contentFingerprint != idAfter.contentFingerprint)
+    }
+
+    @Test("ReaderSession synchronizes global typography across open sessions and handles unsupported extensions early")
+    @MainActor
+    func globalTypographySyncAndUnsupportedExtension() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "TypoSync")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let badFile = dir.appendingPathComponent("video.mp4")
+        try Data([0, 1, 2, 3]).write(to: badFile)
+        await #expect(throws: DocumentError.unsupportedFormat("mp4")) {
+            _ = try await DocumentLoader.open(url: badFile)
+        }
+
+        let img = try TestFixtures.makeSolidCGImage(width: 40, height: 60, red: 20, green: 40, blue: 60)
+        let jpg = try TestFixtures.encodeJPEG(img)
+        let bookA = dir.appendingPathComponent("a.cbz")
+        let bookB = dir.appendingPathComponent("b.cbz")
+        try TestFixtures.buildZIP(items: [.init(path: "01.jpg", data: jpg), .init(path: "02.jpg", data: jpg)], to: bookA)
+        try TestFixtures.buildZIP(items: [.init(path: "01.jpg", data: jpg), .init(path: "02.jpg", data: jpg)], to: bookB)
+
+        let defaults = UserDefaults(suiteName: "FastReadTests.Sync.\(UUID().uuidString)")!
+        let prefs = AppPreferences(defaults: defaults)
+        let store = ReadingStateStore(fileURL: dir.appendingPathComponent("state.json"))
+        let sessionA = try await ReaderSession.open(url: bookA, stateStore: store, preferences: prefs)
+        let sessionB = try await ReaderSession.open(url: bookB, stateStore: store, preferences: prefs)
+
+        sessionA.typography.fontSize = 27
+        sessionA.typography.theme = .sepia
+        #expect(sessionB.typography.fontSize == 27)
+        #expect(sessionB.typography.theme == .sepia)
+
+        // toggleBookmark(forPage:) must not change currentPageIndex
+        #expect(sessionA.currentPageIndex == 0)
+        sessionA.toggleBookmark(forPage: 1)
+        #expect(sessionA.currentPageIndex == 0)
+        #expect(sessionA.bookmarks.count == 1)
+    }
+
+    @Test("NaturalSort uses locale-independent literal tie-breaking and decodes clamped ImagePreviewFilter")
+    func naturalSortAndClampedModels() throws {
+        #expect(NaturalSort.compare("a.png", "A.png") != .orderedSame)
+        let badFilterJSON = Data(#"{"colorMode":"normal","brightness":99,"contrast":-5}"#.utf8)
+        let decoded = try JSONDecoder().decode(ImagePreviewFilter.self, from: badFilterJSON)
+        #expect(decoded.brightness == 0.5)
+        #expect(decoded.contrast == 0.5)
+        let badInsetsJSON = Data(#"{"top":-10,"left":5,"bottom":-1,"right":3}"#.utf8)
+        let decodedInsets = try JSONDecoder().decode(EdgeInsetsPx.self, from: badInsetsJSON)
+        #expect(decodedInsets == EdgeInsetsPx(top: 0, left: 5, bottom: 0, right: 3))
+    }
+
+    @Test("ReadingStateStore picks most recently opened entry when multiple paths share content identity")
+    func stateStoreDeterministicMovedLookup() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "StateMoveDet")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = ReadingStateStore(fileURL: dir.appendingPathComponent("state.json"), maxRecentCount: 10, maxStoredDocuments: 10)
+        let sharedSize: UInt64 = 1234
+        let sharedFP = "shared-fp-xyz"
+        let loc = ReadingLocator.image(assetID: "01.jpg", fallbackIndex: 0)
+
+        let older = DocumentReadingState(
+            canonicalPath: "/path/a.cbz",
+            title: "Old Copy",
+            format: .cbz,
+            fileSize: sharedSize,
+            contentFingerprint: sharedFP,
+            lastOpenedAt: Date(timeIntervalSince1970: 1_000),
+            locator: loc,
+            direction: .leftToRight,
+            layout: .singlePage
+        )
+        let newer = DocumentReadingState(
+            canonicalPath: "/path/b.cbz",
+            title: "New Copy",
+            format: .cbz,
+            fileSize: sharedSize,
+            contentFingerprint: sharedFP,
+            lastOpenedAt: Date(timeIntervalSince1970: 2_000),
+            locator: loc,
+            direction: .rightToLeft,
+            layout: .doublePage
+        )
+        try await store.saveState(older)
+        try await store.saveState(newer)
+
+        let moved = DocumentIdentity(canonicalPath: "/path/c.cbz", fileSize: sharedSize, modificationTimestamp: 0, contentFingerprint: sharedFP)
+        for _ in 0..<5 {
+            let loaded = await store.state(for: moved)
+            #expect(loaded?.title == "New Copy")
+            #expect(loaded?.canonicalPath == "/path/b.cbz")
+        }
+    }
+
+    @Test("ReaderSession continuous keyboard scroll handler unregistration is owner-isolated")
+    @MainActor
+    func continuousKeyboardScrollHandlerOwnerIsolation() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "ScrollOwner")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let img = try TestFixtures.makeSolidCGImage(width: 40, height: 60, red: 10, green: 20, blue: 30)
+        let jpg = try TestFixtures.encodeJPEG(img)
+        let bookURL = dir.appendingPathComponent("book.cbz")
+        try TestFixtures.buildZIP(items: [.init(path: "01.jpg", data: jpg)], to: bookURL)
+
+        let defaults = UserDefaults(suiteName: "FastReadTests.Owner.\(UUID().uuidString)")!
+        let session = try await ReaderSession.open(
+            url: bookURL,
+            stateStore: ReadingStateStore(fileURL: dir.appendingPathComponent("state.json")),
+            preferences: AppPreferences(defaults: defaults)
+        )
+
+        let ownerA = UUID()
+        let ownerB = UUID()
+        var calls = ""
+        session.registerContinuousKeyboardScrollHandler(ownerID: ownerA) { _, _ in
+            calls += "A"
+            return true
+        }
+        session.registerContinuousKeyboardScrollHandler(ownerID: ownerB) { _, _ in
+            calls += "B"
+            return true
+        }
+        // Unregistering stale ownerA must not clear ownerB
+        session.unregisterContinuousKeyboardScrollHandler(ownerID: ownerA)
+        #expect(session.continuousKeyboardScrollHandler?(1, false) == true)
+        #expect(calls == "B")
+
+        session.unregisterContinuousKeyboardScrollHandler(ownerID: ownerB)
+        #expect(session.continuousKeyboardScrollHandler == nil)
+    }
 }

@@ -79,8 +79,20 @@ public struct ImagePreviewFilter: Codable, Sendable, Equatable {
         contrast: Double = 1.0
     ) {
         self.colorMode = colorMode
-        self.brightness = min(0.5, max(-0.5, brightness))
-        self.contrast = min(2.0, max(0.5, contrast))
+        self.brightness = brightness.isFinite ? min(0.5, max(-0.5, brightness)) : 0
+        self.contrast = contrast.isFinite ? min(2.0, max(0.5, contrast)) : 1.0
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case colorMode, brightness, contrast
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let mode = try c.decodeIfPresent(ImageColorMode.self, forKey: .colorMode) ?? .normal
+        let b = try c.decodeIfPresent(Double.self, forKey: .brightness) ?? 0
+        let ct = try c.decodeIfPresent(Double.self, forKey: .contrast) ?? 1.0
+        self.init(colorMode: mode, brightness: b, contrast: ct)
     }
 
     public static let `default` = ImagePreviewFilter()
@@ -138,8 +150,11 @@ public enum AnnotationExporter {
             lines.append("")
             for bm in bookmarks {
                 let locLabel = locationLabel(for: bm.locator, chapterTitle: nil)
-                let noteSuffix = (bm.note?.isEmpty == false) ? " — \(bm.note!)" : ""
-                lines.append("- **\(bm.title)** (\(locLabel))\(noteSuffix)")
+                if let note = bm.note, !note.isEmpty {
+                    lines.append("- **\(bm.title)** (\(locLabel)) — \(note)")
+                } else {
+                    lines.append("- **\(bm.title)** (\(locLabel))")
+                }
             }
             lines.append("")
         }
@@ -159,8 +174,14 @@ public enum AnnotationExporter {
         case .pdf(let pageIndex, _):
             return "Page \(pageIndex + 1)"
         case .epub(let href, _, _, let progression):
-            let pct = progression.map { " (\(Int(($0 * 100).rounded()))%)" } ?? ""
-            let base = (chapterTitle?.isEmpty == false) ? chapterTitle! : (href as NSString).lastPathComponent
+            let pct: String
+            if let progression, progression.isFinite {
+                let clamped = min(1.0, max(0.0, progression))
+                pct = " (\(Int((clamped * 100).rounded()))%)"
+            } else {
+                pct = ""
+            }
+            let base = (chapterTitle?.isEmpty == false) ? (chapterTitle ?? "") : (href as NSString).lastPathComponent
             return "\(base)\(pct)"
         }
     }

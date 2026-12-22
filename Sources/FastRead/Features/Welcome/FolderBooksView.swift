@@ -20,20 +20,22 @@ struct FolderBooksView: View {
     @State private var search = ""
     @State private var sortOrder: SortOrder = .name
     @State private var covers: [URL: NSImage] = [:]
-    @State private var progressByPath: [String: (fraction: Double, summary: String?)] = [:]
+    @State private var progressByPath: [String: Double] = [:]
+    @State private var progressRefreshID = 0
+    @State private var visibleBooks: [FolderBook] = []
 
-    private var visibleBooks: [FolderBook] {
+    private func recomputeVisibleBooks() {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         let filtered = query.isEmpty ? books : books.filter { $0.relativePath.localizedStandardContains(query) }
         switch sortOrder {
         case .name:
-            return filtered.sorted { NaturalSort.compare($0.relativePath, $1.relativePath) == .orderedAscending }
+            visibleBooks = filtered.sorted { NaturalSort.compare($0.relativePath, $1.relativePath) == .orderedAscending }
         case .modified:
-            return filtered.sorted { $0.modificationDate > $1.modificationDate }
+            visibleBooks = filtered.sorted { $0.modificationDate > $1.modificationDate }
         case .size:
-            return filtered.sorted { $0.fileSize > $1.fileSize }
+            visibleBooks = filtered.sorted { $0.fileSize > $1.fileSize }
         case .format:
-            return filtered.sorted {
+            visibleBooks = filtered.sorted {
                 if $0.formatLabel != $1.formatLabel { return $0.formatLabel < $1.formatLabel }
                 return NaturalSort.compare($0.relativePath, $1.relativePath) == .orderedAscending
             }
@@ -50,7 +52,7 @@ struct FolderBooksView: View {
                     bookRow(book)
                         .tag(book.id)
                         .task(id: book.url) {
-                            await loadMetadataAndCover(for: book)
+                            await loadCover(for: book)
                         }
                 }
                 .listStyle(.inset)
@@ -100,6 +102,18 @@ struct FolderBooksView: View {
         .navigationTitle(folder.lastPathComponent)
         .navigationSubtitle("Choose a book")
         .frame(minWidth: 460, minHeight: 320)
+        .onAppear { recomputeVisibleBooks() }
+        .onReceive(NotificationCenter.default.publisher(for: ReadingStateStore.didChangeNotification)) { _ in
+            progressRefreshID &+= 1
+        }
+        .task(id: progressRefreshID) {
+            let progress = await ReadingStateStore.shared.savedProgress()
+            guard !Task.isCancelled else { return }
+            progressByPath = progress
+        }
+        .onChange(of: search) { _, _ in recomputeVisibleBooks() }
+        .onChange(of: sortOrder) { _, _ in recomputeVisibleBooks() }
+        .onChange(of: books) { _, _ in recomputeVisibleBooks() }
     }
 
     private func bookRow(_ book: FolderBook) -> some View {
@@ -109,7 +123,7 @@ struct FolderBooksView: View {
         case "PDF": "doc.richtext"
         default: "doc.zipper"
         }
-        let progress = progressByPath[book.url.standardizedFileURL.resolvingSymlinksInPath().path]
+        let progress = progressByPath[book.url.path]
 
         return HStack(spacing: 12) {
             if let nsImg = covers[book.url] {
@@ -135,8 +149,8 @@ struct FolderBooksView: View {
                     if book.fileSize > 0 {
                         Text(ByteCountFormatter.string(fromByteCount: Int64(book.fileSize), countStyle: .file))
                     }
-                    if let progress {
-                        Text("\(Int((progress.fraction * 100).rounded()))% read")
+                    if let progress, progress.isFinite {
+                        Text("\(Int((min(1, max(0, progress)) * 100).rounded()))% read")
                             .foregroundStyle(Color.accentColor)
                     }
                 }
@@ -155,13 +169,7 @@ struct FolderBooksView: View {
         .help(book.relativePath)
     }
 
-    private func loadMetadataAndCover(for book: FolderBook) async {
-        let canonical = book.url.standardizedFileURL.resolvingSymlinksInPath().path
-        if progressByPath[canonical] == nil,
-           let saved = await ReadingStateStore.shared.state(forCanonicalPath: canonical),
-           let frac = saved.progressFraction {
-            progressByPath[canonical] = (frac, saved.positionSummary)
-        }
+    private func loadCover(for book: FolderBook) async {
         if covers[book.url] == nil,
            let data = await CoverThumbnailService.shared.coverImageData(for: book.url, maxPixelSize: 120),
            let nsImg = NSImage(data: data) {

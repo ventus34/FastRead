@@ -151,6 +151,10 @@ struct ScrollViewPanHelper: NSViewRepresentable {
         nsView.onDoubleClick = onDoubleClick
     }
 
+    static func dismantleNSView(_ nsView: PanMonitorView, coordinator: ()) {
+        nsView.removeMonitor()
+    }
+
     final class PanMonitorView: NSView {
         var isPagedMode = true
         var clickEdgesToTurnPages = false
@@ -180,7 +184,7 @@ struct ScrollViewPanHelper: NSViewRepresentable {
             }
         }
 
-        private func removeMonitor() {
+        fileprivate func removeMonitor() {
             if isDragging {
                 isDragging = false
                 NSCursor.pop()
@@ -200,6 +204,21 @@ struct ScrollViewPanHelper: NSViewRepresentable {
         }
 
         private func handle(event: NSEvent) -> NSEvent? {
+            // Always clean up an active drag on mouseUp even if focus moved or a sheet opened.
+            if event.type == .leftMouseUp && isDragging {
+                isDragging = false
+                NSCursor.pop()
+                let wasPan = didPanDistance
+                didPanDistance = false
+                if wasPan,
+                   let hostWindow = window,
+                   event.window === hostWindow,
+                   NSApp.keyWindow === hostWindow,
+                   hostWindow.attachedSheet == nil {
+                    return nil
+                }
+            }
+
             guard let hostWindow = window,
                   event.window === hostWindow,
                   NSApp.keyWindow === hostWindow,
@@ -251,14 +270,6 @@ struct ScrollViewPanHelper: NSViewRepresentable {
                 return nil
 
             case .leftMouseUp:
-                if isDragging {
-                    isDragging = false
-                    NSCursor.pop()
-                    if didPanDistance {
-                        didPanDistance = false
-                        return nil
-                    }
-                }
                 if insideCanvas && clickEdgesToTurnPages && isPagedMode && event.clickCount == 1 {
                     let svLoc = scrollView.convert(event.locationInWindow, from: nil)
                     let width = scrollView.bounds.width
@@ -276,14 +287,19 @@ struct ScrollViewPanHelper: NSViewRepresentable {
                 return event
 
             case .scrollWheel:
-                guard insideCanvas, isPagedMode, event.hasPreciseScrollingDeltas else { return event }
-                if event.phase == .began {
+                guard insideCanvas, isPagedMode, event.hasPreciseScrollingDeltas, event.momentumPhase.isEmpty else {
+                    return event
+                }
+                if event.phase == .began || event.phase == .ended || event.phase == .cancelled {
                     swipeAccumulatedX = 0
                 }
                 let dx = event.scrollingDeltaX
                 let dy = event.scrollingDeltaY
                 guard abs(dx) > abs(dy) * 1.4 else { return event }
                 if !canPanHorizontally(scrollView: scrollView, deltaX: dx) {
+                    if (swipeAccumulatedX > 0 && dx < 0) || (swipeAccumulatedX < 0 && dx > 0) {
+                        swipeAccumulatedX = 0
+                    }
                     swipeAccumulatedX += dx
                     let now = Date()
                     if abs(swipeAccumulatedX) > 38 && now.timeIntervalSince(lastSwipeTurnAt) > 0.35 {

@@ -28,9 +28,17 @@ public enum LibArchiveReader {
         var scanned: [LibArchiveEntryInfo] = []
         var seenPaths = Set<String>()
         var rawIndex = 0
+        var totalDeclaredBytes: UInt64 = 0
         var comicInfoData: Data?
+        let startedAt = Date()
 
         while true {
+            if Date().timeIntervalSince(startedAt) > limits.maxScanDurationSeconds {
+                throw DocumentError.resourceLimitExceeded(
+                    "Archive scan exceeded time limit (\(Int(limits.maxScanDurationSeconds))s)"
+                )
+            }
+
             var entryPtr: OpaquePointer?
             let rc = archive_read_next_header(archive, &entryPtr)
             if rc == FR_ARCHIVE_EOF {
@@ -44,13 +52,14 @@ public enum LibArchiveReader {
                 throw DocumentError.corruptedArchive("Unable to read archive header: \(err)")
             }
             guard let entry = entryPtr else { break }
+            // Count every header (including directories and duplicate paths) against maxEntryCount.
+            guard rawIndex < limits.maxEntryCount else {
+                throw DocumentError.resourceLimitExceeded("Archive exceeds max entry limit (\(limits.maxEntryCount))")
+            }
+
 
             if archive_read_has_encrypted_entries(archive) > 0 || archive_entry_is_encrypted(entry) > 0 {
                 throw DocumentError.drmProtected("Archive contains encrypted entries")
-            }
-
-            guard scanned.count < limits.maxEntryCount else {
-                throw DocumentError.resourceLimitExceeded("Archive exceeds max entry limit (\(limits.maxEntryCount))")
             }
 
             let rawPath = entryPath(entry)
@@ -75,6 +84,13 @@ public enum LibArchiveReader {
                 }
 
                 if seenPaths.insert(validatedPath).inserted {
+                    let (nextTotal, overflow) = totalDeclaredBytes.addingReportingOverflow(byteSize)
+                    if overflow || nextTotal > limits.maxTotalUncompressedSize {
+                        throw DocumentError.resourceLimitExceeded(
+                            "Archive total uncompressed size exceeds limit (\(limits.maxTotalUncompressedSize) bytes)"
+                        )
+                    }
+                    totalDeclaredBytes = nextTotal
                     scanned.append(
                         LibArchiveEntryInfo(
                             path: validatedPath,
@@ -85,7 +101,16 @@ public enum LibArchiveReader {
                     )
 
                     if comicInfoData == nil, isComicInfoPath(validatedPath), byteSize <= 2 * 1024 * 1024 {
-                        comicInfoData = try? readCurrentEntryData(archive: archive, maxBytes: 2 * 1024 * 1024, entryPath: validatedPath)
+                        do {
+                            comicInfoData = try readCurrentEntryData(archive: archive, maxBytes: 2 * 1024 * 1024, entryPath: validatedPath)
+                        } catch let error as DocumentError {
+                            switch error {
+                            case .drmProtected, .resourceLimitExceeded:
+                                throw error
+                            default:
+                                break
+                            }
+                        }
                         rawIndex += 1
                         continue
                     }
@@ -110,7 +135,7 @@ public enum LibArchiveReader {
         guard let a = archive_read_new() else {
             throw DocumentError.corruptedArchive("Failed to allocate libarchive reader")
         }
-        archive_read_support_filter_all(a)
+        // Only register RAR/RAR5/7-Zip formats (their internal codecs are decoded directly without wrapping filters).
         archive_read_support_format_rar(a)
         archive_read_support_format_rar5(a)
         archive_read_support_format_7zip(a)

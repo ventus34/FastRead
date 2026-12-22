@@ -64,6 +64,8 @@ struct ExportSheetView: View {
     @State private var exportProgress: Double = 0
     @State private var previewTask: Task<Void, Never>?
     @State private var exportTask: Task<Void, Never>?
+    @State private var autoTrimTask: Task<Void, Never>?
+    @State private var clipboardTask: Task<Void, Never>?
 
     private var isExporting: Bool { exportTask != nil }
 
@@ -156,7 +158,7 @@ struct ExportSheetView: View {
                 Spacer()
                 Picker("Operation", selection: $operation) {
                     ForEach(availableOperations) { op in
-                        Text(op.displayName).tag(op)
+                        Text(op == .renderedPage && session.metadata.format.isEPUB && !session.canExportOriginal(forPage: leftPageIndex) ? "Visible Area" : op.displayName).tag(op)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -191,6 +193,8 @@ struct ExportSheetView: View {
                                             leftSourceSize: leftSourceSize,
                                             rightSourceSize: rightSourceSize,
                                             gutterPixels: gutterPixels,
+                                            scalingMode: scalingMode,
+                                            alignment: alignment,
                                             leftCrop: $leftCrop,
                                             rightCrop: $rightCrop
                                         )
@@ -236,7 +240,7 @@ struct ExportSheetView: View {
                             formatAndResolutionSection
                         }
 
-                        if operation != .spread && session.totalPages > 1 {
+                        if operation != .spread && session.totalPages > 1 && session.supportsRangeExport {
                             rangeExportSection
                         }
 
@@ -267,7 +271,7 @@ struct ExportSheetView: View {
             Divider()
 
             HStack {
-                if operation != .spread && session.totalPages > 1 {
+                if operation != .spread && session.totalPages > 1 && session.supportsRangeExport {
                     Button("Export Range (\(batchTarget.rawValue))…") {
                         runRangeExport()
                     }
@@ -279,13 +283,13 @@ struct ExportSheetView: View {
                 Button("Copy to Clipboard") {
                     copyResultToClipboard()
                 }
-                .disabled(isExporting)
+                .disabled(isExporting || !session.canRenderExport(forPage: leftPageIndex))
 
                 Button("Save As…") {
                     runSingleFileExport()
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(isExporting)
+                .disabled(isExporting || (operation != .original && !session.canRenderExport(forPage: leftPageIndex)))
             }
             .padding()
         }
@@ -313,6 +317,8 @@ struct ExportSheetView: View {
         .onDisappear {
             previewTask?.cancel()
             exportTask?.cancel()
+            autoTrimTask?.cancel()
+            clipboardTask?.cancel()
         }
     }
 
@@ -334,6 +340,9 @@ struct ExportSheetView: View {
                     .help("Swap Left and Right Pages")
                     PageNumberStepperField(label: "R", pageIndex: $rightPageIndex, totalPages: session.totalPages)
                 }
+            } else if session.metadata.format == .epubReflowable {
+                Text("Section \(session.activePageIndex + 1) · visible reading area")
+                    .font(.callout)
             } else {
                 PageNumberStepperField(label: "Page", pageIndex: $leftPageIndex, totalPages: session.totalPages)
             }
@@ -507,16 +516,19 @@ struct ExportSheetView: View {
     }
 
     private func autoTrimSpreadMargins() {
+        autoTrimTask?.cancel()
         let lIdx = leftPageIndex
         let rIdx = rightPageIndex
         let dpi = min(144.0, pdfDPI)
         let lSize = leftSourceSize
         let rSize = rightSourceSize
-        Task {
+        autoTrimTask = Task {
             do {
                 let leftCG = try await session.renderExportImage(forPage: lIdx, pdfDPI: dpi, backgroundColor: .white)
+                try Task.checkCancellation()
                 let rightCG = try await session.renderExportImage(forPage: rIdx, pdfDPI: dpi, backgroundColor: .white)
-                let (lInsets, rInsets) = await Task.detached(priority: .userInitiated) {
+                try Task.checkCancellation()
+                let (lInsets, rInsets) = try await ExportService.runCancellable {
                     let lNorm = ImageDecoder.detectWhiteMarginCropRect(for: leftCG)
                     let rNorm = ImageDecoder.detectWhiteMarginCropRect(for: rightCG)
                     let lFullW = lSize.width > 0 ? Int(lSize.width) : leftCG.width
@@ -527,9 +539,12 @@ struct ExportSheetView: View {
                         Self.insetsFromNormalized(lNorm, width: lFullW, height: lFullH),
                         Self.insetsFromNormalized(rNorm, width: rFullW, height: rFullH)
                     )
-                }.value
+                }
+                guard !Task.isCancelled, leftPageIndex == lIdx, rightPageIndex == rIdx else { return }
                 leftCrop = lInsets
                 rightCrop = rInsets
+            } catch is CancellationError {
+                return
             } catch {
                 statusMessage = error.localizedDescription
             }
@@ -545,22 +560,8 @@ struct ExportSheetView: View {
     }
 
     private func configurePanelInitialDirectory(_ panel: NSSavePanel) {
-        let prefs = AppPreferences.shared.data
-        if let bookmark = prefs.lastExportDirectoryBookmark {
-            var isStale = false
-            if let restored = try? URL(
-                resolvingBookmarkData: bookmark,
-                options: [],
-                relativeTo: nil,
-                bookmarkDataIsStale: &isStale
-            ), FileManager.default.fileExists(atPath: restored.path) {
-                panel.directoryURL = restored
-                return
-            }
-        }
-        if let path = prefs.lastExportDirectoryPath,
-           FileManager.default.fileExists(atPath: path) {
-            panel.directoryURL = URL(fileURLWithPath: path, isDirectory: true)
+        if let dir = CanvasSupport.resolveExportDirectoryURL() {
+            panel.directoryURL = dir
         }
     }
 
@@ -605,14 +606,21 @@ struct ExportSheetView: View {
             do {
                 switch op {
                 case .original:
-                    if let payload = try await session.originalExportPayload(forPage: leftIdx),
-                       !Task.isCancelled,
-                       let cg = try? ImageDecoder.decodeThumbnail(data: payload.data, maxPixelSize: 900) {
-                        let dims = (try? ImageDecoder.readImageSize(data: payload.data)) ?? PixelDimensions(width: cg.width, height: cg.height)
-                        guard !Task.isCancelled else { return }
-                        previewImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-                        outputSizeText = "\(dims.width) × \(dims.height) px (\(payload.fileExtension.uppercased()))"
+                    let payload = try await session.originalExportPayload(forPage: leftIdx)
+                    guard !Task.isCancelled else { return }
+                    guard let payload else {
+                        statusMessage = "Original asset is not available for this page."
+                        return
                     }
+                    guard let cg = try? ImageDecoder.decodeThumbnail(data: payload.data, maxPixelSize: 900) else {
+                        statusMessage = "Unable to preview original image (\(payload.fileExtension.uppercased()))."
+                        outputSizeText = "\(payload.data.count) bytes (\(payload.fileExtension.uppercased()))"
+                        return
+                    }
+                    let dims = (try? ImageDecoder.readImageSize(data: payload.data)) ?? PixelDimensions(width: cg.width, height: cg.height)
+                    guard !Task.isCancelled else { return }
+                    previewImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                    outputSizeText = "\(dims.width) × \(dims.height) px (\(payload.fileExtension.uppercased()))"
                 case .renderedPage:
                     let cg = try await session.renderExportImage(
                         forPage: leftIdx,
@@ -655,9 +663,9 @@ struct ExportSheetView: View {
                         leftCrop: scaleInsets(spreadOpts.leftCrop, by: 1.0 / scaleBack),
                         rightCrop: scaleInsets(spreadOpts.rightCrop, by: 1.0 / scaleBack)
                     )
-                    let comp = try await Task.detached(priority: .userInitiated) {
+                    let comp = try await ExportService.runCancellable {
                         try SpreadCompositor.composite(left: leftCG, right: rightCG, options: previewOpts)
-                    }.value
+                    }
                     guard !Task.isCancelled else { return }
                     let fullLayout = SpreadCompositor.computeLayout(
                         leftSize: CGSize(
@@ -700,57 +708,52 @@ struct ExportSheetView: View {
         let title = session.metadata.title
         let sourceURL = session.sourceURL
 
-        Task {
-            do {
-                let originalData: Data?
-                switch settings.operation {
-                case .original:
-                    guard let payload = try await session.originalExportPayload(forPage: settings.leftPageIndex) else {
-                        throw DocumentError.exportFailed("Original asset export is not available for this page.")
-                    }
-                    originalData = payload.data
-                    panel.nameFieldStringValue = ExportNaming.singlePageFilename(
-                        bookTitle: title, oneBasedPage: settings.leftPageIndex + 1, fileExtension: payload.fileExtension
-                    )
-                case .renderedPage:
-                    originalData = nil
-                    if let type = settings.outputFormat.utType { panel.allowedContentTypes = [type] }
-                    panel.nameFieldStringValue = ExportNaming.singlePageFilename(
-                        bookTitle: title, oneBasedPage: settings.leftPageIndex + 1,
-                        fileExtension: settings.outputFormat.fileExtension
-                    )
-                case .spread:
-                    originalData = nil
-                    if let type = settings.outputFormat.utType { panel.allowedContentTypes = [type] }
-                    panel.nameFieldStringValue = ExportNaming.spreadFilename(
-                        bookTitle: title,
-                        logicalFirstOneBased: min(settings.leftPageIndex, settings.rightPageIndex) + 1,
-                        logicalSecondOneBased: max(settings.leftPageIndex, settings.rightPageIndex) + 1,
-                        fileExtension: settings.outputFormat.fileExtension
-                    )
-                }
+        switch settings.operation {
+        case .original:
+            let ext = session.originalFileExtension(forPage: settings.leftPageIndex) ?? "png"
+            panel.nameFieldStringValue = ExportNaming.singlePageFilename(
+                bookTitle: title, oneBasedPage: settings.leftPageIndex + 1, fileExtension: ext
+            )
+        case .renderedPage:
+            if let type = settings.outputFormat.utType { panel.allowedContentTypes = [type] }
+            panel.nameFieldStringValue = ExportNaming.singlePageFilename(
+                bookTitle: title, oneBasedPage: settings.leftPageIndex + 1,
+                fileExtension: settings.outputFormat.fileExtension
+            )
+        case .spread:
+            if let type = settings.outputFormat.utType { panel.allowedContentTypes = [type] }
+            panel.nameFieldStringValue = ExportNaming.spreadFilename(
+                bookTitle: title,
+                logicalFirstOneBased: min(settings.leftPageIndex, settings.rightPageIndex) + 1,
+                logicalSecondOneBased: max(settings.leftPageIndex, settings.rightPageIndex) + 1,
+                fileExtension: settings.outputFormat.fileExtension
+            )
+        }
 
-                guard !isExporting, panel.runModal() == .OK, let destination = panel.url else { return }
-                startExport(message: "Exporting…", cancellationMessage: "Export cancelled.") {
-                    if let originalData {
-                        try await Task.detached(priority: .userInitiated) {
-                            try ExportService.exportOriginalBytes(originalData, to: destination, sourceDocumentURL: sourceURL)
-                        }.value
-                    } else {
-                        let image = try await renderExport(settings)
-                        try await Task.detached(priority: .userInitiated) {
-                            try ExportService.exportRenderedImage(
-                                image, format: settings.outputFormat, jpegQuality: settings.jpegQuality,
-                                to: destination, sourceDocumentURL: sourceURL
-                            )
-                        }.value
-                    }
-                    persistExportPreferences(settings, directoryURL: destination.deletingLastPathComponent())
-                    return "Saved to \(destination.lastPathComponent)."
+        // Present NSSavePanel before reading large payloads from disk/archive.
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        let activeSession = session
+        startExport(message: "Exporting…", cancellationMessage: "Export cancelled.") {
+            if settings.operation == .original {
+                guard let payload = try await activeSession.originalExportPayload(forPage: settings.leftPageIndex) else {
+                    throw DocumentError.exportFailed("Original asset export is not available for this page.")
                 }
-            } catch {
-                statusMessage = error.localizedDescription
+                try Task.checkCancellation()
+                try await ExportService.runCancellable {
+                    try ExportService.exportOriginalBytes(payload.data, to: destination, sourceDocumentURL: sourceURL)
+                }
+            } else {
+                let image = try await renderExport(settings)
+                try Task.checkCancellation()
+                try await ExportService.runCancellable {
+                    try ExportService.exportRenderedImage(
+                        image, format: settings.outputFormat, jpegQuality: settings.jpegQuality,
+                        to: destination, sourceDocumentURL: sourceURL
+                    )
+                }
             }
+            persistExportPreferences(settings, directoryURL: destination.deletingLastPathComponent())
+            return "Saved to \(destination.lastPathComponent)."
         }
     }
 
@@ -759,6 +762,7 @@ struct ExportSheetView: View {
         let indices: [Int]
         do {
             indices = try PageRangeParser.parse(rangeText, totalPages: session.totalPages)
+            try session.validateRangeExport(indices)
         } catch {
             statusMessage = error.localizedDescription
             return
@@ -914,20 +918,22 @@ struct ExportSheetView: View {
             forPage: settings.rightPageIndex, pdfDPI: settings.pdfDPI, backgroundColor: settings.backgroundColor
         )
         try Task.checkCancellation()
-        return try await Task.detached(priority: .userInitiated) {
+        return try await ExportService.runCancellable {
             try SpreadCompositor.composite(left: left, right: right, options: settings.spreadOptions)
-        }.value
+        }
     }
 
     private func copyResultToClipboard() {
+        clipboardTask?.cancel()
         let settings = exportSettings
-        Task {
+        clipboardTask = Task {
             do {
                 let image = try await renderExport(settings)
-                let nsImg = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.writeObjects([nsImg])
+                try Task.checkCancellation()
+                CanvasSupport.copyCGImageToClipboard(image)
                 statusMessage = "Copied image to clipboard."
+            } catch is CancellationError {
+                return
             } catch {
                 statusMessage = error.localizedDescription
             }
@@ -979,31 +985,58 @@ private struct SpreadInteractiveCropOverlay: View {
     let leftSourceSize: CGSize
     let rightSourceSize: CGSize
     let gutterPixels: Int
+    let scalingMode: SpreadScalingMode
+    let alignment: SpreadVerticalAlignment
     @Binding var leftCrop: EdgeInsetsPx
     @Binding var rightCrop: EdgeInsetsPx
 
-    @State private var activeDragStart: (key: String, value: Int)?
+    @State private var activeDragStart: (key: String, value: Int, pxPerPt: CGFloat)?
 
     var body: some View {
         GeometryReader { geo in
             let fitRect = fittedRect(imageSize: previewImageSize, in: geo.size)
-            let totalWidth = max(1, fitRect.width)
-            let midX = fitRect.minX + totalWidth / 2.0
+            let leftCroppedSize = CGSize(
+                width: max(1, leftSourceSize.width - CGFloat(leftCrop.left + leftCrop.right)),
+                height: max(1, leftSourceSize.height - CGFloat(leftCrop.top + leftCrop.bottom))
+            )
+            let rightCroppedSize = CGSize(
+                width: max(1, rightSourceSize.width - CGFloat(rightCrop.left + rightCrop.right)),
+                height: max(1, rightSourceSize.height - CGFloat(rightCrop.top + rightCrop.bottom))
+            )
+            let opts = SpreadCompositionOptions(gutterPixels: gutterPixels, scalingMode: scalingMode, alignment: alignment)
+            let layout = SpreadCompositor.computeLayout(leftSize: leftCroppedSize, rightSize: rightCroppedSize, options: opts)
+            let scaleX = fitRect.width / max(1, CGFloat(layout.canvasWidth))
+            let scaleY = fitRect.height / max(1, CGFloat(layout.canvasHeight))
+            // CoreGraphics origins are bottom-left; SwiftUI positions are top-left.
+            let leftRect = CGRect(
+                x: fitRect.minX + layout.leftOrigin.x * scaleX,
+                y: fitRect.minY + (CGFloat(layout.canvasHeight) - layout.leftOrigin.y - layout.leftDrawSize.height) * scaleY,
+                width: max(1, layout.leftDrawSize.width * scaleX),
+                height: max(1, layout.leftDrawSize.height * scaleY)
+            )
+            let rightRect = CGRect(
+                x: fitRect.minX + layout.rightOrigin.x * scaleX,
+                y: fitRect.minY + (CGFloat(layout.canvasHeight) - layout.rightOrigin.y - layout.rightDrawSize.height) * scaleY,
+                width: max(1, layout.rightDrawSize.width * scaleX),
+                height: max(1, layout.rightDrawSize.height * scaleY)
+            )
 
             ZStack {
                 // Left page interactive handles
                 pageCropHandles(
                     sideKey: "L",
-                    rect: CGRect(x: fitRect.minX, y: fitRect.minY, width: totalWidth / 2.0, height: fitRect.height),
+                    rect: leftRect,
                     sourceSize: leftSourceSize,
+                    croppedSize: leftCroppedSize,
                     crop: $leftCrop
                 )
 
                 // Right page interactive handles
                 pageCropHandles(
                     sideKey: "R",
-                    rect: CGRect(x: midX, y: fitRect.minY, width: totalWidth / 2.0, height: fitRect.height),
+                    rect: rightRect,
                     sourceSize: rightSourceSize,
+                    croppedSize: rightCroppedSize,
                     crop: $rightCrop
                 )
             }
@@ -1014,12 +1047,13 @@ private struct SpreadInteractiveCropOverlay: View {
         sideKey: String,
         rect: CGRect,
         sourceSize: CGSize,
+        croppedSize: CGSize,
         crop: Binding<EdgeInsetsPx>
     ) -> some View {
         let maxCropX = max(0, Int(sourceSize.width * 0.45))
         let maxCropY = max(0, Int(sourceSize.height * 0.45))
-        let pxPerPtX = sourceSize.width / max(1, rect.width)
-        let pxPerPtY = sourceSize.height / max(1, rect.height)
+        let currentPxPerPtX = croppedSize.width / max(1, rect.width)
+        let currentPxPerPtY = croppedSize.height / max(1, rect.height)
 
         return ZStack {
             Rectangle()
@@ -1035,9 +1069,9 @@ private struct SpreadInteractiveCropOverlay: View {
                     DragGesture()
                         .onChanged { value in
                             let key = "\(sideKey)-left"
-                            let start = startValue(for: key, current: crop.wrappedValue.left)
-                            let deltaPx = Int((value.translation.width * pxPerPtX).rounded())
-                            crop.wrappedValue.left = max(0, min(maxCropX, start + deltaPx))
+                            let drag = startDrag(for: key, current: crop.wrappedValue.left, pxPerPt: currentPxPerPtX)
+                            let deltaPx = Int((value.translation.width * drag.pxPerPt).rounded())
+                            crop.wrappedValue.left = max(0, min(maxCropX, drag.value + deltaPx))
                         }
                         .onEnded { _ in activeDragStart = nil }
                 )
@@ -1049,9 +1083,9 @@ private struct SpreadInteractiveCropOverlay: View {
                     DragGesture()
                         .onChanged { value in
                             let key = "\(sideKey)-right"
-                            let start = startValue(for: key, current: crop.wrappedValue.right)
-                            let deltaPx = Int((-value.translation.width * pxPerPtX).rounded())
-                            crop.wrappedValue.right = max(0, min(maxCropX, start + deltaPx))
+                            let drag = startDrag(for: key, current: crop.wrappedValue.right, pxPerPt: currentPxPerPtX)
+                            let deltaPx = Int((-value.translation.width * drag.pxPerPt).rounded())
+                            crop.wrappedValue.right = max(0, min(maxCropX, drag.value + deltaPx))
                         }
                         .onEnded { _ in activeDragStart = nil }
                 )
@@ -1063,9 +1097,9 @@ private struct SpreadInteractiveCropOverlay: View {
                     DragGesture()
                         .onChanged { value in
                             let key = "\(sideKey)-top"
-                            let start = startValue(for: key, current: crop.wrappedValue.top)
-                            let deltaPx = Int((value.translation.height * pxPerPtY).rounded())
-                            crop.wrappedValue.top = max(0, min(maxCropY, start + deltaPx))
+                            let drag = startDrag(for: key, current: crop.wrappedValue.top, pxPerPt: currentPxPerPtY)
+                            let deltaPx = Int((value.translation.height * drag.pxPerPt).rounded())
+                            crop.wrappedValue.top = max(0, min(maxCropY, drag.value + deltaPx))
                         }
                         .onEnded { _ in activeDragStart = nil }
                 )
@@ -1077,21 +1111,21 @@ private struct SpreadInteractiveCropOverlay: View {
                     DragGesture()
                         .onChanged { value in
                             let key = "\(sideKey)-bottom"
-                            let start = startValue(for: key, current: crop.wrappedValue.bottom)
-                            let deltaPx = Int((-value.translation.height * pxPerPtY).rounded())
-                            crop.wrappedValue.bottom = max(0, min(maxCropY, start + deltaPx))
+                            let drag = startDrag(for: key, current: crop.wrappedValue.bottom, pxPerPt: currentPxPerPtY)
+                            let deltaPx = Int((-value.translation.height * drag.pxPerPt).rounded())
+                            crop.wrappedValue.bottom = max(0, min(maxCropY, drag.value + deltaPx))
                         }
                         .onEnded { _ in activeDragStart = nil }
                 )
         }
     }
 
-    private func startValue(for key: String, current: Int) -> Int {
+    private func startDrag(for key: String, current: Int, pxPerPt: CGFloat) -> (value: Int, pxPerPt: CGFloat) {
         if let active = activeDragStart, active.key == key {
-            return active.value
+            return (active.value, active.pxPerPt)
         }
-        activeDragStart = (key, current)
-        return current
+        activeDragStart = (key, current, pxPerPt)
+        return (current, pxPerPt)
     }
 
     private func dragPill(vertical: Bool) -> some View {

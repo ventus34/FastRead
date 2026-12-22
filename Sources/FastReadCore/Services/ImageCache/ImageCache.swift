@@ -55,7 +55,6 @@ public final class ImageCache: @unchecked Sendable {
 
 public actor PrefetchCoordinator {
     private var activeTask: Task<Void, Never>?
-    private var generation: UInt64 = 0
 
     public init() {}
 
@@ -68,7 +67,6 @@ public actor PrefetchCoordinator {
         loader: @escaping @Sendable (Int) async -> Void
     ) {
         activeTask?.cancel()
-        generation &+= 1
         guard pageCount > 0 else { return }
 
         var targets: [Int] = []

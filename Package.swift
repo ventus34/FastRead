@@ -39,6 +39,11 @@ let package = Package(
             name: "FastReadCoreTests",
             dependencies: ["FastReadCore", "CLibArchive"],
             path: "Tests/FastReadCoreTests"
+        ),
+        .testTarget(
+            name: "FastReadUITests",
+            dependencies: ["FastRead", "FastReadCore"],
+            path: "Tests/FastReadUITests"
         )
     ]
 )

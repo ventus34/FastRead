@@ -73,7 +73,7 @@ struct FastReadCommands: Commands {
             Button("Show Welcome Window") {
                 openWelcomeWindow()
             }
-            .keyboardShortcut("w", modifiers: [.command, .shift])
+            .keyboardShortcut("w", modifiers: [.command, .option])
         }
 
         CommandGroup(after: .saveItem) {
@@ -209,7 +209,7 @@ struct FastReadCommands: Commands {
                 activeActions?.addHighlight(false)
             }
             .keyboardShortcut("h", modifiers: [.command, .shift])
-            .disabled(!isReadingBook)
+            .disabled(!isReadingBook || activeActions?.capabilities.supportsTypography != true)
 
             Button("Add Note…") {
                 activeActions?.addHighlight(true)

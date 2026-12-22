@@ -15,11 +15,13 @@ public enum SpreadCompositor {
         if insets == .zero {
             return image
         }
-        let newW = image.width - insets.left - insets.right
-        let newH = image.height - insets.top - insets.bottom
-        guard newW > 0, newH > 0 else {
+        guard insets.left >= 0, insets.right >= 0, insets.top >= 0, insets.bottom >= 0,
+              insets.left < image.width, insets.right < image.width - insets.left,
+              insets.top < image.height, insets.bottom < image.height - insets.top else {
             throw DocumentError.exportFailed("Crop insets exceed image dimensions (\(image.width)x\(image.height))")
         }
+        let newW = image.width - insets.left - insets.right
+        let newH = image.height - insets.top - insets.bottom
         // CGImage.cropping uses top-left origin in pixel coordinates
         let rect = CGRect(x: insets.left, y: insets.top, width: newW, height: newH)
         guard let cropped = image.cropping(to: rect) else {
@@ -67,20 +69,27 @@ public enum SpreadCompositor {
             }
         }
 
-        let canvasW = Int(lw) + options.gutterPixels + Int(rw)
-        let canvasH = max(Int(lh), Int(rh))
+        let maxIntCG = CGFloat(Int.max / 4)
+        let safeLW = lw.isFinite ? min(maxIntCG, max(1.0, lw)) : 1.0
+        let safeLH = lh.isFinite ? min(maxIntCG, max(1.0, lh)) : 1.0
+        let safeRW = rw.isFinite ? min(maxIntCG, max(1.0, rw)) : 1.0
+        let safeRH = rh.isFinite ? min(maxIntCG, max(1.0, rh)) : 1.0
+        let safeGutter = max(0, min(Int.max / 4, options.gutterPixels))
+
+        let canvasW = Int(safeLW) + safeGutter + Int(safeRW)
+        let canvasH = max(Int(safeLH), Int(safeRH))
 
         // CoreGraphics coordinate system has origin at bottom-left
-        let leftY = verticalOriginY(itemHeight: lh, canvasHeight: CGFloat(canvasH), alignment: options.alignment)
-        let rightY = verticalOriginY(itemHeight: rh, canvasHeight: CGFloat(canvasH), alignment: options.alignment)
+        let leftY = verticalOriginY(itemHeight: safeLH, canvasHeight: CGFloat(canvasH), alignment: options.alignment)
+        let rightY = verticalOriginY(itemHeight: safeRH, canvasHeight: CGFloat(canvasH), alignment: options.alignment)
 
         return ComputedLayout(
-            leftDrawSize: CGSize(width: lw, height: lh),
-            rightDrawSize: CGSize(width: rw, height: rh),
+            leftDrawSize: CGSize(width: safeLW, height: safeLH),
+            rightDrawSize: CGSize(width: safeRW, height: safeRH),
             canvasWidth: canvasW,
             canvasHeight: canvasH,
             leftOrigin: CGPoint(x: 0, y: leftY),
-            rightOrigin: CGPoint(x: lw + CGFloat(options.gutterPixels), y: rightY)
+            rightOrigin: CGPoint(x: safeLW + CGFloat(safeGutter), y: rightY)
         )
     }
 

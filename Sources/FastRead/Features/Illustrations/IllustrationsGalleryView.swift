@@ -17,6 +17,10 @@ struct IllustrationsGalleryView: View {
     @State private var selectedIDs: Set<String> = []
     @State private var isExporting = false
     @State private var exportStatus: String?
+    @State private var isCancellingExport = false
+    @State private var exportedCount = 0
+    @State private var galleryDisappeared = false
+    @State private var exportTask: Task<Void, Never>?
 
     private struct Preview {
         let id: String
@@ -48,6 +52,8 @@ struct IllustrationsGalleryView: View {
                     } else if let item = browser.current {
                         previewPane(item)
                     }
+                } else if let error = browser.loadError {
+                    ContentUnavailableView("Unable to Find Illustrations", systemImage: "exclamationmark.triangle", description: Text(error))
                 } else {
                     ProgressView("Finding illustrations…")
                 }
@@ -62,6 +68,27 @@ struct IllustrationsGalleryView: View {
                     previewFooter(item, count: items.count)
                 }
             }
+
+            if let message = exportStatus {
+                Divider()
+                HStack(spacing: 12) {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if isExporting {
+                        Button(isCancellingExport ? "Cancelling…" : "Cancel Export") {
+                            isCancellingExport = true
+                            exportStatus = "Cancelling export…"
+                            exportTask?.cancel()
+                        }
+                        .disabled(isCancellingExport)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.bar)
+            }
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .task { await browser.load(from: source) }
@@ -75,6 +102,11 @@ struct IllustrationsGalleryView: View {
         }
         .onChange(of: browser.showsGrid) { _, showsGrid in
             if !showsGrid { finishSelecting() }
+        }
+        .onAppear { galleryDisappeared = false }
+        .onDisappear {
+            galleryDisappeared = true
+            exportTask?.cancel()
         }
     }
 
@@ -276,9 +308,7 @@ struct IllustrationsGalleryView: View {
     private func gridFooter(_ items: [IllustrationItem]) -> some View {
         HStack(spacing: 12) {
             Group {
-                if let exportStatus {
-                    Text(exportStatus)
-                } else if isSelecting {
+                if isSelecting {
                     Text("\(selectedIDs.count) selected")
                 } else {
                     Text("^[\(items.count) illustration](inflect: true)")
@@ -317,9 +347,7 @@ struct IllustrationsGalleryView: View {
             Task {
                 do {
                     let raw = try await Self.readRawData(from: src, item: item)
-                    let tempURL = URL(fileURLWithPath: NSTemporaryDirectory())
-                        .appendingPathComponent("fastread-drag-\(UUID().uuidString)-\(tempName)")
-                    try raw.write(to: tempURL, options: .atomic)
+                    let tempURL = try CanvasSupport.writeTempDragFile(data: raw, suggestedFilename: tempName)
                     completion(tempURL, false, nil)
                 } catch {
                     completion(nil, false, error)
@@ -385,21 +413,23 @@ struct IllustrationsGalleryView: View {
         guard panel.runModal() == .OK, let destination = panel.url else { return }
         let src = source
         let sourceURL = session.sourceURL
-        Task.detached(priority: .userInitiated) {
+        Task {
             do {
                 let raw = try await Self.readRawData(from: src, item: item)
-                try ExportService.exportOriginalBytes(raw, to: destination, sourceDocumentURL: sourceURL)
-            } catch {
-                await MainActor.run {
-                    session.errorBannerMessage = error.localizedDescription
+                try await ExportService.runCancellable {
+                    try ExportService.exportOriginalBytes(raw, to: destination, sourceDocumentURL: sourceURL)
                 }
+            } catch is CancellationError {
+                return
+            } catch {
+                session.errorBannerMessage = error.localizedDescription
             }
         }
     }
 
     private func exportSelected() {
         let chosen = (browser.items ?? []).filter { selectedIDs.contains($0.id) }
-        guard !chosen.isEmpty else { return }
+        guard !chosen.isEmpty, !isExporting else { return }
 
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
@@ -413,34 +443,47 @@ struct IllustrationsGalleryView: View {
         let src = source
         isExporting = true
         exportStatus = "Exporting illustrations…"
-        Task {
-            defer { isExporting = false }
+        isCancellingExport = false
+        exportedCount = 0
+        exportTask = Task {
+            defer {
+                isExporting = false
+                isCancellingExport = false
+                exportTask = nil
+            }
             do {
                 _ = try await ExportService.batchExport(
                     itemCount: chosen.count,
                     destinationDirectory: directory,
                     sourceDocumentURL: sourceURL,
-                    progress: { done, total in
-                        Task { @MainActor in
-                            if isExporting { exportStatus = "Exported \(done) of \(total)…" }
-                        }
-                    },
                     itemHandler: { index, directory in
                         let item = chosen[index]
                         let raw = try await Self.readRawData(from: src, item: item)
+                        try Task.checkCancellation()
                         let name = ExportNaming.illustrationFilename(
                             bookTitle: bookTitle,
                             oneBasedIndex: item.occurrenceIndex,
                             fileExtension: item.fileExtension
                         )
-                        return try ExportService.exportNewFile(
-                            raw, named: name, in: directory, sourceDocumentURL: sourceURL
-                        )
+                        let saved = try await ExportService.runCancellable {
+                            try ExportService.exportNewFile(
+                                raw, named: name, in: directory, sourceDocumentURL: sourceURL
+                            )
+                        }
+                        await MainActor.run {
+                            exportedCount += 1
+                            if !isCancellingExport { exportStatus = "Exported \(exportedCount) of \(chosen.count)…" }
+                        }
+                        return saved
                     }
                 )
                 exportStatus = "Exported \(chosen.count) original files."
+            } catch is CancellationError {
+                exportStatus = "Export cancelled. \(exportedCount) of \(chosen.count) files saved."
+                if galleryDisappeared, exportedCount > 0 { session.errorBannerMessage = exportStatus }
             } catch {
-                exportStatus = error.localizedDescription
+                exportStatus = "\(error.localizedDescription) \(exportedCount) of \(chosen.count) files saved."
+                if galleryDisappeared { session.errorBannerMessage = exportStatus }
             }
         }
     }

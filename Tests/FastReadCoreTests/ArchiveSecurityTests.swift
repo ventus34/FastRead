@@ -293,4 +293,71 @@ struct ArchiveSecurityTests {
         #expect(provider.entries.count == 1)
         #expect(provider.comicInfo?.isMangaRTL == true)
     }
+
+    @Test("ZIP allows colon in POSIX filename, uses first-wins for duplicates, and allows high-ratio XML/XHTML")
+    func zipColonDuplicatesAndTextRatio() throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "ZipEdge")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        #expect(try ZIPArchive.validateAndNormalizeArchivePath("1: Cover.jpg") == "1: Cover.jpg")
+        #expect(throws: DocumentError.pathTraversalDetected("C:\\evil.jpg")) {
+            _ = try ZIPArchive.validateAndNormalizeArchivePath("C:\\evil.jpg")
+        }
+
+        let dupURL = dir.appendingPathComponent("dup_order.zip")
+        try TestFixtures.buildZIP(items: [
+            .init(path: "same.txt", data: Data("first".utf8)),
+            .init(path: "same.txt", data: Data("second".utf8))
+        ], to: dupURL)
+        let dupZip = try ZIPArchive(url: dupURL)
+        let entry = try #require(dupZip.entry(for: "same.txt"))
+        #expect(try String(data: dupZip.readEntryData(entry), encoding: .utf8) == "first")
+
+        // 1.5 MB compressible XHTML exceeds 100:1 image ratio but stays under text ratio limit (250:1)
+        let chapterURL = dir.appendingPathComponent("chapter.zip")
+        let html = Data(repeating: 0x20, count: 1_500_000)
+        try TestFixtures.buildZIP(items: [
+            .init(path: "ch1.xhtml", data: html, deflate: true)
+        ], to: chapterURL)
+        let limits = ZIPSecurityLimits(maxCompressionRatio: 50, maxTextCompressionRatio: 5000, ratioCheckMinUncompressedBytes: 1_048_576)
+        let chapterZip = try ZIPArchive(url: chapterURL, limits: limits)
+        let chEntry = try #require(chapterZip.entry(for: "ch1.xhtml"))
+        #expect(try chapterZip.readEntryData(chEntry).count == html.count)
+    }
+
+    @Test("LibArchiveReader counts duplicate headers toward maxEntryCount and seeks stream safely")
+    func libArchiveHeaderLimitAndStreamSeek() throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "CB7Limits")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let img = try TestFixtures.makeSolidCGImage(width: 24, height: 24, red: 20, green: 120, blue: 220)
+        let png = try TestFixtures.encodePNG(img)
+
+        // Duplicate entries must still count against maxEntryCount
+        let dupCB7 = dir.appendingPathComponent("dups.cb7")
+        try TestFixtures.buildCB7(items: [
+            .init(path: "01.png", data: png),
+            .init(path: "01.png", data: png),
+            .init(path: "01.png", data: png),
+            .init(path: "02.png", data: png)
+        ], to: dupCB7)
+        let tightCount = ZIPSecurityLimits(maxEntryCount: 3)
+        #expect {
+            _ = try LibArchiveReader.scan(url: dupCB7, limits: tightCount)
+        } throws: { error in
+            if case DocumentError.resourceLimitExceeded = error { return true }
+            return false
+        }
+
+        // Stream must reset and seek cleanly across forward and backward reads
+        let mixedCB7 = dir.appendingPathComponent("mixed.cb7")
+        try TestFixtures.buildCB7(items: [
+            .init(path: "01.png", data: png),
+            .init(path: "02.png", data: png)
+        ], to: mixedCB7)
+        let provider = try LibArchiveAssetProvider(url: mixedCB7)
+        #expect(try provider.readRawData(at: 0) == png)
+        #expect(try provider.readRawData(at: 1) == png)
+        #expect(try provider.readRawData(at: 0) == png)
+    }
 }

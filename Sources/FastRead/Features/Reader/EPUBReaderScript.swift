@@ -64,7 +64,7 @@ enum EPUBReaderScript {
     }
 
     const media = initialSettings.mode === 'fixed' ? [] :
-      [...body.querySelectorAll('img, svg')].filter(element => !element.parentElement.closest('svg'));
+      [...body.querySelectorAll('img, svg')].filter(element => !element.parentElement?.closest('svg'));
     const artwork = media.length === 1 && !textWalker().nextNode() &&
       !body.querySelector('video, audio, object, iframe, canvas, math');
 
@@ -310,48 +310,120 @@ enum EPUBReaderScript {
       return rawIdx;
     }
 
-    function revealMatch(needle, occurrence) {
-      clearSearchHighlight();
-      if (!needle) return false;
-
-      const walker = textWalker(true);
+    // Mirror EPUBSanitizer's separators around block elements, comments and skipped content.
+    // Keep whitespace-only text nodes and <br> boundaries so matches spanning markup retain their order.
+    function normalizedDocumentText() {
+      const inlineTags = new Set([
+        'span', 'em', 'strong', 'i', 'b', 'u', 's', 'sub', 'sup', 'small', 'mark',
+        'abbr', 'cite', 'code', 'a', 'ruby', 'rb', 'rt', 'rp', 'bdi', 'bdo', 'wbr',
+        'font', 'ins', 'del', 'q', 'dfn', 'var', 'kbd', 'samp'
+      ]);
+      const skipped = new Set(['script', 'style', 'head', 'template', 'title']);
       const parts = [];
       const runs = [];
       let length = 0;
-      let node;
-      while ((node = walker.nextNode())) {
-        const part = node.data.trim().replace(/\s+/g, ' ');
-        if (!part) continue;
-        if (parts.length > 0) length += 1;
-        runs.push({ node, start: length, end: length + part.length });
-        parts.push(part);
-        length += part.length;
+      let pendingSpace = false;
+      const stack = [{ node: body, end: false }];
+      while (stack.length) {
+        const { node, end } = stack.pop();
+        if (node.nodeType === Node.COMMENT_NODE) {
+          pendingSpace = true;
+        } else if (node.nodeType === Node.ELEMENT_NODE) {
+          const tag = node.localName.toLowerCase();
+          if (!inlineTags.has(tag)) pendingSpace = true;
+          if (!end && !skipped.has(tag)) {
+            stack.push({ node, end: true });
+            for (let child = node.lastChild; child; child = child.previousSibling) {
+              stack.push({ node: child, end: false });
+            }
+          }
+        } else if (node.nodeType === Node.TEXT_NODE || node.nodeType === Node.CDATA_SECTION_NODE) {
+          const part = node.data.replace(/\s+/g, ' ').trim();
+          if (!part) {
+            if (/\s/.test(node.data)) pendingSpace = true;
+            continue;
+          }
+          if (length > 0 && (pendingSpace || /^\s/.test(node.data))) {
+            parts.push(' ');
+            length++;
+          }
+          runs.push({ node, start: length, end: length + part.length });
+          parts.push(part);
+          length += part.length;
+          pendingSpace = /\s$/.test(node.data);
+        }
       }
+      return { plain: parts.join(''), runs };
+    }
 
-      const plain = parts.join(' ');
+    function normalizedMatchRange(documentText, index, length) {
+      const endIndex = index + length;
+      const startRun = documentText.runs.find(r => r.start <= index && index < r.end);
+      const endRun = documentText.runs.find(r => r.start < endIndex && endIndex <= r.end);
+      if (!startRun || !endRun) return null;
+      const range = document.createRange();
+      range.setStart(startRun.node, mapNormalizedOffsetInNode(startRun.node.data, index - startRun.start));
+      range.setEnd(endRun.node, mapNormalizedOffsetInNode(endRun.node.data, endIndex - endRun.start));
+      return range;
+    }
+
+    function revealMatch(needle, occurrence) {
+      clearSearchHighlight();
+      if (!needle) return false;
+      const text = normalizedDocumentText();
       let index = 0;
       for (let match = 0; match <= occurrence; match++) {
-        index = plain.indexOf(needle, index);
+        index = text.plain.indexOf(needle, index);
         if (index < 0) return false;
         if (match < occurrence) index += needle.length;
       }
-
-      const endIndex = index + needle.length;
-      const startRun = runs.find(r => r.start <= index && index < r.end);
-      const endRun = runs.find(r => r.start < endIndex && endIndex <= r.end) || startRun;
-      if (!startRun || !endRun) return false;
-
-      const startRawOff = mapNormalizedOffsetInNode(startRun.node.data, index - startRun.start);
-      const endRawOff = mapNormalizedOffsetInNode(endRun.node.data, Math.min(endRun.end - endRun.start, endIndex - endRun.start));
-
-      const range = document.createRange();
-      range.setStart(startRun.node, clamp(startRawOff, 0, startRun.node.length));
-      range.setEnd(endRun.node, clamp(endRawOff, 0, endRun.node.length));
-      const rect = range.getClientRects()[0];
+      const range = normalizedMatchRange(text, index, needle.length);
+      const rect = range?.getClientRects()[0];
       if (!rect) return false;
       revealRect(rect);
       highlightSearchRange(range);
       return true;
+    }
+
+    function selectionOffsets(range) {
+      // Preserve the text-node coordinate system used by existing reading locators and annotations.
+      const walker = textWalker();
+      let total = 0, start = null, end = null, node;
+      while ((node = walker.nextNode())) {
+        if (range.comparePoint(node, node.length) >= 0 && range.comparePoint(node, 0) <= 0) {
+          const first = node === range.startContainer ? range.startOffset : 0;
+          const last = node === range.endContainer ? range.endOffset : node.length;
+          if (last > first) {
+            if (start === null) start = total + first;
+            end = total + last;
+          }
+        }
+        total += node.length;
+      }
+      return start === null ? null : { textOffset: start, textLength: end - start };
+    }
+
+    const normalizeQuote = quote => quote.replace(/\s+/g, ' ').trim();
+
+    function restoreByQuote(item, documentText) {
+      const quote = normalizeQuote(item.quote);
+      if (!quote) return null;
+      let index = documentText.plain.indexOf(quote);
+      let nearest = null, distance = Infinity;
+      while (index >= 0) {
+        const candidate = normalizedMatchRange(documentText, index, quote.length);
+        if (candidate) {
+          if (!(item.textOffset >= 0)) return candidate;
+          const offset = selectionOffsets(candidate)?.textOffset;
+          if (offset !== undefined && Math.abs(offset - item.textOffset) < distance) {
+            nearest = candidate;
+            distance = Math.abs(offset - item.textOffset);
+            if (distance === 0) break;
+          }
+        }
+        index = documentText.plain.indexOf(quote, index + quote.length);
+      }
+      return nearest;
     }
 
     function setAnnotations(list) {
@@ -361,25 +433,16 @@ enum EPUBReaderScript {
       if (!Array.isArray(list) || list.length === 0) return;
 
       const byColor = { yellow: [], green: [], blue: [], pink: [] };
+      let documentText;
       for (const item of list) {
         let range = null;
         if (typeof item.textOffset === 'number' && item.textOffset >= 0 && typeof item.textLength === 'number' && item.textLength > 0) {
           range = rangeForTextOffset(item.textOffset, item.textLength);
         }
-        if (!range && item.quote) {
-          // Fallback quote search across text nodes
-          const walker = textWalker();
-          let node;
-          const q = item.quote.trim();
-          while ((node = walker.nextNode())) {
-            const idx = node.data.indexOf(q);
-            if (idx >= 0) {
-              range = document.createRange();
-              range.setStart(node, idx);
-              range.setEnd(node, idx + q.length);
-              break;
-            }
-          }
+        // Old annotations could count whitespace excluded from the offset coordinate system.
+        if (item.quote && (!range || normalizeQuote(range.toString()) !== normalizeQuote(item.quote))) {
+          documentText ??= normalizedDocumentText();
+          range = restoreByQuote(item, documentText);
         }
         if (range) {
           const c = colors.includes(item.color) ? item.color : 'yellow';
@@ -400,23 +463,8 @@ enum EPUBReaderScript {
       const quote = sel.toString().trim();
       if (!quote) return null;
 
-      let textOffset = null;
-      let textLength = quote.length;
-      const walker = textWalker();
-      let node;
-      let total = 0;
-      while ((node = walker.nextNode())) {
-        if (node === range.startContainer) {
-          textOffset = total + range.startOffset;
-          break;
-        }
-        total += node.length;
-      }
-      if (textOffset !== null) {
-        const rawSel = range.toString();
-        textLength = rawSel.length;
-      }
-      return { quote, textOffset: textOffset ?? -1, textLength };
+      const offsets = selectionOffsets(range);
+      return { quote, textOffset: offsets?.textOffset ?? -1, textLength: offsets?.textLength ?? quote.length };
     }
 
     function post(event) {
@@ -584,7 +632,11 @@ enum EPUBReaderScript {
 
       let inlineText = '';
       const hashIdx = href.indexOf('#');
-      const frag = hashIdx >= 0 ? decodeURIComponent(href.slice(hashIdx + 1)) : '';
+      let frag = '';
+      if (hashIdx >= 0) {
+        const rawFrag = href.slice(hashIdx + 1);
+        try { frag = decodeURIComponent(rawFrag); } catch { frag = rawFrag; }
+      }
       if (frag) {
         const targetEl = document.getElementById(frag);
         if (targetEl) {
@@ -598,7 +650,7 @@ enum EPUBReaderScript {
           }
         }
       }
-      if (!isFootnote) return;
+      if (!isFootnote || !isReporting) return;
       event.preventDefault();
       event.stopPropagation();
       post({
@@ -631,7 +683,7 @@ enum EPUBReaderScript {
     }, true);
     document.fonts?.addEventListener('loadingdone', scheduleRelayout);
     window.fastreadReader = {
-      configure, navigate, step, prepareFrame, frameState, setAnnotations, captureSelection,
+      configure, navigate, step, prepareFrame, frameState, setAnnotations, captureSelection, clearSearchHighlight,
       didBecomeVisible() {
         isReporting = true;
         reportPosition();

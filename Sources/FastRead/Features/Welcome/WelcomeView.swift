@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 struct WelcomeView: View {
     @Environment(\.openWindow) private var openWindow
     @State private var recentDocs: [RecentDocumentEntry] = []
+    @State private var existingPaths: Set<String> = []
     @State private var covers: [String: NSImage] = [:]
     @State private var isDropTargeted = false
 
@@ -71,7 +72,7 @@ struct WelcomeView: View {
                         Button("Clear") {
                             Task {
                                 try? await ReadingStateStore.shared.clearRecentDocuments()
-                                recentDocs = await ReadingStateStore.shared.recentDocuments()
+                                await reloadRecentDocs()
                             }
                         }
                         .buttonStyle(.plain)
@@ -94,7 +95,7 @@ struct WelcomeView: View {
                     .frame(maxWidth: .infinity)
                 } else {
                     List(recentDocs) { entry in
-                        let exists = FileManager.default.fileExists(atPath: entry.canonicalPath)
+                        let exists = existingPaths.contains(entry.canonicalPath)
                         Button {
                             openRecent(entry)
                         } label: {
@@ -119,7 +120,7 @@ struct WelcomeView: View {
                                         .foregroundStyle(.tertiary)
                                         .lineLimit(1)
                                         .truncationMode(.middle)
-                                    if let fraction = entry.progressFraction {
+                                    if let fraction = entry.progressFraction, fraction.isFinite {
                                         HStack(spacing: 6) {
                                             ProgressView(value: min(1, max(0, fraction)))
                                                 .controlSize(.mini)
@@ -158,7 +159,7 @@ struct WelcomeView: View {
                             Button("Remove from Recent", role: .destructive) {
                                 Task {
                                     try? await ReadingStateStore.shared.removeRecentDocument(canonicalPath: entry.canonicalPath)
-                                    recentDocs = await ReadingStateStore.shared.recentDocuments()
+                                    await reloadRecentDocs()
                                 }
                             }
                         }
@@ -176,18 +177,24 @@ struct WelcomeView: View {
             handleDrop(providers)
         }
         .onReceive(NotificationCenter.default.publisher(for: ReadingStateStore.didChangeNotification)) { _ in
-            Task {
-                recentDocs = await ReadingStateStore.shared.recentDocuments()
-            }
+            Task { await reloadRecentDocs() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            Task {
-                recentDocs = await ReadingStateStore.shared.recentDocuments()
-            }
+            Task { await reloadRecentDocs() }
         }
         .task {
-            recentDocs = await ReadingStateStore.shared.recentDocuments()
+            await reloadRecentDocs()
         }
+    }
+
+    private func reloadRecentDocs() async {
+        let docs = await ReadingStateStore.shared.recentDocuments()
+        let paths = docs.map(\.canonicalPath)
+        let present = await Task.detached(priority: .utility) {
+            Set(paths.filter { FileManager.default.fileExists(atPath: $0) })
+        }.value
+        recentDocs = docs
+        existingPaths = present
     }
 
     @ViewBuilder

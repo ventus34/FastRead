@@ -9,6 +9,10 @@ public actor CoverThumbnailService {
     private let cacheDirectory: URL
     private let memoryCache = NSCache<NSString, NSData>()
     private var inFlight: [String: Task<Data?, Never>] = [:]
+    private let maxConcurrentExtractions = 4
+    private var activeExtractions = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var writesSincePrune = 0
 
     public init(cacheDirectory: URL? = nil) {
         if let cacheDirectory {
@@ -26,7 +30,7 @@ public actor CoverThumbnailService {
 
     public func coverImageData(for url: URL, maxPixelSize: Int = 240) async -> Data? {
         let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
-        guard let cacheKey = computeCacheKey(for: resolved, maxPixelSize: maxPixelSize) else {
+        guard let cacheKey = await computeCacheKey(for: resolved, maxPixelSize: maxPixelSize) else {
             return nil
         }
 
@@ -45,6 +49,8 @@ public actor CoverThumbnailService {
         }
 
         let task = Task.detached(priority: .utility) { () -> Data? in
+            await self.acquireSlot()
+            defer { Task { await self.releaseSlot() } }
             guard let cg = Self.extractCoverCGImage(url: resolved, maxPixelSize: maxPixelSize) else {
                 return nil
             }
@@ -58,19 +64,96 @@ public actor CoverThumbnailService {
             memoryCache.setObject(generated as NSData, forKey: cacheKey as NSString, cost: generated.count)
             try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
             try? generated.write(to: diskURL, options: .atomic)
+            writesSincePrune += 1
+            if writesSincePrune >= 20 {
+                writesSincePrune = 0
+                pruneDiskCacheIfNeeded()
+            }
         }
         return generated
     }
 
-    private func computeCacheKey(for resolved: URL, maxPixelSize: Int) -> String? {
+    private func acquireSlot() async {
+        if activeExtractions < maxConcurrentExtractions {
+            activeExtractions += 1
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    private func releaseSlot() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.resume()
+        } else {
+            activeExtractions = max(0, activeExtractions - 1)
+        }
+    }
+
+    private func pruneDiskCacheIfNeeded(maxFiles: Int = 500, maxBytes: UInt64 = 100 * 1024 * 1024) {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: resolved.path),
-              let attrs = try? fm.attributesOfItem(atPath: resolved.path) else {
+        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
+        guard let files = try? fm.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else {
+            return
+        }
+        var items: [(url: URL, size: UInt64, date: Date)] = []
+        var totalSize: UInt64 = 0
+        for file in files where file.pathExtension == "jpg" {
+            guard let vals = try? file.resourceValues(forKeys: Set(keys)), vals.isRegularFile == true else { continue }
+            let sz = UInt64(max(0, vals.fileSize ?? 0))
+            let dt = vals.contentModificationDate ?? .distantPast
+            items.append((file, sz, dt))
+            totalSize += sz
+        }
+        guard items.count > maxFiles || totalSize > maxBytes else { return }
+        items.sort { $0.date < $1.date }
+        var remainingCount = items.count
+        var remainingBytes = totalSize
+        for item in items {
+            if remainingCount <= maxFiles && remainingBytes <= maxBytes { break }
+            try? fm.removeItem(at: item.url)
+            remainingCount -= 1
+            remainingBytes = remainingBytes >= item.size ? (remainingBytes - item.size) : 0
+        }
+    }
+
+    private func computeCacheKey(for resolved: URL, maxPixelSize: Int) async -> String? {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDir) else {
+            return nil
+        }
+        if isDir.boolValue {
+            return await Task.detached(priority: .utility) {
+                Self.computeDirectoryCacheKey(for: resolved, maxPixelSize: maxPixelSize)
+            }.value
+        }
+        return Self.computeRegularFileCacheKey(for: resolved, maxPixelSize: maxPixelSize)
+    }
+
+    private static func computeRegularFileCacheKey(for resolved: URL, maxPixelSize: Int) -> String? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: resolved.path) else {
             return nil
         }
         let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
         let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
         let raw = "\(resolved.path)|\(size)|\(mtime)|\(maxPixelSize)"
+        return SHA256.hash(data: Data(raw.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func computeDirectoryCacheKey(for resolved: URL, maxPixelSize: Int) -> String? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: resolved.path) else {
+            return nil
+        }
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        var extra = ""
+        if let scanned = try? FolderAssetProvider.scanImages(in: resolved),
+           let first = scanned.first {
+            extra = "|\(first.entry.relativePath)|\(first.entry.byteSize)|\(first.modificationTimestamp)"
+        }
+        let raw = "\(resolved.path)|\(size)|\(mtime)|\(maxPixelSize)\(extra)"
         return SHA256.hash(data: Data(raw.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
@@ -110,6 +193,7 @@ public actor CoverThumbnailService {
             let scale = Double(max(32, maxPixelSize)) / maxPt
             let pixelW = max(1, Int((sizePt.width * scale).rounded()))
             let pixelH = max(1, Int((sizePt.height * scale).rounded()))
+            guard (try? ImageDecoder.validateDimensions(width: pixelW, height: pixelH)) != nil else { return nil }
             guard let srgb = CGColorSpace(name: CGColorSpace.sRGB),
                   let ctx = CGContext(
                     data: nil,

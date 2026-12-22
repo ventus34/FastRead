@@ -6,27 +6,42 @@ public struct ZIPSecurityLimits: Sendable {
     public let maxEntryCount: Int
     public let maxCentralDirectorySize: UInt64
     public let maxUncompressedEntrySize: UInt64
+    public let maxTotalUncompressedSize: UInt64
     public let maxCompressedEntrySize: UInt64
     public let maxCompressionRatio: Double
+    public let maxTextCompressionRatio: Double
     public let ratioCheckMinUncompressedBytes: UInt64
+    public let maxScanDurationSeconds: TimeInterval
 
     public init(
         maxEntryCount: Int = 50_000,
         maxCentralDirectorySize: UInt64 = 64 * 1024 * 1024,
         maxUncompressedEntrySize: UInt64 = 200 * 1024 * 1024,
+        maxTotalUncompressedSize: UInt64 = 8 * 1024 * 1024 * 1024,
         maxCompressedEntrySize: UInt64? = nil,
         maxCompressionRatio: Double = 100.0,
-        ratioCheckMinUncompressedBytes: UInt64 = 1_048_576
+        maxTextCompressionRatio: Double = 250.0,
+        ratioCheckMinUncompressedBytes: UInt64 = 1_048_576,
+        maxScanDurationSeconds: TimeInterval = 30.0
     ) {
         self.maxEntryCount = maxEntryCount
         self.maxCentralDirectorySize = maxCentralDirectorySize
         self.maxUncompressedEntrySize = maxUncompressedEntrySize
+        self.maxTotalUncompressedSize = maxTotalUncompressedSize
         let defaultCompressedCap = maxUncompressedEntrySize.addingReportingOverflow(65_536).overflow
             ? UInt64(Int32.max)
             : (maxUncompressedEntrySize + 65_536)
         self.maxCompressedEntrySize = min(UInt64(Int32.max), maxCompressedEntrySize ?? defaultCompressedCap)
         self.maxCompressionRatio = maxCompressionRatio
+        self.maxTextCompressionRatio = max(maxCompressionRatio, maxTextCompressionRatio)
         self.ratioCheckMinUncompressedBytes = ratioCheckMinUncompressedBytes
+        self.maxScanDurationSeconds = max(1.0, maxScanDurationSeconds)
+    }
+
+    public func effectiveMaxCompressionRatio(forPath path: String) -> Double {
+        let ext = (path as NSString).pathExtension.lowercased()
+        let highlyCompressible: Set<String> = ["xhtml", "html", "htm", "xml", "opf", "ncx", "svg", "css", "txt", "json", "bmp", "tif", "tiff"]
+        return highlyCompressible.contains(ext) ? maxTextCompressionRatio : maxCompressionRatio
     }
 
     public static let `default` = ZIPSecurityLimits()
@@ -100,8 +115,14 @@ public final class ZIPArchive: @unchecked Sendable {
             exactMap.reserveCapacity(parsedEntries.count)
             lowerMap.reserveCapacity(parsedEntries.count)
             for entry in parsedEntries {
-                exactMap[entry.path] = entry
-                lowerMap[entry.path.lowercased()] = entry
+                // First-wins prevents ZIP duplicate-entry discrepancy attacks and matches CBZAssetProvider.
+                if exactMap[entry.path] == nil {
+                    exactMap[entry.path] = entry
+                }
+                let lower = entry.path.lowercased()
+                if lowerMap[lower] == nil {
+                    lowerMap[lower] = entry
+                }
             }
             self.entryByPath = exactMap
             self.entryByLowerPath = lowerMap
@@ -281,7 +302,8 @@ public final class ZIPArchive: @unchecked Sendable {
                     if newTotal >= limits.ratioCheckMinUncompressedBytes {
                         let denom = max(1.0, Double(compressedSize))
                         let ratio = Double(newTotal) / denom
-                        if ratio > limits.maxCompressionRatio {
+                        let allowedRatio = limits.effectiveMaxCompressionRatio(forPath: entryPath)
+                        if ratio > allowedRatio {
                             throw DocumentError.resourceLimitExceeded(
                                 "Suspicious compression ratio (\(Int(ratio))x) in '\(entryPath)'"
                             )
@@ -341,6 +363,11 @@ public final class ZIPArchive: @unchecked Sendable {
         }
 
         let eocdAbsoluteOffset = tailOffset + UInt64(eocdIdx)
+        let diskNumber = tail.readUInt16LE(at: eocdIdx + 4)
+        let cdStartDisk = tail.readUInt16LE(at: eocdIdx + 6)
+        if diskNumber != 0 || cdStartDisk != 0 {
+            throw DocumentError.corruptedArchive("Multi-disk ZIP archives are not supported")
+        }
         var totalEntries = UInt64(tail.readUInt16LE(at: eocdIdx + 10))
         var cdSize = UInt64(tail.readUInt32LE(at: eocdIdx + 12))
         var cdOffset = UInt64(tail.readUInt32LE(at: eocdIdx + 16))
@@ -359,6 +386,11 @@ public final class ZIPArchive: @unchecked Sendable {
             let z64 = try preadBytes(fd: fd, offset: z64EOCDOffset, count: 56, fileSize: fileSize)
             guard z64.readUInt32LE(at: 0) == 0x0606_4B50 else {
                 throw DocumentError.corruptedArchive("Invalid ZIP64 End of Central Directory Record")
+            }
+            let z64Disk = z64.readUInt32LE(at: 16)
+            let z64CDDisk = z64.readUInt32LE(at: 20)
+            if z64Disk != 0 || z64CDDisk != 0 {
+                throw DocumentError.corruptedArchive("Multi-disk ZIP64 archives are not supported")
             }
             totalEntries = z64.readUInt64LE(at: 32)
             cdSize = z64.readUInt64LE(at: 40)
@@ -380,6 +412,7 @@ public final class ZIPArchive: @unchecked Sendable {
         let cdData = try preadBytes(fd: fd, offset: cdOffset, count: Int(cdSize), fileSize: fileSize)
         var cursor = 0
         var entries: [ZIPEntry] = []
+        var totalDeclaredUncompressed: UInt64 = 0
         entries.reserveCapacity(min(Int(totalEntries), 4_096))
 
         while cursor < cdData.count {
@@ -412,14 +445,18 @@ public final class ZIPArchive: @unchecked Sendable {
             }
 
             let nameData = cdData.subdata(in: varStart..<(varStart + nameLen))
-            guard let rawName = String(data: nameData, encoding: .utf8) ?? String(data: nameData, encoding: .isoLatin1) else {
+            let rawName = Self.decodeEntryName(nameData)
+            guard let rawName else {
                 throw DocumentError.corruptedArchive("Unreadable entry filename")
             }
 
-            // Parse ZIP64 extra field if needed
+            // Parse ZIP64 extra field if needed and ensure sentinel values were actually resolved.
             if compSize == 0xFFFF_FFFF || uncompSize == 0xFFFF_FFFF || localOffset == 0xFFFF_FFFF {
                 let extraSlice = cdData.subdata(in: (varStart + nameLen)..<(varStart + nameLen + extraLen))
                 parseZIP64Extra(extraSlice, uncompressed: &uncompSize, compressed: &compSize, offset: &localOffset)
+                if compSize == 0xFFFF_FFFF || uncompSize == 0xFFFF_FFFF || localOffset == 0xFFFF_FFFF {
+                    throw DocumentError.corruptedArchive("Incomplete ZIP64 extra field for '\(rawName)'")
+                }
             }
 
             if (gpFlag & 0x0001) != 0 {
@@ -448,9 +485,17 @@ public final class ZIPArchive: @unchecked Sendable {
                 guard compSize <= limits.maxCompressedEntrySize else {
                     throw DocumentError.resourceLimitExceeded("Compressed entry '\(validatedPath)' exceeds max size (\(compSize) bytes)")
                 }
+                let (nextTotal, overflow) = totalDeclaredUncompressed.addingReportingOverflow(uncompSize)
+                if overflow || nextTotal > limits.maxTotalUncompressedSize {
+                    throw DocumentError.resourceLimitExceeded(
+                        "Archive total uncompressed size exceeds limit (\(limits.maxTotalUncompressedSize) bytes)"
+                    )
+                }
+                totalDeclaredUncompressed = nextTotal
                 if uncompSize >= limits.ratioCheckMinUncompressedBytes {
                     let ratio = Double(uncompSize) / max(1.0, Double(compSize))
-                    if ratio > limits.maxCompressionRatio {
+                    let allowedRatio = limits.effectiveMaxCompressionRatio(forPath: validatedPath)
+                    if ratio > allowedRatio {
                         throw DocumentError.resourceLimitExceeded("Suspicious compression ratio in '\(validatedPath)'")
                     }
                 }
@@ -519,10 +564,12 @@ public final class ZIPArchive: @unchecked Sendable {
         if rawPath.contains("\\") {
             throw DocumentError.pathTraversalDetected(rawPath)
         }
-        // Reject Windows drive letters like C:...
+        // Reject Windows drive letters like C:... while allowing valid POSIX filenames like "1: Cover.jpg".
         if rawPath.count >= 2 {
+            let first = rawPath[rawPath.startIndex]
             let second = rawPath[rawPath.index(after: rawPath.startIndex)]
-            if second == ":" {
+            if second == ":", let scalar = first.unicodeScalars.first, first.unicodeScalars.count == 1,
+               ((scalar.value >= 65 && scalar.value <= 90) || (scalar.value >= 97 && scalar.value <= 122)) {
                 throw DocumentError.pathTraversalDetected(rawPath)
             }
         }
@@ -541,6 +588,22 @@ public final class ZIPArchive: @unchecked Sendable {
             normalized.append(segment)
         }
         return normalized.joined(separator: "/")
+    }
+
+    private static func decodeEntryName(_ data: Data) -> String? {
+        if let utf8 = String(data: data, encoding: .utf8) {
+            return utf8
+        }
+        if let shiftJIS = String(data: data, encoding: .shiftJIS) {
+            return shiftJIS
+        }
+        // DOS CP437 fallback for legacy ZIP archives.
+        let cfEncoding = CFStringEncoding(CFStringEncodings.dosLatinUS.rawValue)
+        let nsEncoding = CFStringConvertEncodingToNSStringEncoding(cfEncoding)
+        if let cp437 = String(data: data, encoding: String.Encoding(rawValue: nsEncoding)) {
+            return cp437
+        }
+        return String(data: data, encoding: .isoLatin1)
     }
 
     public static func normalizeLookupPath(_ path: String) -> String {

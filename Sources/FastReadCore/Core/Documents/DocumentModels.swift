@@ -73,6 +73,7 @@ public struct DocumentIdentity: Codable, Sendable, Equatable {
     public let fileSize: UInt64
     public let modificationTimestamp: TimeInterval
     public let contentFingerprint: String
+    public let legacyContentFingerprint: String?
     public let securityScopedBookmark: Data?
 
     public init(
@@ -80,17 +81,23 @@ public struct DocumentIdentity: Codable, Sendable, Equatable {
         fileSize: UInt64,
         modificationTimestamp: TimeInterval,
         contentFingerprint: String,
+        legacyContentFingerprint: String? = nil,
         securityScopedBookmark: Data? = nil
     ) {
         self.canonicalPath = canonicalPath
         self.fileSize = fileSize
         self.modificationTimestamp = modificationTimestamp
         self.contentFingerprint = contentFingerprint
+        self.legacyContentFingerprint = legacyContentFingerprint
         self.securityScopedBookmark = securityScopedBookmark
     }
 
     public var stateKey: String {
         canonicalPath
+    }
+
+    public var contentKey: String {
+        "\(fileSize):\(contentFingerprint)"
     }
 
     public func matchesContent(of other: DocumentIdentity) -> Bool {
@@ -114,6 +121,7 @@ public struct DocumentIdentity: Codable, Sendable, Equatable {
 
         let fileSize: UInt64
         let fingerprint: String
+        var legacyFingerprint: String?
 
         if isDir.boolValue {
             let scanned = try preScannedFolderImages ?? FolderAssetProvider.scanImages(in: resolved)
@@ -135,27 +143,36 @@ public struct DocumentIdentity: Codable, Sendable, Equatable {
             let sz = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
             fileSize = sz
             fingerprint = try fastFileFingerprint(url: resolved, size: sz)
+            if sz > 2 * 65_536 {
+                legacyFingerprint = try fastFileFingerprint(url: resolved, size: sz, legacy: true)
+            }
         }
 
         var bookmarkData: Data?
         if includeBookmark {
-            bookmarkData = (try? url.bookmarkData(
-                options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
-                includingResourceValuesForKeys: nil,
-                relativeTo: nil
-            )) ?? (try? resolved.bookmarkData(
-                options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
-                includingResourceValuesForKeys: nil,
-                relativeTo: nil
-            )) ?? (try? url.bookmarkData(
-                options: [],
-                includingResourceValuesForKeys: nil,
-                relativeTo: nil
-            )) ?? (try? resolved.bookmarkData(
-                options: [],
-                includingResourceValuesForKeys: nil,
-                relativeTo: nil
-            ))
+            let candidates = (resolved.path == url.path) ? [url] : [url, resolved]
+            for candidate in candidates {
+                if let scoped = try? candidate.bookmarkData(
+                    options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
+                    includingResourceValuesForKeys: nil,
+                    relativeTo: nil
+                ) {
+                    bookmarkData = scoped
+                    break
+                }
+            }
+            if bookmarkData == nil {
+                for candidate in candidates {
+                    if let plain = try? candidate.bookmarkData(
+                        options: [],
+                        includingResourceValuesForKeys: nil,
+                        relativeTo: nil
+                    ) {
+                        bookmarkData = plain
+                        break
+                    }
+                }
+            }
         }
 
         return DocumentIdentity(
@@ -163,11 +180,12 @@ public struct DocumentIdentity: Codable, Sendable, Equatable {
             fileSize: fileSize,
             modificationTimestamp: mtime,
             contentFingerprint: fingerprint,
+            legacyContentFingerprint: legacyFingerprint,
             securityScopedBookmark: bookmarkData
         )
     }
 
-    private static func fastFileFingerprint(url: URL, size: UInt64) throws -> String {
+    private static func fastFileFingerprint(url: URL, size: UInt64, legacy: Bool = false) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
 
@@ -176,17 +194,24 @@ public struct DocumentIdentity: Codable, Sendable, Equatable {
         withUnsafeBytes(of: &leSize) { hasher.update(bufferPointer: $0) }
 
         let sampleSize = 65_536
-        if size <= UInt64(sampleSize * 2) {
+        if size <= UInt64(sampleSize * (legacy ? 2 : 5)) {
             if let all = try handle.readToEnd() {
                 hasher.update(data: all)
             }
         } else {
-            if let head = try handle.read(upToCount: sampleSize) {
-                hasher.update(data: head)
-            }
-            try handle.seek(toOffset: size - UInt64(sampleSize))
-            if let tail = try handle.read(upToCount: sampleSize) {
-                hasher.update(data: tail)
+            let maxOffset = size - UInt64(sampleSize)
+            let offsets: [UInt64] = legacy ? [0, maxOffset] : [
+                0,
+                maxOffset / 4,
+                maxOffset / 2,
+                (maxOffset / 4) * 3,
+                maxOffset
+            ]
+            for offset in offsets {
+                try handle.seek(toOffset: offset)
+                if let chunk = try handle.read(upToCount: sampleSize) {
+                    hasher.update(data: chunk)
+                }
             }
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
@@ -345,7 +370,7 @@ public struct IllustrationItem: Identifiable, Sendable, Equatable {
 
     public var isSmallOrnament: Bool {
         if pixelWidth > 0 && pixelHeight > 0 {
-            return (pixelWidth < 200 && pixelHeight < 200) || (pixelWidth * pixelHeight < 40_000)
+            return (pixelWidth < 200 && pixelHeight < 200) || (Double(pixelWidth) * Double(pixelHeight) < 40_000)
         }
         return byteSize < 4_096
     }

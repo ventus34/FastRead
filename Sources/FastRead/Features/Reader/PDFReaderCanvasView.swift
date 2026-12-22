@@ -19,6 +19,7 @@ struct PDFReaderCanvasView: View {
     @State private var croppedPages: [Int: NSImage] = [:]
     @State private var cropRects: [Int: CGRect] = [:]
     @State private var inFlightDPI: [Int: Int] = [:]
+    @State private var renderTasks: [Int: Task<Void, Never>] = [:]
     @State private var failedPages: Set<Int> = []
     @State private var visiblePageIndices: Set<Int> = []
     @State private var isProgrammaticScrolling = false
@@ -124,6 +125,10 @@ struct PDFReaderCanvasView: View {
         }
         .task {
             preloadVisible()
+        }
+        .onDisappear {
+            for task in renderTasks.values { task.cancel() }
+            renderTasks.removeAll()
         }
     }
 
@@ -284,10 +289,19 @@ struct PDFReaderCanvasView: View {
                     GeometryReader { pageGeo in
                         Color.clear
                             .onAppear {
-                                pageFrames[pageIndex] = pageGeo.frame(in: .named("PDFCanvasSpace"))
+                                if isLoupeActive || !session.layout.isContinuousScroll {
+                                    pageFrames[pageIndex] = pageGeo.frame(in: .named("PDFCanvasSpace"))
+                                }
                             }
                             .onChange(of: pageGeo.frame(in: .named("PDFCanvasSpace"))) { _, newFrame in
-                                pageFrames[pageIndex] = newFrame
+                                if isLoupeActive || !session.layout.isContinuousScroll {
+                                    pageFrames[pageIndex] = newFrame
+                                }
+                            }
+                            .onChange(of: isLoupeActive) { _, active in
+                                if active {
+                                    pageFrames[pageIndex] = pageGeo.frame(in: .named("PDFCanvasSpace"))
+                                }
                             }
                     }
                 )
@@ -302,8 +316,7 @@ struct PDFReaderCanvasView: View {
                         session.toggleWideSpreadOverride(for: pageIndex)
                     }
                     Button("Toggle Bookmark") {
-                        session.jumpToPage(pageIndex)
-                        session.toggleBookmark()
+                        session.toggleBookmark(forPage: pageIndex)
                     }
                 }
         } else if failedPages.contains(pageIndex) {
@@ -342,11 +355,7 @@ struct PDFReaderCanvasView: View {
     }
 
     private func toggleDoubleClickZoom() {
-        if session.zoomMode == .originalSize {
-            session.zoomMode = (session.layout == .webtoon) ? .fitWidth : .fitPage
-        } else {
-            session.zoomMode = .originalSize
-        }
+        CanvasSupport.toggleDoubleClickZoom(for: session)
     }
 
     private func currentEffectiveZoomScale(viewportSize: CGSize) -> Double {
@@ -437,9 +446,7 @@ struct PDFReaderCanvasView: View {
 
         let rawDPI = 72.0 * scale * effectiveZoom
         let quantized = Int((rawDPI / 72.0).rounded(.up)) * 72
-        let clamped = min(432, max(72, quantized))
-        session.preferredPDFRenderDPI = Double(clamped)
-        return clamped
+        return min(432, max(72, quantized))
     }
 
     private func activeCropRect(for pageIndex: Int) -> CGRect? {
@@ -450,15 +457,7 @@ struct PDFReaderCanvasView: View {
     }
 
     private func buildCroppedImage(from nsImage: NSImage, normRect: CGRect) -> NSImage? {
-        guard let cg = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
-        let pxRect = CGRect(
-            x: normRect.origin.x * Double(cg.width),
-            y: normRect.origin.y * Double(cg.height),
-            width: normRect.size.width * Double(cg.width),
-            height: normRect.size.height * Double(cg.height)
-        ).integral
-        guard !pxRect.isEmpty, let cropped = cg.cropping(to: pxRect) else { return nil }
-        return NSImage(cgImage: cropped, size: NSSize(width: cropped.width, height: cropped.height))
+        CanvasSupport.buildCroppedImage(from: nsImage, normRect: normRect)
     }
 
     private func rebuildCroppedCacheForLoaded() {
@@ -471,17 +470,14 @@ struct PDFReaderCanvasView: View {
     }
 
     private func computeMissingCropRectsForLoaded() {
-        let missing: [(Int, NSImage)] = renderedPages.compactMap { idx, entry in
-            (cropRects[idx] == nil || croppedPages[idx] == nil) ? (idx, entry.image) : nil
+        let missing: [(Int, CGImage)] = renderedPages.compactMap { idx, entry in
+            guard cropRects[idx] == nil || croppedPages[idx] == nil,
+                  let cg = entry.image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+            return (idx, cg)
         }
         guard !missing.isEmpty else { return }
         Task.detached(priority: .userInitiated) {
-            var computed: [(Int, CGRect)] = []
-            for (idx, nsImg) in missing {
-                if let cg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                    computed.append((idx, ImageDecoder.detectWhiteMarginCropRect(for: cg)))
-                }
-            }
+            let computed = missing.map { ($0.0, ImageDecoder.detectWhiteMarginCropRect(for: $0.1)) }
             await MainActor.run {
                 let keep = keepRange(around: session.currentPageIndex)
                 for (idx, rect) in computed where keep.contains(idx) {
@@ -514,6 +510,10 @@ struct PDFReaderCanvasView: View {
         }
         for key in Array(cropRects.keys) where !keep.contains(key) {
             cropRects.removeValue(forKey: key)
+        }
+        for key in Array(renderTasks.keys) where !keep.contains(key) {
+            renderTasks.removeValue(forKey: key)?.cancel()
+            inFlightDPI.removeValue(forKey: key)
         }
     }
 
@@ -555,23 +555,31 @@ struct PDFReaderCanvasView: View {
         if let pendingDPI = inFlightDPI[pageIndex], pendingDPI >= targetDPI {
             return
         }
+        if session.preferredPDFRenderDPI != Double(targetDPI) {
+            session.preferredPDFRenderDPI = Double(targetDPI)
+        }
+        renderTasks[pageIndex]?.cancel()
         inFlightDPI[pageIndex] = targetDPI
 
-        Task {
+        renderTasks[pageIndex] = Task {
             defer {
                 if inFlightDPI[pageIndex] == targetDPI {
                     inFlightDPI.removeValue(forKey: pageIndex)
+                    renderTasks.removeValue(forKey: pageIndex)
                 }
             }
             do {
                 let pointSize = try await pdfEngine.pageSizePoints(at: pageIndex)
+                try Task.checkCancellation()
                 let adjustedDPI = desiredRenderDPI(pointSize: pointSize)
                 let cg = try await pdfEngine.renderPage(at: pageIndex, dpi: Double(adjustedDPI))
+                try Task.checkCancellation()
                 let detectedCrop: CGRect? = (session.cropWhiteMargins && !session.uniformMarginCrop && cropRects[pageIndex] == nil)
                     ? await Task.detached(priority: .userInitiated) {
                         ImageDecoder.detectWhiteMarginCropRect(for: cg)
                     }.value
                     : nil
+                try Task.checkCancellation()
 
                 let keep = keepRange(around: session.currentPageIndex)
                 guard keep.contains(pageIndex) else { return }
@@ -591,7 +599,10 @@ struct PDFReaderCanvasView: View {
                     croppedPages[pageIndex] = buildCroppedImage(from: nsImg, normRect: rect)
                 }
                 pruneCache(around: session.currentPageIndex)
+            } catch is CancellationError {
+                return
             } catch {
+                guard !Task.isCancelled else { return }
                 failedPages.insert(pageIndex)
                 session.errorBannerMessage = error.localizedDescription
             }
@@ -601,9 +612,7 @@ struct PDFReaderCanvasView: View {
     private func copyPage(pageIndex: Int) {
         Task {
             if let cg = try? await session.renderExportImage(forPage: pageIndex, pdfDPI: 300) {
-                let nsImg = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.writeObjects([nsImg])
+                CanvasSupport.copyCGImageToClipboard(cg)
             }
         }
     }

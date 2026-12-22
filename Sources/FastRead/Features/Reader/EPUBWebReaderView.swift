@@ -49,12 +49,30 @@ final class FastReadURLSchemeHandler: NSObject, WKURLSchemeHandler {
                 guard !Task.isCancelled, self.activeTasks.removeValue(forKey: taskID) != nil else {
                     return
                 }
-                let response = URLResponse(
+                let response: URLResponse
+                let baseMIME = EPUBSanitizer.baseMIMEType(mime)
+                let encoding = (baseMIME.contains("html") || baseMIME.contains("css") || baseMIME.contains("xml")) ? "utf-8" : nil
+                let contentType = encoding.map { "\(baseMIME); charset=\($0)" } ?? mime
+                if let httpResponse = HTTPURLResponse(
                     url: url,
-                    mimeType: mime,
-                    expectedContentLength: data.count,
-                    textEncodingName: mime.contains("html") || mime.contains("css") ? "utf-8" : nil
-                )
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: [
+                        "Content-Type": contentType,
+                        "Content-Length": "\(data.count)",
+                        "X-Content-Type-Options": "nosniff",
+                        "Content-Security-Policy": "default-src fastread:; script-src 'none'; object-src 'none'; style-src fastread: 'unsafe-inline'; img-src fastread: data:; font-src fastread: data:; frame-src 'none'; base-uri 'none';"
+                    ]
+                ) {
+                    response = httpResponse
+                } else {
+                    response = URLResponse(
+                        url: url,
+                        mimeType: mime,
+                        expectedContentLength: data.count,
+                        textEncodingName: encoding
+                    )
+                }
                 urlSchemeTask.didReceive(response)
                 urlSchemeTask.didReceive(data)
                 urlSchemeTask.didFinish()
@@ -201,6 +219,15 @@ struct EPUBWebReaderView: NSViewRepresentable {
         session.captureEPUBSelectionHandler = { [weak coordinator] in
             await coordinator?.captureSelection()
         }
+        session.openSupplementalEPUBResourceHandler = { [weak coordinator] href, fragment in
+            coordinator?.openSupplementalResource(href: href, fragment: fragment) ?? false
+        }
+        session.clearEPUBSearchHighlightHandler = { [weak coordinator] in
+            coordinator?.canvas?.displayedWebView?.callAsyncJavaScript(
+                "window.fastreadReader?.clearSearchHighlight();", arguments: [:],
+                in: nil, in: .defaultClient, completionHandler: nil
+            )
+        }
         session.epubWebStepHandler = { [weak coordinator] delta in
             coordinator?.stepInDocument(delta: delta, byPage: true) ?? false
         }
@@ -208,22 +235,36 @@ struct EPUBWebReaderView: NSViewRepresentable {
             coordinator?.stepInDocument(delta: delta, byPage: byPage) ?? false
         }
 
-        // Both views share this controller and load only after the offline rules are installed.
-        WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "FastReadOfflineBlocklistV2",
-            encodedContentRuleList: EPUBSanitizer.offlineContentRuleListJSON
-        ) { [weak coordinator] ruleList, error in
-            Task { @MainActor in
+        // Reuse the compiled offline rule list when already cached by WebKit.
+        let ruleListID = "FastReadOfflineBlocklistV2"
+        if let store = WKContentRuleListStore.default() {
+            Task { @MainActor [weak coordinator] in
                 guard let coordinator, coordinator.canvas != nil else { return }
-                if let ruleList {
-                    controller.add(ruleList)
+                if let existing = try? await store.contentRuleList(forIdentifier: ruleListID) {
+                    controller.add(existing)
                     coordinator.isContentRuleListInstalled = true
                     coordinator.syncNavigationAndAppearance()
-                } else {
+                    return
+                }
+                do {
+                    let ruleList = try await store.compileContentRuleList(
+                        forIdentifier: ruleListID,
+                        encodedContentRuleList: EPUBSanitizer.offlineContentRuleListJSON
+                    )
+                    guard coordinator.canvas != nil else { return }
+                    if let ruleList {
+                        controller.add(ruleList)
+                        coordinator.isContentRuleListInstalled = true
+                        coordinator.syncNavigationAndAppearance()
+                    }
+                } catch {
+                    guard coordinator.canvas != nil else { return }
                     coordinator.session.errorBannerMessage =
-                        "Unable to enable offline EPUB security filter: \(error?.localizedDescription ?? "Unknown error")"
+                        "Unable to enable offline EPUB security filter: \(error.localizedDescription)"
                 }
             }
+        } else {
+            coordinator.session.errorBannerMessage = "Unable to access WebKit content rule store for offline EPUB filtering."
         }
 
         return canvas
@@ -251,6 +292,9 @@ struct EPUBWebReaderView: NSViewRepresentable {
 
     static func dismantleNSView(_ canvas: EPUBWebCanvas, coordinator: Coordinator) {
         coordinator.session.epubWebStepHandler = nil
+        coordinator.session.openSupplementalEPUBResourceHandler = nil
+        coordinator.session.clearEPUBSearchHighlightHandler = nil
+        coordinator.session.isDisplayingSupplementalEPUBPage = false
         coordinator.session.continuousKeyboardScrollHandler = nil
         coordinator.session.captureWebSnapshotHandler = nil
         coordinator.session.captureEPUBSelectionHandler = nil
@@ -270,6 +314,7 @@ struct EPUBWebReaderView: NSViewRepresentable {
         private struct PendingPage {
             let navigation: WKNavigation
             let spineIndex: Int?
+            let anchor: String?
             let requestID: UInt64
 
             func targets(index: Int, requestID: UInt64) -> Bool {
@@ -310,7 +355,17 @@ struct EPUBWebReaderView: NSViewRepresentable {
             }
 
             guard let webView = canvas.displayedWebView, displayedSpineIndex == targetIndex else {
-                if canvas.displayedWebView != nil, displayedSpineIndex == nil, !hasNewRequest { return }
+                if canvas.displayedWebView != nil, displayedSpineIndex == nil, !hasNewRequest {
+                    if let webView = canvas.displayedWebView, presentation != lastPresentation {
+                        lastPresentation = presentation
+                        webView.callAsyncJavaScript(
+                            "window.fastreadReader?.configure(settings, null);",
+                            arguments: ["settings": supplementalSettings(presentation)],
+                            in: nil, in: .defaultClient, completionHandler: nil
+                        )
+                    }
+                    return
+                }
                 guard failedRequestID != requestID,
                       let href = epubEngine.spineHref(at: targetIndex),
                       let url = EPUBResourceURL.make(archivePath: href) else { return }
@@ -346,7 +401,9 @@ struct EPUBWebReaderView: NSViewRepresentable {
                 }
                 return false
             }
-            let fingerprint = "\(href)|" + chapterAnnotations.map { "\($0.id.uuidString):\($0.color.rawValue):\($0.textOffset ?? -1)" }.joined(separator: ",")
+            let fingerprint = "\(href)|" + chapterAnnotations.map {
+                "\($0.id.uuidString):\($0.color.rawValue):\($0.textOffset ?? -1):\($0.textLength ?? -1):\($0.quote.count)"
+            }.joined(separator: ",")
             if !force && fingerprint == lastSyncedAnnotationsFingerprint {
                 return
             }
@@ -368,7 +425,8 @@ struct EPUBWebReaderView: NSViewRepresentable {
         }
 
         func captureSelection() async -> (quote: String, textOffset: Int?, textLength: Int?)? {
-            guard let webView = canvas?.displayedWebView else { return nil }
+            guard let webView = canvas?.displayedWebView, displayedSpineIndex == session.activePageIndex,
+                  pendingPage == nil else { return nil }
             guard let result = try? await webView.callAsyncJavaScript(
                 "return window.fastreadReader?.captureSelection() ?? null;",
                 arguments: [:],
@@ -378,16 +436,40 @@ struct EPUBWebReaderView: NSViewRepresentable {
                   let quote = result["quote"] as? String, !quote.isEmpty else {
                 return nil
             }
-            let rawOffset = result["textOffset"] as? Int
-            let textOffset = (rawOffset != nil && rawOffset! >= 0) ? rawOffset : nil
+            let textOffset: Int?
+            if let rawOffset = result["textOffset"] as? Int, rawOffset >= 0 {
+                textOffset = rawOffset
+            } else {
+                textOffset = nil
+            }
             let textLength = result["textLength"] as? Int
             return (quote: quote, textOffset: textOffset, textLength: textLength)
         }
 
-        private func loadPage(at url: URL, spineIndex: Int?) {
-            guard let canvas, let navigation = canvas.stagingWebView.load(URLRequest(url: url)) else { return }
-            pendingPage = PendingPage(navigation: navigation, spineIndex: spineIndex, requestID: session.navigationRequestID)
+        @discardableResult
+        private func loadPage(at url: URL, spineIndex: Int?) -> Bool {
+            guard let canvas, let navigation = canvas.stagingWebView.load(URLRequest(url: url)) else { return false }
+            pendingPage = PendingPage(
+                navigation: navigation, spineIndex: spineIndex, anchor: EPUBResourceURL.resolve(url)?.fragment,
+                requestID: session.navigationRequestID
+            )
             canvas.beginStaging()
+            return true
+        }
+
+        private func supplementalSettings(_ presentation: EPUBReaderPresentation) -> [String: Any] {
+            var settings = presentation.settings
+            settings["mode"] = "scroll"
+            return settings
+        }
+
+        func openSupplementalResource(href: String, fragment: String?) -> Bool {
+            guard let resourceURL = EPUBResourceURL.make(archivePath: href),
+                  var components = URLComponents(url: resourceURL, resolvingAgainstBaseURL: false) else { return false }
+            components.fragment = fragment
+            guard let url = components.url else { return false }
+            cancelPendingPage()
+            return loadPage(at: url, spineIndex: nil)
         }
 
         func cancelPendingPage() {
@@ -403,7 +485,8 @@ struct EPUBWebReaderView: NSViewRepresentable {
 
         func captureRenderedPage() async throws -> CGImage {
             let requestID = session.navigationRequestID
-            guard let webView = canvas?.displayedWebView, lastHandledNavigationRequestID == requestID else {
+            guard let webView = canvas?.displayedWebView, displayedSpineIndex == session.activePageIndex,
+                  lastHandledNavigationRequestID == requestID else {
                 throw DocumentError.exportFailed("The selected EPUB section is still loading")
             }
             let image = try await webView.takeSnapshot(configuration: nil)
@@ -462,7 +545,7 @@ struct EPUBWebReaderView: NSViewRepresentable {
                     decisionHandler(.cancel)
                     guard clickedInDisplayedPage else { return }
                     if !session.followEPUBLink(to: resource.archivePath, anchor: resource.fragment) {
-                        loadPage(at: url, spineIndex: nil)
+                        session.errorBannerMessage = "Unable to open the EPUB link."
                     }
                     return
                 }
@@ -549,6 +632,36 @@ struct EPUBWebReaderView: NSViewRepresentable {
                         throw DocumentError.corruptedDocument("WebKit did not prepare a readable EPUB frame")
                     }
                     preparedFrameState = state
+                } else {
+                    // Non-spine internal XHTML (e.g. standalone footnotes file) still receives palette/theme styling.
+                    let themeTarget: [String: Any] = [
+                        "navigationID": String(requestID),
+                        "anchor": page.anchor ?? "",
+                        "offset": -1,
+                        "preferTextOffset": false,
+                        "progression": 0.0,
+                        "matchText": "",
+                        "matchOccurrence": 0
+                    ]
+                    if installedPresentation == nil {
+                        _ = try await webView.callAsyncJavaScript(
+                            EPUBReaderScript.install,
+                            arguments: [
+                                "css": EPUBReaderPresentation.stylesheet,
+                                "initialSettings": supplementalSettings(requestedPresentation),
+                                "initialTarget": themeTarget
+                            ],
+                            in: nil, contentWorld: .defaultClient
+                        )
+                        installedPresentation = requestedPresentation
+                    } else if installedPresentation != requestedPresentation {
+                        _ = try await webView.callAsyncJavaScript(
+                            "window.fastreadReader.configure(settings, target); return await window.fastreadReader.prepareFrame(target);",
+                            arguments: ["settings": supplementalSettings(requestedPresentation), "target": themeTarget],
+                            in: nil, contentWorld: .defaultClient
+                        )
+                        installedPresentation = requestedPresentation
+                    }
                 }
 
                 guard !Task.isCancelled, pendingPage?.navigation === page.navigation else { return }
@@ -575,6 +688,7 @@ struct EPUBWebReaderView: NSViewRepresentable {
                 preparation = nil
                 failedRequestID = nil
                 displayedSpineIndex = page.spineIndex
+                session.isDisplayingSupplementalEPUBPage = page.spineIndex == nil
                 lastHandledNavigationRequestID = requestID
                 lastPresentation = installedPresentation
                 if let fastWebView = webView as? FastReadWKWebView {
@@ -593,6 +707,14 @@ struct EPUBWebReaderView: NSViewRepresentable {
                 )
                 canvas.removeCover(for: frame)
                 return
+            }
+
+            // Never leave pendingPage wedged if all preparation attempts were exhausted (e.g. zero bounds).
+            if pendingPage?.navigation === page.navigation {
+                pendingPage = nil
+                preparation = nil
+                failedRequestID = session.navigationRequestID
+                session.errorBannerMessage = "Unable to finish preparing this EPUB section for display."
             }
         }
 
@@ -628,8 +750,16 @@ struct EPUBWebReaderView: NSViewRepresentable {
                     let inlineText = (dict["inlineText"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     Task { @MainActor [weak self] in
                         guard let self else { return }
-                        if let frag = resource.fragment,
-                           let extracted = await self.epubEngine.extractFootnoteText(archivePath: resource.archivePath, fragment: frag) {
+                        let extracted: (title: String?, text: String)?
+                        if let frag = resource.fragment {
+                            extracted = await self.epubEngine.extractFootnoteText(archivePath: resource.archivePath, fragment: frag)
+                        } else {
+                            extracted = nil
+                        }
+                        guard self.session.navigationRequestID == requestID,
+                              self.canvas?.displayedWebView === displayedWebView,
+                              self.pendingPage == nil else { return }
+                        if let frag = resource.fragment, let extracted {
                             self.session.presentedFootnote = FootnotePreview(
                                 title: extracted.title,
                                 text: extracted.text,

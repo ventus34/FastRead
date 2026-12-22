@@ -5,6 +5,22 @@ import ImageIO
 import UniformTypeIdentifiers
 
 public enum ExportService {
+    /// Runs blocking export work off the main actor while propagating structured task cancellation.
+    public static func runCancellable<T: Sendable>(
+        priority: TaskPriority = .userInitiated,
+        _ operation: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        let task = Task.detached(priority: priority) { () throws -> T in
+            try Task.checkCancellation()
+            return try operation()
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
     /// Verifies that the export destination will never overwrite the open source file or anything inside a source folder,
     /// using filesystem resource identity (handling case-insensitive APFS, symlinks, and non-existent new target paths).
     public static func validateDestination(_ destinationURL: URL, sourceDocumentURL: URL?) throws {

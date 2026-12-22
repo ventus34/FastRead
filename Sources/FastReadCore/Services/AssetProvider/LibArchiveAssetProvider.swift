@@ -43,8 +43,8 @@ public final class LibArchiveAssetProvider: AssetProvider, @unchecked Sendable {
         }
         self.indexByID = map
 
-        rawCache.totalCostLimit = 256 * 1024 * 1024
-        rawCache.countLimit = 128
+        rawCache.totalCostLimit = 64 * 1024 * 1024
+        rawCache.countLimit = 64
     }
 
     deinit {
@@ -114,13 +114,31 @@ public final class LibArchiveAssetProvider: AssetProvider, @unchecked Sendable {
             }
 
             if currentIdx == target.rawOrderIndex {
-                let data = try LibArchiveReader.readCurrentEntryData(
-                    archive: archive,
-                    maxBytes: limits.maxUncompressedEntrySize,
-                    entryPath: target.path
-                )
-                rawCache.setObject(data as NSData, forKey: target.path as NSString, cost: max(1, data.count))
-                return data
+                let validatedPath: String
+                do {
+                    validatedPath = try ZIPArchive.validateAndNormalizeArchivePath(rawPath)
+                } catch {
+                    resetStreamLocked()
+                    throw error
+                }
+                guard validatedPath == target.path else {
+                    resetStreamLocked()
+                    throw DocumentError.corruptedArchive(
+                        "Archive entry mismatch at index \(currentIdx): expected '\(target.path)', found '\(validatedPath)'"
+                    )
+                }
+                do {
+                    let data = try LibArchiveReader.readCurrentEntryData(
+                        archive: archive,
+                        maxBytes: limits.maxUncompressedEntrySize,
+                        entryPath: target.path
+                    )
+                    rawCache.setObject(data as NSData, forKey: target.path as NSString, cost: max(1, data.count))
+                    return data
+                } catch {
+                    resetStreamLocked()
+                    throw error
+                }
             }
 
             let skipRC = archive_read_data_skip(archive)

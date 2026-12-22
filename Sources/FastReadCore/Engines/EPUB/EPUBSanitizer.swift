@@ -20,11 +20,12 @@ public enum EPUBSanitizer {
         let strippedFragment = trimmed.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? trimmed
         let strippedQuery = strippedFragment.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? strippedFragment
         let decoded = strippedQuery.removingPercentEncoding ?? strippedQuery
-        guard !decoded.isEmpty else { return nil }
+        guard !decoded.isEmpty,
+              !decoded.contains("\0"),
+              !decoded.contains("\\") else { return nil }
 
-        // Block any external scheme or protocol-relative URL
-        let lower = decoded.lowercased()
-        if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("//") || lower.hasPrefix("data:") || lower.hasPrefix("javascript:") || lower.hasPrefix("file:") {
+        // Block any URI scheme (e.g. http:, https:, mailto:, ftp:, vbscript:, data:, javascript:, file:) or protocol-relative URL.
+        if decoded.hasPrefix("//") || hasURIScheme(decoded) {
             return nil
         }
 
@@ -142,9 +143,22 @@ public enum EPUBSanitizer {
                 continue
             }
 
-            if tagLower == "base" {
-                idx = skipTagEnd(in: html, from: cursor)
+            if tagLower == "base" || tagLower == "iframe" || tagLower == "object" || tagLower == "embed" || tagLower == "applet" {
+                if tagLower == "base" || tagLower == "embed" {
+                    idx = skipTagEnd(in: html, from: cursor)
+                } else {
+                    idx = skipRawOrContainerElement(named: tagLower, in: html, fromAttributesAt: cursor)
+                }
                 continue
+            }
+
+            if tagLower == "meta" {
+                let tagEnd = skipTagEnd(in: html, from: cursor)
+                let metaMarkup = decodeBasicEntities(String(html[lt..<tagEnd])).lowercased()
+                if metaMarkup.contains("http-equiv") && metaMarkup.contains("refresh") {
+                    idx = tagEnd
+                    continue
+                }
             }
 
             result.append("<")
@@ -231,9 +245,15 @@ public enum EPUBSanitizer {
                     if shouldStripAttribute(nameLower: attrLower) {
                         continue
                     }
+                    if attrLower == "style" && isDangerousCSSValue(rawValue) {
+                        continue
+                    }
                     if isURLAttribute(nameLower: attrLower) && isDangerousURLValue(rawValue) {
                         let q = quoteChar ?? "\""
                         result.append(" \(attrName)=\(q)#\(q)")
+                    } else if (tagLower == "animate" || tagLower == "set") && (attrLower == "to" || attrLower == "from" || attrLower == "values") && containsDangerousURLToken(rawValue) {
+                        let q = quoteChar ?? "\""
+                        result.append(" \(attrName)=\(q)\(q)")
                     } else if let q = quoteChar {
                         result.append(" \(attrName)=\(q)\(rawValue)\(q)")
                     } else {
@@ -276,6 +296,10 @@ public enum EPUBSanitizer {
     }
 
     private static func skipScriptElement(in html: String, fromAttributesAt start: String.Index) -> String.Index {
+        skipRawOrContainerElement(named: "script", in: html, fromAttributesAt: start)
+    }
+
+    private static func skipRawOrContainerElement(named tagLower: String, in html: String, fromAttributesAt start: String.Index) -> String.Index {
         var cursor = start
         let end = html.endIndex
         var activeQuote: Character?
@@ -307,14 +331,38 @@ public enum EPUBSanitizer {
 
         guard foundEndOfOpeningTag else { return end }
 
+        let escapedTag = NSRegularExpression.escapedPattern(for: tagLower)
         if let closeRange = html.range(
-            of: "</script\\s*>",
+            of: "</\(escapedTag)(?:\\s[^>]*)?>",
             options: [.regularExpression, .caseInsensitive],
             range: cursor..<end
         ) {
             return closeRange.upperBound
         }
         return end
+    }
+
+    private static func hasURIScheme(_ value: String) -> Bool {
+        var idx = value.startIndex
+        guard idx < value.endIndex else { return false }
+        let first = value[idx]
+        guard let firstScalar = first.unicodeScalars.first, first.unicodeScalars.count == 1,
+              (firstScalar.value >= 65 && firstScalar.value <= 90) || (firstScalar.value >= 97 && firstScalar.value <= 122) else {
+            return false
+        }
+        idx = value.index(after: idx)
+        while idx < value.endIndex {
+            let ch = value[idx]
+            if ch == ":" { return true }
+            if ch == "/" || ch == "?" || ch == "#" { return false }
+            guard let s = ch.unicodeScalars.first, ch.unicodeScalars.count == 1,
+                  (s.value >= 65 && s.value <= 90) || (s.value >= 97 && s.value <= 122) ||
+                  (s.value >= 48 && s.value <= 57) || s.value == 43 || s.value == 45 || s.value == 46 else {
+                return false
+            }
+            idx = value.index(after: idx)
+        }
+        return false
     }
 
     private static func isTagNameStart(_ ch: Character) -> Bool {
@@ -335,14 +383,15 @@ public enum EPUBSanitizer {
 
     private static func isURLAttribute(nameLower: String) -> Bool {
         switch nameLower {
-        case "href", "src", "xlink:href", "action", "formaction", "data":
+        case "href", "src", "xlink:href", "action", "formaction", "data",
+             "poster", "background", "srcset", "ping", "dynsrc", "lowsrc":
             return true
         default:
             return false
         }
     }
 
-    private static func isDangerousURLValue(_ rawValue: String) -> Bool {
+    private static func normalizeForSchemeCheck(_ rawValue: String) -> String {
         let decoded = decodeBasicEntities(rawValue)
         var cleaned = String()
         cleaned.reserveCapacity(decoded.count)
@@ -352,8 +401,43 @@ public enum EPUBSanitizer {
             }
             cleaned.unicodeScalars.append(scalar)
         }
-        let lower = cleaned.lowercased()
-        return lower.hasPrefix("javascript:") || lower.hasPrefix("vbscript:") || lower.hasPrefix("data:text/html")
+        return cleaned.lowercased()
+    }
+
+    private static func isDangerousURLValue(_ rawValue: String) -> Bool {
+        let lower = normalizeForSchemeCheck(rawValue)
+        if lower.hasPrefix("javascript:") || lower.hasPrefix("vbscript:") || lower.hasPrefix("data:text/html") {
+            return true
+        }
+        // Check comma-separated srcset candidates.
+        if rawValue.contains(",") {
+            for candidate in rawValue.split(separator: ",") {
+                let firstToken = candidate.split(whereSeparator: { $0.isWhitespace }).first.map(String.init) ?? ""
+                let tokenLower = normalizeForSchemeCheck(firstToken)
+                if tokenLower.hasPrefix("javascript:") || tokenLower.hasPrefix("vbscript:") || tokenLower.hasPrefix("data:text/html") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func containsDangerousURLToken(_ rawValue: String) -> Bool {
+        for part in rawValue.split(separator: ";") {
+            if isDangerousURLValue(String(part)) { return true }
+        }
+        return false
+    }
+
+    private static func isDangerousCSSValue(_ rawValue: String) -> Bool {
+        let lower = normalizeForSchemeCheck(rawValue)
+        return lower.contains("javascript:") || lower.contains("vbscript:") || lower.contains("data:text/html") || lower.contains("expression(")
+    }
+
+    public static func baseMIMEType(_ mime: String) -> String {
+        (mime.split(separator: ";", maxSplits: 1).first.map(String.init) ?? mime)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
     }
 
     public static func mimeType(forPath path: String, manifestType: String? = nil) -> String {
@@ -380,19 +464,159 @@ public enum EPUBSanitizer {
         }
     }
 
-    private static let inlineTagPattern = #"</?(?:span|em|strong|i|b|u|s|sub|sup|small|mark|abbr|cite|code|a|ruby|rb|rt|rp|bdi|bdo|wbr|font|ins|del|q|dfn|var|kbd|samp)\b(?:[^>"']|"[^"]*"|'[^']*')*>"#
+    private static let inlineTagNames: Set<String> = [
+        "span", "em", "strong", "i", "b", "u", "s", "sub", "sup", "small", "mark",
+        "abbr", "cite", "code", "a", "ruby", "rb", "rt", "rp", "bdi", "bdo", "wbr",
+        "font", "ins", "del", "q", "dfn", "var", "kbd", "samp"
+    ]
 
-    /// Extracts visible plain text from XHTML/HTML for search indexing, keeping inline-wrapped words intact.
+    private static let skippedElementNames: Set<String> = ["script", "style", "head", "template", "title"]
+
+    /// Linear-time removal of HTML comments and `<script>`/`<style>` blocks (no backtracking regexes).
+    public static func stripCommentsAndActiveBlocks(fromHTML html: String) -> String {
+        var output = String()
+        output.reserveCapacity(html.utf8.count)
+        var idx = html.startIndex
+        let end = html.endIndex
+
+        while idx < end {
+            guard let lt = html[idx..<end].firstIndex(of: "<") else {
+                output.append(contentsOf: html[idx..<end])
+                break
+            }
+            if lt > idx {
+                output.append(contentsOf: html[idx..<lt])
+            }
+            let rest = html[lt..<end]
+            if rest.hasPrefix("<!--") {
+                let searchFrom = html.index(lt, offsetBy: 4)
+                if let close = html.range(of: "-->", range: searchFrom..<end) {
+                    output.append(" ")
+                    idx = close.upperBound
+                } else {
+                    break
+                }
+                continue
+            }
+            let afterLT = html.index(after: lt)
+            if afterLT < end && isTagNameStart(html[afterLT]) {
+                var nameEnd = afterLT
+                while nameEnd < end && isTagNameChar(html[nameEnd]) {
+                    nameEnd = html.index(after: nameEnd)
+                }
+                let tagLower = html[afterLT..<nameEnd].lowercased()
+                if tagLower == "script" || tagLower == "style" {
+                    output.append(" ")
+                    idx = skipRawOrContainerElement(named: tagLower, in: html, fromAttributesAt: nameEnd)
+                    continue
+                }
+            }
+            output.append("<")
+            idx = afterLT
+        }
+        return output
+    }
+
+    /// Extracts visible plain text from XHTML/HTML in linear time (no ReDoS-prone regexes),
+    /// keeping inline-wrapped words intact (`<span>T</span>he` -> `The`).
     public static func extractPlainText(fromHTML html: String) -> String {
-        var text = html
-        text = text.replacingOccurrences(of: "(?s)<!--.*?-->", with: " ", options: .regularExpression)
-        text = text.replacingOccurrences(of: "(?is)<(script|style|head|template|title)\\b[^>]*>.*?</\\1\\s*>", with: " ", options: .regularExpression)
-        // Strip inline formatting tags without inserting spaces so words like `<span>T</span>he` stay `The`.
-        text = text.replacingOccurrences(of: inlineTagPattern, with: "", options: [.regularExpression, .caseInsensitive])
-        text = text.replacingOccurrences(of: #"<(?:[^>"']|"[^"]*"|'[^']*')+>"#, with: " ", options: .regularExpression)
-        text = decodeBasicEntities(text)
-        text = text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var raw = String()
+        raw.reserveCapacity(html.utf8.count)
+        var idx = html.startIndex
+        let end = html.endIndex
+
+        while idx < end {
+            guard let lt = html[idx..<end].firstIndex(of: "<") else {
+                raw.append(contentsOf: html[idx..<end])
+                break
+            }
+            if lt > idx {
+                raw.append(contentsOf: html[idx..<lt])
+            }
+            let rest = html[lt..<end]
+            if rest.hasPrefix("<!--") {
+                let searchFrom = html.index(lt, offsetBy: 4)
+                if let close = html.range(of: "-->", range: searchFrom..<end) {
+                    raw.append(" ")
+                    idx = close.upperBound
+                } else {
+                    break
+                }
+                continue
+            }
+            if rest.hasPrefix("<![CDATA[") {
+                let searchFrom = html.index(lt, offsetBy: 9)
+                if let close = html.range(of: "]]>", range: searchFrom..<end) {
+                    raw.append(contentsOf: html[searchFrom..<close.lowerBound])
+                    idx = close.upperBound
+                } else {
+                    raw.append(contentsOf: html[searchFrom..<end])
+                    break
+                }
+                continue
+            }
+            if rest.hasPrefix("<?") {
+                let searchFrom = html.index(lt, offsetBy: 2)
+                if let close = html.range(of: "?>", range: searchFrom..<end) {
+                    idx = close.upperBound
+                } else {
+                    break
+                }
+                continue
+            }
+            if rest.hasPrefix("<!") {
+                let searchFrom = html.index(lt, offsetBy: 2)
+                if let gt = html[searchFrom..<end].firstIndex(of: ">") {
+                    idx = html.index(after: gt)
+                } else {
+                    break
+                }
+                continue
+            }
+
+            let isClosing = rest.hasPrefix("</")
+            let nameStart = html.index(lt, offsetBy: isClosing ? 2 : 1)
+            guard nameStart < end, isTagNameStart(html[nameStart]) else {
+                raw.append("<")
+                idx = html.index(after: lt)
+                continue
+            }
+            var nameEnd = nameStart
+            while nameEnd < end && isTagNameChar(html[nameEnd]) {
+                nameEnd = html.index(after: nameEnd)
+            }
+            let tagLower = html[nameStart..<nameEnd].lowercased()
+            if !isClosing && skippedElementNames.contains(tagLower) {
+                raw.append(" ")
+                idx = skipRawOrContainerElement(named: tagLower, in: html, fromAttributesAt: nameEnd)
+                continue
+            }
+
+            let afterTag = skipTagEnd(in: html, from: nameEnd)
+            if !inlineTagNames.contains(tagLower) {
+                raw.append(" ")
+            }
+            idx = afterTag
+        }
+
+        let decoded = decodeBasicEntities(raw)
+        var normalized = String()
+        normalized.reserveCapacity(decoded.utf8.count)
+        var pendingSpace = false
+        var wroteAny = false
+        for ch in decoded {
+            if ch.isWhitespace {
+                if wroteAny { pendingSpace = true }
+            } else {
+                if pendingSpace {
+                    normalized.append(" ")
+                    pendingSpace = false
+                }
+                normalized.append(ch)
+                wroteAny = true
+            }
+        }
+        return normalized
     }
 
     public static func decodeBasicEntities(_ input: String) -> String {
@@ -409,15 +633,34 @@ public enum EPUBSanitizer {
                 continue
             }
             let afterAmp = input.index(after: idx)
+            let isNumeric = afterAmp < end && input[afterAmp] == "#"
             var semi = afterAmp
-            var steps = 0
-            while semi < end && input[semi] != ";" && input[semi] != "&" && !input[semi].isWhitespace && steps < 12 {
+            if isNumeric {
                 semi = input.index(after: semi)
-                steps += 1
+                let isHex = semi < end && (input[semi] == "x" || input[semi] == "X")
+                if isHex {
+                    semi = input.index(after: semi)
+                }
+                while semi < end {
+                    guard let s = input[semi].unicodeScalars.first, input[semi].unicodeScalars.count == 1 else { break }
+                    let v = s.value
+                    let valid = isHex
+                        ? ((v >= 48 && v <= 57) || (v >= 65 && v <= 70) || (v >= 97 && v <= 102))
+                        : (v >= 48 && v <= 57)
+                    if !valid { break }
+                    semi = input.index(after: semi)
+                }
+            } else {
+                var steps = 0
+                let maxNamedLen = 12
+                while semi < end && input[semi] != ";" && input[semi] != "&" && !input[semi].isWhitespace && steps < maxNamedLen {
+                    semi = input.index(after: semi)
+                    steps += 1
+                }
             }
             let hasSemicolon = (semi < end && input[semi] == ";")
             let token = String(input[afterAmp..<semi])
-            if let decoded = decodeEntityToken(token), hasSemicolon || token.hasPrefix("#") {
+            if let decoded = decodeEntityToken(token), hasSemicolon || isNumeric {
                 result.append(decoded)
                 idx = hasSemicolon ? input.index(after: semi) : semi
             } else {
@@ -455,15 +698,17 @@ public enum EPUBSanitizer {
 
     private static func decodeEntityToken(_ token: String) -> Character? {
         if token.hasPrefix("#x") || token.hasPrefix("#X") {
-            let hex = token.dropFirst(2)
-            if let code = UInt32(hex, radix: 16), let scalar = UnicodeScalar(code) {
+            let trimmed = token.dropFirst(2).drop(while: { $0 == "0" })
+            let hex = trimmed.isEmpty && token.count > 2 ? "0" : String(trimmed)
+            if hex.count <= 8, let code = UInt32(hex, radix: 16), let scalar = UnicodeScalar(code) {
                 return Character(scalar)
             }
             return nil
         }
         if token.hasPrefix("#") {
-            let dec = token.dropFirst()
-            if let code = UInt32(dec, radix: 10), let scalar = UnicodeScalar(code) {
+            let trimmed = token.dropFirst().drop(while: { $0 == "0" })
+            let dec = trimmed.isEmpty && token.count > 1 ? "0" : String(trimmed)
+            if dec.count <= 10, let code = UInt32(dec, radix: 10), let scalar = UnicodeScalar(code) {
                 return Character(scalar)
             }
             return nil

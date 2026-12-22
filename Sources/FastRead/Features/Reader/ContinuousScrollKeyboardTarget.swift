@@ -14,16 +14,35 @@ struct ContinuousScrollKeyboardTarget: NSViewRepresentable {
 
     func updateNSView(_ view: TargetView, context: Context) {
         view.reduceMotion = reduceMotion
+        if view.session !== session {
+            view.session?.unregisterContinuousKeyboardScrollHandler(ownerID: view.ownerID)
+            view.session = session
+            if view.window != nil {
+                view.bindHandler()
+            }
+        }
+    }
+
+    static func dismantleNSView(_ view: TargetView, coordinator: ()) {
+        view.session?.unregisterContinuousKeyboardScrollHandler(ownerID: view.ownerID)
     }
 
     final class TargetView: NSView {
+        let ownerID = UUID()
         weak var session: ReaderSession?
         var reduceMotion = false
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            guard window != nil else { return }
-            session?.continuousKeyboardScrollHandler = { [weak self] delta, byPage in
+            if window == nil {
+                session?.unregisterContinuousKeyboardScrollHandler(ownerID: ownerID)
+            } else {
+                bindHandler()
+            }
+        }
+
+        func bindHandler() {
+            session?.registerContinuousKeyboardScrollHandler(ownerID: ownerID) { [weak self] delta, byPage in
                 self?.scroll(delta: delta, byPage: byPage) ?? false
             }
         }

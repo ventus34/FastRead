@@ -121,7 +121,7 @@ public final class FolderAssetProvider: AssetProvider, @unchecked Sendable {
         guard fileURLs.indices.contains(index) else {
             throw DocumentError.missingResource("Page index \(index)")
         }
-        return try Data(contentsOf: fileURLs[index], options: .mappedIfSafe)
+        return try Data(contentsOf: fileURLs[index])
     }
 
     public func readRawData(forAssetID assetID: String) throws -> Data {
@@ -139,8 +139,9 @@ public final class FolderAssetProvider: AssetProvider, @unchecked Sendable {
         ) else { return nil }
         return children.first { item in
             guard item.lastPathComponent.lowercased() == "comicinfo.xml",
-                  let vals = try? item.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  let vals = try? item.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
                   vals.isRegularFile == true,
+                  vals.isSymbolicLink != true,
                   (vals.fileSize ?? 0) <= 2 * 1024 * 1024 else { return false }
             return true
         }

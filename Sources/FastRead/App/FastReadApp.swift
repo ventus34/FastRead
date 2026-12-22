@@ -91,6 +91,7 @@ final class FastReadAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSWindow.allowsAutomaticWindowTabbing = true
+        CanvasSupport.cleanupStaleDragFiles()
 
         // Support CLI invocations like `fastread book.pdf`
         let cliArgs = CommandLine.arguments.dropFirst()
@@ -108,23 +109,29 @@ final class FastReadAppDelegate: NSObject, NSApplicationDelegate {
             for url in cliURLs {
                 enqueueOpen(url, formatHint: nil)
             }
-        } else if AppPreferences.shared.data.reopenLastSession && !didLaunchWithExternalURLs {
-            let prefs = AppPreferences.shared.data
-            for path in prefs.lastOpenDocumentPaths {
-                var targetURL = URL(fileURLWithPath: path)
-                if let bookmark = prefs.lastOpenDocumentBookmarks[path] {
-                    var stale = false
-                    if let resolved = try? URL(
-                        resolvingBookmarkData: bookmark,
-                        options: [.withSecurityScope],
-                        relativeTo: nil,
-                        bookmarkDataIsStale: &stale
-                    ) {
-                        targetURL = resolved
+        } else if AppPreferences.shared.data.reopenLastSession {
+            // Defer to the next main RunLoop turn so Finder open-URL events on cold launch set `didLaunchWithExternalURLs` first.
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, !self.didLaunchWithExternalURLs else { return }
+                    let prefs = AppPreferences.shared.data
+                    for path in prefs.lastOpenDocumentPaths {
+                        var targetURL = URL(fileURLWithPath: path)
+                        if let bookmark = prefs.lastOpenDocumentBookmarks[path] {
+                            var stale = false
+                            if let resolved = try? URL(
+                                resolvingBookmarkData: bookmark,
+                                options: [.withSecurityScope],
+                                relativeTo: nil,
+                                bookmarkDataIsStale: &stale
+                            ) {
+                                targetURL = resolved
+                            }
+                        }
+                        if FileManager.default.fileExists(atPath: targetURL.path) {
+                            self.enqueueOpen(targetURL, formatHint: nil)
+                        }
                     }
-                }
-                if FileManager.default.fileExists(atPath: targetURL.path) {
-                    enqueueOpen(targetURL, formatHint: nil)
                 }
             }
         }
@@ -165,6 +172,8 @@ final class FastReadAppDelegate: NSObject, NSApplicationDelegate {
         prefs.lastOpenDocumentPaths = paths
         prefs.lastOpenDocumentBookmarks = bookmarks
         AppPreferences.shared.data = prefs
+        AppPreferences.shared.flushNow()
+        CanvasSupport.clearDragFiles()
 
         Task { @MainActor in
             await ActiveSessionRegistry.shared.flushAllNow()

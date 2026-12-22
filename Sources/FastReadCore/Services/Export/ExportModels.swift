@@ -98,6 +98,20 @@ public struct EdgeInsetsPx: Codable, Sendable, Equatable {
         self.right = max(0, right)
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case top, left, bottom, right
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            top: try c.decodeIfPresent(Int.self, forKey: .top) ?? 0,
+            left: try c.decodeIfPresent(Int.self, forKey: .left) ?? 0,
+            bottom: try c.decodeIfPresent(Int.self, forKey: .bottom) ?? 0,
+            right: try c.decodeIfPresent(Int.self, forKey: .right) ?? 0
+        )
+    }
+
     public static let zero = EdgeInsetsPx()
 }
 
@@ -108,10 +122,24 @@ public struct RGBAColor: Codable, Sendable, Equatable {
     public var alpha: Double
 
     public init(red: Double, green: Double, blue: Double, alpha: Double = 1.0) {
-        self.red = min(1, max(0, red))
-        self.green = min(1, max(0, green))
-        self.blue = min(1, max(0, blue))
-        self.alpha = min(1, max(0, alpha))
+        self.red = red.isFinite ? min(1, max(0, red)) : 0
+        self.green = green.isFinite ? min(1, max(0, green)) : 0
+        self.blue = blue.isFinite ? min(1, max(0, blue)) : 0
+        self.alpha = alpha.isFinite ? min(1, max(0, alpha)) : 1
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case red, green, blue, alpha
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            red: try c.decodeIfPresent(Double.self, forKey: .red) ?? 0,
+            green: try c.decodeIfPresent(Double.self, forKey: .green) ?? 0,
+            blue: try c.decodeIfPresent(Double.self, forKey: .blue) ?? 0,
+            alpha: try c.decodeIfPresent(Double.self, forKey: .alpha) ?? 1
+        )
     }
 
     public static let white = RGBAColor(red: 1, green: 1, blue: 1, alpha: 1)
@@ -160,27 +188,49 @@ public enum ExportNaming {
             cleaned.removeFirst()
         }
         cleaned = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+        if cleaned.utf8.count > 120 {
+            var truncated = ""
+            var bytes = 0
+            for ch in cleaned {
+                let chBytes = ch.utf8.count
+                if bytes + chBytes > 120 { break }
+                truncated.append(ch)
+                bytes += chBytes
+            }
+            cleaned = truncated.trimmingCharacters(in: CharacterSet(charactersIn: " ._"))
+        }
         return cleaned.isEmpty ? "Book" : cleaned
+    }
+
+    private static func cleanExtension(_ ext: String) -> String {
+        ext.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "")
+            .replacingOccurrences(of: "\\", with: "")
+            .replacingOccurrences(of: "\0", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
     }
 
     public static func singlePageFilename(bookTitle: String, oneBasedPage: Int, fileExtension: String) -> String {
         let name = sanitizeBookTitle(bookTitle)
+        let ext = cleanExtension(fileExtension)
         let padded = String(format: "%04d", max(1, oneBasedPage))
-        return fileExtension.isEmpty ? "\(name)_p\(padded)" : "\(name)_p\(padded).\(fileExtension)"
+        return ext.isEmpty ? "\(name)_p\(padded)" : "\(name)_p\(padded).\(ext)"
     }
 
     /// Logical page numbers in filename (e.g. `Book_Name_p0042-0043.png`) regardless of RTL/LTR visual placement.
     public static func spreadFilename(bookTitle: String, logicalFirstOneBased: Int, logicalSecondOneBased: Int, fileExtension: String) -> String {
         let name = sanitizeBookTitle(bookTitle)
+        let ext = cleanExtension(fileExtension)
         let p1 = String(format: "%04d", max(1, logicalFirstOneBased))
         let p2 = String(format: "%04d", max(1, logicalSecondOneBased))
-        return fileExtension.isEmpty ? "\(name)_p\(p1)-\(p2)" : "\(name)_p\(p1)-\(p2).\(fileExtension)"
+        return ext.isEmpty ? "\(name)_p\(p1)-\(p2)" : "\(name)_p\(p1)-\(p2).\(ext)"
     }
 
     public static func illustrationFilename(bookTitle: String, oneBasedIndex: Int, fileExtension: String) -> String {
         let name = sanitizeBookTitle(bookTitle)
+        let ext = cleanExtension(fileExtension)
         let padded = String(format: "%03d", max(1, oneBasedIndex))
-        return fileExtension.isEmpty ? "\(name)_illustration_\(padded)" : "\(name)_illustration_\(padded).\(fileExtension)"
+        return ext.isEmpty ? "\(name)_illustration_\(padded)" : "\(name)_illustration_\(padded).\(ext)"
     }
 
     public static func uniqueFileURL(in directory: URL, filename: String) -> URL {

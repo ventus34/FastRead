@@ -6,6 +6,7 @@ import Observation
 final class IllustrationBrowserState {
     private(set) var items: [IllustrationItem]?
     private(set) var index = 0
+    private(set) var loadError: String?
     var showsGrid = false
     var hidesSmallImages = false {
         didSet { applyFilters() }
@@ -26,11 +27,17 @@ final class IllustrationBrowserState {
     func load(from source: IllustrationSource) async {
         guard items == nil else { return }
         let loaded: [IllustrationItem]
-        switch source {
-        case .epub(let epub):
-            loaded = await epub.illustrations()
-        case .pdf(let pdf):
-            loaded = await pdf.illustrations()
+        loadError = nil
+        do {
+            switch source {
+            case .epub(let epub):
+                loaded = await epub.illustrations()
+            case .pdf(let pdf):
+                loaded = try await pdf.illustrations()
+            }
+        } catch {
+            if !Task.isCancelled { loadError = error.localizedDescription }
+            return
         }
         guard !Task.isCancelled else { return }
         allItems = loaded

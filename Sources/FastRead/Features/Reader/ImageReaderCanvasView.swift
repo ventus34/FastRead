@@ -227,10 +227,19 @@ struct ImageReaderCanvasView: View {
                     GeometryReader { pageGeo in
                         Color.clear
                             .onAppear {
-                                pageFrames[pageIndex] = pageGeo.frame(in: .named("ImageCanvasSpace"))
+                                if isLoupeActive || !session.layout.isContinuousScroll {
+                                    pageFrames[pageIndex] = pageGeo.frame(in: .named("ImageCanvasSpace"))
+                                }
                             }
                             .onChange(of: pageGeo.frame(in: .named("ImageCanvasSpace"))) { _, newFrame in
-                                pageFrames[pageIndex] = newFrame
+                                if isLoupeActive || !session.layout.isContinuousScroll {
+                                    pageFrames[pageIndex] = newFrame
+                                }
+                            }
+                            .onChange(of: isLoupeActive) { _, active in
+                                if active {
+                                    pageFrames[pageIndex] = pageGeo.frame(in: .named("ImageCanvasSpace"))
+                                }
                             }
                     }
                 )
@@ -254,8 +263,7 @@ struct ImageReaderCanvasView: View {
                         session.toggleWideSpreadOverride(for: pageIndex)
                     }
                     Button("Toggle Bookmark") {
-                        session.jumpToPage(pageIndex)
-                        session.toggleBookmark()
+                        session.toggleBookmark(forPage: pageIndex)
                     }
                 }
         } else if failedPages.contains(pageIndex) {
@@ -294,17 +302,14 @@ struct ImageReaderCanvasView: View {
     }
 
     private func toggleDoubleClickZoom() {
-        if session.zoomMode == .originalSize {
-            session.zoomMode = (session.layout == .webtoon) ? .fitWidth : .fitPage
-        } else {
-            session.zoomMode = .originalSize
-        }
+        CanvasSupport.toggleDoubleClickZoom(for: session)
     }
 
     // Size both halves as one illustration, even with slightly different scan sizes.
     private func joinedPageHeight(_ spread: PageSpread, viewportSize: CGSize, scale: Double?) -> CGFloat? {
         guard session.isJoinedSpread(spread), case .pair(let a, let b) = spread,
-              let first = displayImage(at: a), let second = displayImage(at: b) else { return nil }
+              let first = displayImage(at: a), let second = displayImage(at: b),
+              first.size.height > 0, second.size.height > 0 else { return nil }
         let height = max(first.size.height, second.size.height)
         let width = height * (first.size.width / first.size.height + second.size.width / second.size.height)
         return computeTargetSize(
@@ -380,15 +385,7 @@ struct ImageReaderCanvasView: View {
     }
 
     private func buildCroppedImage(from nsImage: NSImage, normRect: CGRect) -> NSImage? {
-        guard let cg = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
-        let pxRect = CGRect(
-            x: normRect.origin.x * Double(cg.width),
-            y: normRect.origin.y * Double(cg.height),
-            width: normRect.size.width * Double(cg.width),
-            height: normRect.size.height * Double(cg.height)
-        ).integral
-        guard !pxRect.isEmpty, let cropped = cg.cropping(to: pxRect) else { return nil }
-        return NSImage(cgImage: cropped, size: NSSize(width: cropped.width, height: cropped.height))
+        CanvasSupport.buildCroppedImage(from: nsImage, normRect: normRect)
     }
 
     private func refreshCrops() {
@@ -450,17 +447,14 @@ struct ImageReaderCanvasView: View {
     }
 
     private func computeMissingCropRectsForLoadedPages() {
-        let missing: [(Int, NSImage)] = loadedImages.compactMap { idx, nsImg in
-            cropRects[idx] == nil ? (idx, nsImg) : nil
+        let missing: [(Int, CGImage)] = loadedImages.compactMap { idx, nsImg in
+            guard cropRects[idx] == nil,
+                  let cg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+            return (idx, cg)
         }
         guard !missing.isEmpty else { return }
         Task.detached(priority: .userInitiated) {
-            var computed: [(Int, CGRect)] = []
-            for (idx, nsImg) in missing {
-                if let cg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                    computed.append((idx, ImageDecoder.detectWhiteMarginCropRect(for: cg)))
-                }
-            }
+            let computed = missing.map { ($0.0, ImageDecoder.detectWhiteMarginCropRect(for: $0.1)) }
             await MainActor.run {
                 let keep = keepRange(around: session.currentPageIndex)
                 for (idx, rect) in computed where keep.contains(idx) {
@@ -585,9 +579,7 @@ struct ImageReaderCanvasView: View {
     private func copyPageToClipboard(pageIndex: Int) {
         Task {
             if let cg = try? await session.renderExportImage(forPage: pageIndex) {
-                let nsImg = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.writeObjects([nsImg])
+                CanvasSupport.copyCGImageToClipboard(cg)
             }
         }
     }

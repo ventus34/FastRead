@@ -12,6 +12,8 @@ public actor EPUBDocumentEngine {
     private var cachedIllustrations: [IllustrationItem]?
     private var cachedIllustrationReferenceCount: Int?
     private var dimensionsCache: [Int: PixelDimensions] = [:]
+    private var plainTextCache: [String: String] = [:]
+    private lazy var tocTitleByHref: [String: String] = Self.buildTOCTitleMap(from: package.toc)
 
     public init(url: URL, cache: ImageCache = ImageCache(), limits: ZIPSecurityLimits = .default) throws {
         let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
@@ -77,14 +79,19 @@ public actor EPUBDocumentEngine {
         return names.sorted { NaturalSort.compare($0, $1) == .orderedAscending }
     }
 
-    public func illustrationReferenceCount() -> Int {
+    public func illustrationReferenceCount() async -> Int {
         if let cachedIllustrations {
             return cachedIllustrations.count
         }
         if let cachedIllustrationReferenceCount {
             return cachedIllustrationReferenceCount
         }
-        let count = EPUBIllustrationExtractor.countIllustrationReferences(package: package, archive: archive)
+        let pkg = package
+        let zip = archive
+        // Scan off the actor executor so webResource/search remain responsive.
+        let count = await Task.detached(priority: .utility) {
+            EPUBIllustrationExtractor.countIllustrationReferences(package: pkg, archive: zip)
+        }.value
         cachedIllustrationReferenceCount = count
         return count
     }
@@ -92,12 +99,16 @@ public actor EPUBDocumentEngine {
     public func illustrations(
         hideSmallOrnaments: Bool = false,
         hideDuplicates: Bool = false
-    ) -> [IllustrationItem] {
+    ) async -> [IllustrationItem] {
         let all: [IllustrationItem]
         if let cachedIllustrations {
             all = cachedIllustrations
         } else {
-            let extracted = EPUBIllustrationExtractor.extractIllustrations(package: package, archive: archive)
+            let pkg = package
+            let zip = archive
+            let extracted = await Task.detached(priority: .userInitiated) {
+                EPUBIllustrationExtractor.extractIllustrations(package: pkg, archive: zip)
+            }.value
             cachedIllustrations = extracted
             all = extracted
         }
@@ -124,14 +135,15 @@ public actor EPUBDocumentEngine {
             throw DocumentError.missingResource(normalized)
         }
         var raw = try archive.readEntryData(entry)
-        if let obfuscation = package.obfuscatedResources[entry.path],
+        if let obfuscation = package.obfuscatedResources[entry.path.lowercased()],
            let uid = package.uniqueIdentifier {
             raw = Self.deobfuscateFont(raw, method: obfuscation, uniqueIdentifier: uid)
         }
         let manifestType = package.manifestByHref[entry.path]?.mediaType
         let mime = EPUBSanitizer.mimeType(forPath: entry.path, manifestType: manifestType)
+        let baseMIME = EPUBSanitizer.baseMIMEType(mime)
 
-        if mime == "application/xhtml+xml" || mime == "text/html" {
+        if baseMIME == "application/xhtml+xml" || baseMIME == "text/html" || baseMIME == "image/svg+xml" {
             let html = String(data: raw, encoding: .utf8) ?? String(data: raw, encoding: .isoLatin1) ?? ""
             let sanitized = EPUBSanitizer.sanitizeHTML(html)
             return (Data(sanitized.utf8), mime)
@@ -149,50 +161,227 @@ public actor EPUBDocumentEngine {
             return nil
         }
 
-        let escapedID = NSRegularExpression.escapedPattern(for: fragment)
-        let openPattern = #"(?is)<([a-z0-9:_-]+)\b[^>]*\b(?:id|name)\s*=\s*(["'])"# + escapedID + #"\2[^>]*>"#
-        guard let regex = try? NSRegularExpression(pattern: openPattern, options: []),
-              let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..<html.endIndex, in: html)),
-              let tagRange = Range(match.range(at: 1), in: html),
-              let fullOpenRange = Range(match.range, in: html) else {
+        guard let match = Self.findOpeningTag(in: html, matchingID: fragment) else {
             return nil
         }
 
-        let tagName = String(html[tagRange])
-        if html[fullOpenRange].hasSuffix("/>") {
-            return nil
-        }
-
-        let slice = Self.extractBalancedElementSlice(html: html, tagName: tagName, afterOpenTag: fullOpenRange.upperBound)
+        let slice = Self.extractBalancedElementSlice(html: html, tagName: match.tagName, afterOpenTag: match.afterOpenTag)
         let plain = EPUBSanitizer.extractPlainText(fromHTML: slice)
         guard !plain.isEmpty else { return nil }
-        let title = buildTOCTitleMap()[normalized]
-        return (title: title, text: plain)
+        return (title: tocTitleByHref[normalized], text: plain)
     }
 
-    private static func extractBalancedElementSlice(html: String, tagName: String, afterOpenTag: String.Index) -> String {
-        let escapedTag = NSRegularExpression.escapedPattern(for: tagName)
-        let tokenPattern = "(?is)</?\(escapedTag)\\b[^>]*>"
-        guard let regex = try? NSRegularExpression(pattern: tokenPattern, options: []) else {
-            return String(html[afterOpenTag...].prefix(1200))
+    private static func isASCIIAlpha(_ ch: Character) -> Bool {
+        guard let s = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else { return false }
+        return (s.value >= 65 && s.value <= 90) || (s.value >= 97 && s.value <= 122)
+    }
+
+    private static func isTagNameChar(_ ch: Character) -> Bool {
+        guard let s = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else { return false }
+        let v = s.value
+        return (v >= 65 && v <= 90) || (v >= 97 && v <= 122) || (v >= 48 && v <= 57) || v == 58 || v == 95 || v == 45
+    }
+
+    /// Skips comments, CDATA, processing instructions, and declarations starting at `lt`.
+    private static func skipMarkupNonTag(in html: String, from lt: String.Index) -> String.Index? {
+        let end = html.endIndex
+        let rest = html[lt..<end]
+        if rest.hasPrefix("<!--") {
+            let searchFrom = html.index(lt, offsetBy: 4)
+            return html.range(of: "-->", range: searchFrom..<end)?.upperBound ?? end
         }
-        let searchRange = NSRange(afterOpenTag..<html.endIndex, in: html)
-        var depth = 1
-        var endIndex = html.endIndex
-        for m in regex.matches(in: html, range: searchRange) {
-            guard let r = Range(m.range, in: html) else { continue }
-            let token = html[r]
-            if token.hasPrefix("</") {
-                depth -= 1
-                if depth == 0 {
-                    endIndex = r.lowerBound
+        if rest.hasPrefix("<![CDATA[") {
+            let searchFrom = html.index(lt, offsetBy: 9)
+            return html.range(of: "]]>", range: searchFrom..<end)?.upperBound ?? end
+        }
+        if rest.hasPrefix("<?") {
+            let searchFrom = html.index(lt, offsetBy: 2)
+            return html.range(of: "?>", range: searchFrom..<end)?.upperBound ?? end
+        }
+        if rest.hasPrefix("<!") {
+            let searchFrom = html.index(lt, offsetBy: 2)
+            if let gt = html[searchFrom..<end].firstIndex(of: ">") {
+                return html.index(after: gt)
+            }
+            return end
+        }
+        return nil
+    }
+
+    /// Linear, quote-aware search for the opening tag whose `id` or `name` attribute equals `fragment`.
+    private static func findOpeningTag(in html: String, matchingID fragment: String) -> (tagName: String, afterOpenTag: String.Index)? {
+        var idx = html.startIndex
+        let end = html.endIndex
+
+        while idx < end {
+            guard let lt = html[idx..<end].firstIndex(of: "<") else { return nil }
+            if let next = skipMarkupNonTag(in: html, from: lt) {
+                idx = next
+                continue
+            }
+
+            let afterLT = html.index(after: lt)
+            guard afterLT < end, isASCIIAlpha(html[afterLT]) else {
+                idx = afterLT
+                continue
+            }
+
+            var cursor = afterLT
+            while cursor < end && isTagNameChar(html[cursor]) {
+                cursor = html.index(after: cursor)
+            }
+            let tagName = String(html[afterLT..<cursor])
+
+            var matchedID = false
+            var selfClosing = false
+            var afterOpenTag: String.Index?
+
+            while cursor < end {
+                let ch = html[cursor]
+                if ch == ">" {
+                    afterOpenTag = html.index(after: cursor)
                     break
                 }
-            } else if !token.hasSuffix("/>") {
-                depth += 1
+                if ch == "/" {
+                    let next = html.index(after: cursor)
+                    if next < end && html[next] == ">" {
+                        selfClosing = true
+                        afterOpenTag = html.index(after: next)
+                        break
+                    }
+                    cursor = next
+                    continue
+                }
+                if ch.isWhitespace {
+                    cursor = html.index(after: cursor)
+                    continue
+                }
+
+                let attrNameStart = cursor
+                while cursor < end {
+                    let c = html[cursor]
+                    if c.isWhitespace || c == "=" || c == ">" || c == "/" || c == "\"" || c == "'" { break }
+                    cursor = html.index(after: cursor)
+                }
+                if cursor == attrNameStart {
+                    cursor = html.index(after: cursor)
+                    continue
+                }
+                let attrLower = html[attrNameStart..<cursor].lowercased()
+
+                var wsCursor = cursor
+                while wsCursor < end && html[wsCursor].isWhitespace {
+                    wsCursor = html.index(after: wsCursor)
+                }
+                guard wsCursor < end && html[wsCursor] == "=" else {
+                    cursor = wsCursor
+                    continue
+                }
+
+                var valCursor = html.index(after: wsCursor)
+                while valCursor < end && html[valCursor].isWhitespace {
+                    valCursor = html.index(after: valCursor)
+                }
+                let rawValue: String
+                if valCursor < end && (html[valCursor] == "\"" || html[valCursor] == "'") {
+                    let q = html[valCursor]
+                    let vStart = html.index(after: valCursor)
+                    var vEnd = vStart
+                    while vEnd < end && html[vEnd] != q {
+                        vEnd = html.index(after: vEnd)
+                    }
+                    rawValue = String(html[vStart..<vEnd])
+                    cursor = vEnd < end ? html.index(after: vEnd) : end
+                } else {
+                    let vStart = valCursor
+                    var vEnd = vStart
+                    while vEnd < end {
+                        let vc = html[vEnd]
+                        if vc.isWhitespace || vc == ">" { break }
+                        if vc == "/" {
+                            let afterSlash = html.index(after: vEnd)
+                            if afterSlash < end && html[afterSlash] == ">" { break }
+                        }
+                        vEnd = html.index(after: vEnd)
+                    }
+                    rawValue = String(html[vStart..<vEnd])
+                    cursor = vEnd
+                }
+
+                if (attrLower == "id" || attrLower == "name") &&
+                    (rawValue == fragment || EPUBSanitizer.decodeBasicEntities(rawValue) == fragment) {
+                    matchedID = true
+                }
             }
+
+            guard let afterOpenTag else { return nil }
+            if matchedID {
+                return selfClosing ? nil : (tagName: tagName, afterOpenTag: afterOpenTag)
+            }
+            idx = afterOpenTag
         }
-        return String(html[afterOpenTag..<endIndex])
+        return nil
+    }
+
+    /// Scans forward respecting quotes, markup blocks, and bare `<` in prose so tag balancing stays accurate.
+    private static func extractBalancedElementSlice(html: String, tagName: String, afterOpenTag: String.Index) -> String {
+        let targetLower = tagName.lowercased()
+        var idx = afterOpenTag
+        let end = html.endIndex
+        var depth = 1
+
+        while idx < end {
+            guard let lt = html[idx..<end].firstIndex(of: "<") else { break }
+            if let next = skipMarkupNonTag(in: html, from: lt) {
+                idx = next
+                continue
+            }
+            let rest = html[lt..<end]
+            let isClosing = rest.hasPrefix("</")
+            let nameStart = html.index(lt, offsetBy: isClosing ? 2 : 1)
+            guard nameStart < end, isASCIIAlpha(html[nameStart]) else {
+                idx = html.index(after: lt)
+                continue
+            }
+            var nameEnd = nameStart
+            while nameEnd < end {
+                let ch = html[nameEnd]
+                if ch.isWhitespace || ch == ">" || ch == "/" { break }
+                nameEnd = html.index(after: nameEnd)
+            }
+            let scannedTag = html[nameStart..<nameEnd].lowercased()
+
+            var cursor = nameEnd
+            var activeQuote: Character?
+            var prevNonWS: Character = " "
+            var gtIndex: String.Index?
+            while cursor < end {
+                let ch = html[cursor]
+                if let q = activeQuote {
+                    if ch == q { activeQuote = nil }
+                } else if ch == "\"" || ch == "'" {
+                    activeQuote = ch
+                } else if ch == ">" {
+                    gtIndex = cursor
+                    break
+                }
+                if !ch.isWhitespace { prevNonWS = ch }
+                cursor = html.index(after: cursor)
+            }
+            guard let gt = gtIndex else { break }
+            if scannedTag == targetLower {
+                if isClosing {
+                    depth -= 1
+                    if depth == 0 {
+                        return String(html[afterOpenTag..<lt])
+                    }
+                } else if prevNonWS != "/" {
+                    depth += 1
+                }
+            }
+            idx = html.index(after: gt)
+        }
+        return String(html[afterOpenTag...].prefix(2000))
     }
 
     public static func deobfuscateFont(
@@ -340,35 +529,43 @@ public actor EPUBDocumentEngine {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, maxResults > 0 else { return [] }
 
-        let chapterTitleByHref = buildTOCTitleMap()
+        let chapterTitleMap = tocTitleByHref
         var results: [SearchResult] = []
 
         for spineItem in package.spine {
             if Task.isCancelled { break }
-            guard let entry = archive.entry(for: spineItem.href),
-                  let data = try? archive.readEntryData(entry),
-                  let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
-                continue
+            let plain: String
+            if let cached = plainTextCache[spineItem.href] {
+                plain = cached
+            } else {
+                guard let entry = archive.entry(for: spineItem.href),
+                      let data = try? archive.readEntryData(entry),
+                      let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+                    continue
+                }
+                let extracted = EPUBSanitizer.extractPlainText(fromHTML: EPUBSanitizer.sanitizeHTML(html))
+                plainTextCache[spineItem.href] = extracted
+                plain = extracted
             }
-
-            let plain = EPUBSanitizer.extractPlainText(fromHTML: html)
             guard !plain.isEmpty else { continue }
 
             let textLength = plain.utf16.count
             var occurrences: [Data: Int] = [:]
             var searchStart = plain.startIndex
+            var runningUTF16Offset = 0
             while let range = plain.range(of: trimmed, options: [.caseInsensitive, .diacriticInsensitive], range: searchStart..<plain.endIndex) {
                 if Task.isCancelled { return results }
                 let match = String(plain[range])
                 let literal = Data(match.utf8)
                 let occurrence = occurrences[literal, default: 0]
                 occurrences[literal] = occurrence + 1
-                let offset = plain.utf16.distance(from: plain.utf16.startIndex, to: range.lowerBound)
-                let progression = Double(offset) / Double(textLength)
+                runningUTF16Offset += plain.utf16.distance(from: searchStart, to: range.lowerBound)
+                let progression = Double(runningUTF16Offset) / Double(textLength)
+                runningUTF16Offset += plain.utf16.distance(from: range.lowerBound, to: range.upperBound)
                 let sStart = plain.index(range.lowerBound, offsetBy: -35, limitedBy: plain.startIndex) ?? plain.startIndex
                 let sEnd = plain.index(range.upperBound, offsetBy: 55, limitedBy: plain.endIndex) ?? plain.endIndex
                 let snippet = String(plain[sStart..<sEnd])
-                let title = chapterTitleByHref[spineItem.href] ?? "Section \(spineItem.index + 1)"
+                let title = chapterTitleMap[spineItem.href] ?? "Section \(spineItem.index + 1)"
 
                 results.append(
                     SearchResult(
@@ -392,7 +589,7 @@ public actor EPUBDocumentEngine {
         return results
     }
 
-    private func buildTOCTitleMap() -> [String: String] {
+    private static func buildTOCTitleMap(from toc: [TOCItem]) -> [String: String] {
         var map: [String: String] = [:]
         func walk(_ list: [TOCItem]) {
             for item in list {
@@ -402,7 +599,7 @@ public actor EPUBDocumentEngine {
                 walk(item.children)
             }
         }
-        walk(package.toc)
+        walk(toc)
         return map
     }
 }

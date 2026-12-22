@@ -89,16 +89,9 @@ public final class ReaderSession {
     }
     public var layout: ReadingLayout {
         didSet {
-            if !capabilities.supportsDoublePage && layout == .doublePage {
-                layout = .singlePage
-                return
-            }
-            if !capabilities.supportsContinuous && layout == .continuous {
-                layout = .singlePage
-                return
-            }
-            if !capabilities.supportsWebtoon && layout == .webtoon {
-                layout = .continuous
+            let normalized = Self.normalizeLayout(layout, capabilities: capabilities)
+            if layout != normalized {
+                layout = normalized
                 return
             }
             if oldValue != layout {
@@ -131,6 +124,7 @@ public final class ReaderSession {
     }
     public var wideSpreadOverrides: [Int: Bool] {
         didSet {
+            guard oldValue != wideSpreadOverrides else { return }
             replanSpreadsPreservingPosition()
             scheduleSave()
         }
@@ -166,7 +160,9 @@ public final class ReaderSession {
         didSet {
             if oldValue != usePerDocumentTypography {
                 if !usePerDocumentTypography {
+                    isSyncingGlobalTypography = true
                     typography = preferences.data.globalTypography
+                    isSyncingGlobalTypography = false
                 }
                 scheduleSave()
             }
@@ -174,10 +170,12 @@ public final class ReaderSession {
     }
     public var typography: TypographySettings {
         didSet {
+            guard !isSyncingGlobalTypography else { return }
             if !usePerDocumentTypography {
                 preferences.data.globalTypography = typography
+            } else {
+                scheduleSave()
             }
-            scheduleSave()
         }
     }
 
@@ -206,13 +204,14 @@ public final class ReaderSession {
     public var activeSearchResultIndex: Int = 0
     public private(set) var presentedSearchResult: SearchResult?
     public var presentedFootnote: FootnotePreview?
+    public var isDisplayingSupplementalEPUBPage = false
     public var isSearching: Bool = false
     public var selectedSidebarPageIndices: Set<Int> = []
     public var errorBannerMessage: String?
 
     public private(set) var backHistory: [ReadingLocator] = []
     public private(set) var forwardHistory: [ReadingLocator] = []
-    public var canGoBack: Bool { !backHistory.isEmpty }
+    public var canGoBack: Bool { isDisplayingSupplementalEPUBPage || !backHistory.isEmpty }
     public var canGoForward: Bool { !forwardHistory.isEmpty }
 
     public var preferredPDFRenderDPI: Double = 144
@@ -222,8 +221,36 @@ public final class ReaderSession {
     /// Closure registered by `EPUBWebReaderView` to capture the current text selection for highlighting/notes.
     @ObservationIgnored public var captureEPUBSelectionHandler: (@MainActor () async -> (quote: String, textOffset: Int?, textLength: Int?)?)?
     /// Closure registered by `EPUBWebReaderView` to step pages/scroll inside the current reflowable chapter.
+    @ObservationIgnored public var clearEPUBSearchHighlightHandler: (@MainActor () -> Void)?
+    @ObservationIgnored public var openSupplementalEPUBResourceHandler: (@MainActor (String, String?) -> Bool)?
     @ObservationIgnored public var epubWebStepHandler: (@MainActor (_ delta: Int) -> Bool)?
-    @ObservationIgnored public var continuousKeyboardScrollHandler: (@MainActor (_ delta: Int, _ byPage: Bool) -> Bool)?
+    @ObservationIgnored public var continuousKeyboardScrollHandler: (@MainActor (_ delta: Int, _ byPage: Bool) -> Bool)? {
+        didSet {
+            if !isUpdatingContinuousKeyboardHandler {
+                continuousKeyboardScrollOwnerID = nil
+            }
+        }
+    }
+    @ObservationIgnored private var continuousKeyboardScrollOwnerID: UUID?
+    @ObservationIgnored private var isUpdatingContinuousKeyboardHandler = false
+
+    public func registerContinuousKeyboardScrollHandler(
+        ownerID: UUID,
+        _ handler: @escaping @MainActor (_ delta: Int, _ byPage: Bool) -> Bool
+    ) {
+        isUpdatingContinuousKeyboardHandler = true
+        continuousKeyboardScrollOwnerID = ownerID
+        continuousKeyboardScrollHandler = handler
+        isUpdatingContinuousKeyboardHandler = false
+    }
+
+    public func unregisterContinuousKeyboardScrollHandler(ownerID: UUID) {
+        guard continuousKeyboardScrollOwnerID == ownerID else { return }
+        isUpdatingContinuousKeyboardHandler = true
+        continuousKeyboardScrollOwnerID = nil
+        continuousKeyboardScrollHandler = nil
+        isUpdatingContinuousKeyboardHandler = false
+    }
 
     @ObservationIgnored private let splitDetector = SplitSpreadDetector()
     private var detectedJoins: [ReadingDirection: Set<Int>] = [:]
@@ -235,9 +262,12 @@ public final class ReaderSession {
     @ObservationIgnored private let preferences: AppPreferences
     @ObservationIgnored private let prefetchCoordinator = PrefetchCoordinator()
     @ObservationIgnored private var saveTask: Task<Void, Never>?
+    @ObservationIgnored private var activeSearchTask: Task<[SearchResult], Never>?
     @ObservationIgnored private var searchGeneration: UInt64 = 0
     @ObservationIgnored private var lastSliderHistoryAt: Date = .distantPast
     @ObservationIgnored private var hasReportedSaveError = false
+    @ObservationIgnored private var isSyncingGlobalTypography = false
+    @ObservationIgnored nonisolated(unsafe) private var typographyObserver: (any NSObjectProtocol)?
     @ObservationIgnored private let securityScopedURL: URL?
     @ObservationIgnored private let pdfPassword: String?
 
@@ -319,8 +349,10 @@ public final class ReaderSession {
             if currentEPUBSpineIndex == totalPages - 1, currentEPUBAtEnd { return 1 }
             return (Double(currentEPUBSpineIndex) + currentEPUBProgression) / Double(totalPages)
         } else {
+            guard totalPages > 0 else { return 0 }
             guard totalPages > 1 else { return 1.0 }
-            return Double(currentPageIndex) / Double(totalPages - 1)
+            let visibleEnd = currentSpread?.logicalIndices.last ?? currentPageIndex
+            return Double(visibleEnd) / Double(totalPages - 1)
         }
     }
 
@@ -382,7 +414,12 @@ public final class ReaderSession {
                 securityScopedURL: activeScopedURL,
                 pdfPassword: password
             )
-            await session.persistNow()
+            let migratedFingerprint = saved.flatMap { state in
+                state.canonicalPath == loaded.identity.canonicalPath && state.fingerprintVersion == 1
+                    && state.contentFingerprint == loaded.identity.legacyContentFingerprint
+                    ? state.contentFingerprint : nil
+            }
+            await session.persistNow(migratingLegacyFingerprint: migratedFingerprint)
             return session
         } catch {
             activeScopedURL?.stopAccessingSecurityScopedResource()
@@ -414,16 +451,7 @@ public final class ReaderSession {
         let prefs = preferences.data
         self.direction = savedState?.direction ?? loaded.metadata.defaultDirection
         let rawInitialLayout = savedState?.layout ?? (loaded.metadata.format == .epubReflowable ? .singlePage : prefs.defaultLayout)
-        let resolvedLayout: ReadingLayout
-        if !loaded.capabilities.supportsDoublePage && rawInitialLayout == .doublePage {
-            resolvedLayout = .singlePage
-        } else if !loaded.capabilities.supportsContinuous && rawInitialLayout == .continuous {
-            resolvedLayout = .singlePage
-        } else if !loaded.capabilities.supportsWebtoon && rawInitialLayout == .webtoon {
-            resolvedLayout = loaded.capabilities.supportsContinuous ? .continuous : .singlePage
-        } else {
-            resolvedLayout = rawInitialLayout
-        }
+        let resolvedLayout = Self.normalizeLayout(rawInitialLayout, capabilities: loaded.capabilities)
         self.layout = resolvedLayout
         self.coverIsStandalone = savedState?.coverIsStandalone ?? prefs.defaultCoverStandalone
         self.pairingShift = savedState?.pairingShift ?? false
@@ -467,17 +495,53 @@ public final class ReaderSession {
         if self.cropWhiteMargins && self.uniformMarginCrop {
             ensureUniformCropComputed()
         }
+
+        // Keep global typography reactively synchronized across all open reader sessions.
+        typographyObserver = NotificationCenter.default.addObserver(
+            forName: AppPreferences.globalTypographyDidChangeNotification,
+            object: preferences,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.usePerDocumentTypography else { return }
+                let latest = self.preferences.data.globalTypography
+                guard self.typography != latest else { return }
+                self.isSyncingGlobalTypography = true
+                self.typography = latest
+                self.isSyncingGlobalTypography = false
+            }
+        }
     }
 
     deinit {
+        if let typographyObserver {
+            NotificationCenter.default.removeObserver(typographyObserver)
+        }
+        activeSearchTask?.cancel()
         wideScanTask?.cancel()
         uniformCropTask?.cancel()
+        let coordinator = prefetchCoordinator
+        Task { await coordinator.cancelAll() }
         securityScopedURL?.stopAccessingSecurityScopedResource()
+    }
+
+    private static func normalizeLayout(_ layout: ReadingLayout, capabilities: ReaderCapabilities) -> ReadingLayout {
+        if !capabilities.supportsWebtoon && layout == .webtoon {
+            return capabilities.supportsContinuous ? .continuous : .singlePage
+        }
+        if !capabilities.supportsContinuous && layout == .continuous {
+            return .singlePage
+        }
+        if !capabilities.supportsDoublePage && layout == .doublePage {
+            return .singlePage
+        }
+        return layout
     }
 
     // MARK: - Navigation & History
 
     public func nextPage() {
+        if returnFromSupplementalEPUBPage() { return }
         if metadata.format == .epubReflowable {
             if epubWebStepHandler?(1) != true { nextChapter() }
             return
@@ -487,6 +551,7 @@ public final class ReaderSession {
     }
 
     public func previousPage() {
+        if returnFromSupplementalEPUBPage() { return }
         if metadata.format == .epubReflowable {
             if epubWebStepHandler?(-1) != true { previousChapter(goToEnd: true) }
             return
@@ -525,6 +590,7 @@ public final class ReaderSession {
     }
 
     public func goBack() {
+        if returnFromSupplementalEPUBPage() { return }
         guard let target = backHistory.popLast() else { return }
         forwardHistory.append(currentLocator())
         applyLocator(target, recordHistory: false)
@@ -586,7 +652,7 @@ public final class ReaderSession {
     }
 
     public func jumpToProgress(_ fraction: Double) {
-        let clamped = min(1.0, max(0.0, fraction))
+        let clamped = fraction.isFinite ? min(1.0, max(0.0, fraction)) : 0.0
         guard totalPages > 0 else { return }
         let now = Date()
         if now.timeIntervalSince(lastSliderHistoryAt) > 1.5 {
@@ -627,7 +693,17 @@ public final class ReaderSession {
 
     @discardableResult
     public func followEPUBLink(to resourceHref: String, anchor: String?) -> Bool {
-        applyEPUBLocation(resourceHref, anchor: anchor, textOffset: nil, progression: nil, recordHistory: true)
+        if applyEPUBLocation(resourceHref, anchor: anchor, textOffset: nil, progression: nil, recordHistory: true) {
+            return true
+        }
+        return openSupplementalEPUBResourceHandler?(resourceHref, anchor) ?? false
+    }
+
+    @discardableResult
+    public func returnFromSupplementalEPUBPage() -> Bool {
+        guard isDisplayingSupplementalEPUBPage else { return false }
+        requestNavigation()
+        return true
     }
 
     @discardableResult
@@ -675,6 +751,9 @@ public final class ReaderSession {
         case .pdf:
             return .pdf(pageIndex: currentPageIndex, verticalFraction: currentPDFVerticalFraction)
         case .epub(let epub):
+            guard epub.spineCount > 0 else {
+                return .epub(resourceHref: "", anchor: nil, textOffset: nil, progression: 0)
+            }
             let spineIdx = metadata.format == .epubFixed ? currentPageIndex : currentEPUBSpineIndex
             let safeIdx = max(0, min(epub.spineCount - 1, spineIdx))
             let href = epub.package.spine[safeIdx].href
@@ -814,6 +893,31 @@ public final class ReaderSession {
         scheduleSave()
     }
 
+    /// Toggles a bookmark for a specific page without moving the reader viewport.
+    public func toggleBookmark(forPage pageIndex: Int) {
+        let clamped = clampedPageIndex(pageIndex)
+        let loc: ReadingLocator
+        let label: String
+        switch engine {
+        case .image(let img):
+            loc = img.locator(forPage: clamped)
+            label = "Page \(clamped + 1)"
+        case .pdf:
+            loc = .pdf(pageIndex: clamped, verticalFraction: nil)
+            label = "Page \(clamped + 1)"
+        case .epub(let epub):
+            guard let href = epub.spineHref(at: clamped) else { return }
+            loc = .epub(resourceHref: href, anchor: nil, textOffset: nil, progression: 0)
+            label = "Section \(clamped + 1)"
+        }
+        if let existingIdx = bookmarks.firstIndex(where: { $0.locator.isEquivalent(to: loc) }) {
+            bookmarks.remove(at: existingIdx)
+        } else {
+            bookmarks.append(BookBookmark(title: label, locator: loc))
+        }
+        scheduleSave()
+    }
+
     public func updateBookmark(_ id: UUID, title: String, note: String?) {
         guard let idx = bookmarks.firstIndex(where: { $0.id == id }) else { return }
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -898,7 +1002,21 @@ public final class ReaderSession {
         return nil
     }
 
+    public func cancelSearch() {
+        searchGeneration &+= 1
+        activeSearchTask?.cancel()
+        activeSearchTask = nil
+        isSearching = false
+        searchResults = []
+        activeSearchResultIndex = 0
+        presentedSearchResult = nil
+        clearEPUBSearchHighlightHandler?()
+    }
+
     public func performSearch(_ query: String) async {
+        guard !Task.isCancelled else { return }
+        activeSearchTask?.cancel()
+        activeSearchTask = nil
         searchQuery = query
         presentedSearchResult = nil
         searchGeneration &+= 1
@@ -912,17 +1030,30 @@ public final class ReaderSession {
         }
 
         isSearching = true
-        let found: [SearchResult]
-        switch engine {
-        case .image:
-            found = []
-        case .pdf(let pdf):
-            found = await pdf.search(query: trimmed)
-        case .epub(let epub):
-            found = await epub.search(query: trimmed)
+        let engineKind = engine
+        let task = Task<[SearchResult], Never> {
+            switch engineKind {
+            case .image:
+                return []
+            case .pdf(let pdf):
+                return await pdf.search(query: trimmed)
+            case .epub(let epub):
+                return await epub.search(query: trimmed)
+            }
+        }
+        activeSearchTask = task
+        let found = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
         }
 
-        guard currentGen == searchGeneration, !Task.isCancelled else { return }
+        guard currentGen == searchGeneration else { return }
+        activeSearchTask = nil
+        guard !Task.isCancelled else {
+            isSearching = false
+            return
+        }
         isSearching = false
         searchResults = found
         activeSearchResultIndex = 0
@@ -968,6 +1099,20 @@ public final class ReaderSession {
         }
     }
 
+    public func originalFileExtension(forPage pageIndex: Int) -> String? {
+        switch engine {
+        case .image(let img):
+            return img.entry(at: pageIndex)?.fileExtension
+        case .pdf:
+            return nil
+        case .epub(let epub):
+            guard epub.package.spine.indices.contains(pageIndex),
+                  let path = epub.package.spine[pageIndex].directImageAssetPath else { return nil }
+            let ext = (path as NSString).pathExtension.lowercased()
+            return ext.isEmpty ? nil : ext
+        }
+    }
+
     public func originalExportPayload(forPage pageIndex: Int) async throws -> (data: Data, fileExtension: String)? {
         switch engine {
         case .image(let img):
@@ -984,6 +1129,36 @@ public final class ReaderSession {
         }
     }
 
+    public var supportsRangeExport: Bool {
+        if case .epub(let epub) = engine {
+            return metadata.format == .epubFixed && epub.package.spine.contains { $0.directImageAssetPath != nil }
+        }
+        return capabilities.supportsRenderedExport
+    }
+
+    public func validateRangeExport(_ pageIndices: [Int]) throws {
+        guard !pageIndices.isEmpty,
+              pageIndices.allSatisfy({ (0..<totalPages).contains($0) }) else {
+            throw DocumentError.exportFailed("Invalid page range.")
+        }
+        guard supportsRangeExport else {
+            throw DocumentError.exportFailed("This EPUB supports exporting only the visible reading area.")
+        }
+        if case .epub(let epub) = engine,
+           let unavailable = pageIndices.first(where: { epub.package.spine[$0].directImageAssetPath == nil }) {
+            throw DocumentError.exportFailed("Page \(unavailable + 1) requires a WebKit snapshot. Open it separately to export the visible area.")
+        }
+    }
+
+    public func canRenderExport(forPage pageIndex: Int) -> Bool {
+        guard capabilities.supportsRenderedExport, (0..<totalPages).contains(pageIndex) else { return false }
+        if case .epub(let epub) = engine {
+            return epub.package.spine[pageIndex].directImageAssetPath != nil
+                || (pageIndex == activePageIndex && captureWebSnapshotHandler != nil && !isDisplayingSupplementalEPUBPage)
+        }
+        return true
+    }
+
     public func renderExportImage(
         forPage pageIndex: Int,
         pdfDPI: Double = 300,
@@ -998,7 +1173,7 @@ public final class ReaderSession {
             if let directImg = try await epub.decodedFixedImage(atSpineIndex: pageIndex) {
                 return directImg
             }
-            if pageIndex == activePageIndex,
+            if pageIndex == activePageIndex, !isDisplayingSupplementalEPUBPage,
                let snapshotHandler = captureWebSnapshotHandler {
                 return try await snapshotHandler()
             }
@@ -1091,6 +1266,7 @@ public final class ReaderSession {
     }
 
     private func requestNavigation() {
+        isDisplayingSupplementalEPUBPage = false
         presentedSearchResult = nil
         presentedFootnote = nil
         currentPDFVerticalFraction = nil
@@ -1143,6 +1319,10 @@ public final class ReaderSession {
         }
     }
 
+    public func flushPreferencesNow() {
+        preferences.flushNow()
+    }
+
     public func scheduleSave() {
         saveTask?.cancel()
         saveTask = Task { [weak self] in
@@ -1152,7 +1332,7 @@ public final class ReaderSession {
         }
     }
 
-    public func persistNow() async {
+    public func persistNow(migratingLegacyFingerprint: String? = nil) async {
         saveTask?.cancel()
         saveTask = nil
         let state = DocumentReadingState(
@@ -1181,7 +1361,8 @@ public final class ReaderSession {
             positionSummary: positionStatusLabel
         )
         do {
-            try await stateStore.saveState(state)
+            try await stateStore.saveState(state, migratingLegacyFingerprint: migratingLegacyFingerprint)
+            hasReportedSaveError = false
         } catch {
             if !hasReportedSaveError {
                 hasReportedSaveError = true

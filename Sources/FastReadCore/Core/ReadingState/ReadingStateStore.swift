@@ -7,6 +7,7 @@ public struct DocumentReadingState: Codable, Sendable, Equatable {
     public var format: DocumentFormat
     public var fileSize: UInt64
     public var contentFingerprint: String
+    public var fingerprintVersion: Int
     public var securityScopedBookmark: Data?
     public var lastOpenedAt: Date
     public var locator: ReadingLocator
@@ -26,6 +27,14 @@ public struct DocumentReadingState: Codable, Sendable, Equatable {
     public var progressFraction: Double?
     public var positionSummary: String?
 
+    public var contentKey: String {
+        "\(fileSize):\(contentFingerprint)"
+    }
+
+    public var hasUserData: Bool {
+        !bookmarks.isEmpty || !annotations.isEmpty
+    }
+
     public init(
         schemaVersion: Int = 1,
         canonicalPath: String,
@@ -33,6 +42,7 @@ public struct DocumentReadingState: Codable, Sendable, Equatable {
         format: DocumentFormat,
         fileSize: UInt64,
         contentFingerprint: String,
+        fingerprintVersion: Int = 2,
         securityScopedBookmark: Data? = nil,
         lastOpenedAt: Date = Date(),
         locator: ReadingLocator,
@@ -58,6 +68,7 @@ public struct DocumentReadingState: Codable, Sendable, Equatable {
         self.format = format
         self.fileSize = fileSize
         self.contentFingerprint = contentFingerprint
+        self.fingerprintVersion = fingerprintVersion
         self.securityScopedBookmark = securityScopedBookmark
         self.lastOpenedAt = lastOpenedAt
         self.locator = locator
@@ -79,7 +90,7 @@ public struct DocumentReadingState: Codable, Sendable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, canonicalPath, title, format, fileSize, contentFingerprint
+        case schemaVersion, canonicalPath, title, format, fileSize, contentFingerprint, fingerprintVersion
         case securityScopedBookmark, lastOpenedAt, locator, direction, layout
         case coverIsStandalone, pairingShift, autoJoinSpreads, wideSpreadOverrides, zoomMode
         case cropWhiteMargins, uniformMarginCrop, imageFilter, bookmarks, annotations
@@ -94,6 +105,7 @@ public struct DocumentReadingState: Codable, Sendable, Equatable {
         format = try c.decode(DocumentFormat.self, forKey: .format)
         fileSize = try c.decode(UInt64.self, forKey: .fileSize)
         contentFingerprint = try c.decode(String.self, forKey: .contentFingerprint)
+        fingerprintVersion = try c.decodeIfPresent(Int.self, forKey: .fingerprintVersion) ?? 1
         securityScopedBookmark = try c.decodeIfPresent(Data.self, forKey: .securityScopedBookmark)
         lastOpenedAt = try c.decodeIfPresent(Date.self, forKey: .lastOpenedAt) ?? Date()
         locator = try c.decode(ReadingLocator.self, forKey: .locator)
@@ -164,6 +176,31 @@ private struct ReadingStateDatabase: Codable, Sendable {
     var schemaVersion: Int = 1
     var recentDocuments: [RecentDocumentEntry] = []
     var documents: [String: DocumentReadingState] = [:]
+    var archivedDocuments: [String: DocumentReadingState] = [:]
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, recentDocuments, documents, archivedDocuments
+    }
+
+    init(
+        schemaVersion: Int = 1,
+        recentDocuments: [RecentDocumentEntry] = [],
+        documents: [String: DocumentReadingState] = [:],
+        archivedDocuments: [String: DocumentReadingState] = [:]
+    ) {
+        self.schemaVersion = schemaVersion
+        self.recentDocuments = recentDocuments
+        self.documents = documents
+        self.archivedDocuments = archivedDocuments
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        recentDocuments = try c.decodeIfPresent([RecentDocumentEntry].self, forKey: .recentDocuments) ?? []
+        documents = try c.decodeIfPresent([String: DocumentReadingState].self, forKey: .documents) ?? [:]
+        archivedDocuments = try c.decodeIfPresent([String: DocumentReadingState].self, forKey: .archivedDocuments) ?? [:]
+    }
 }
 
 private struct RecoverableReadingStateDatabase: Decodable {
@@ -178,9 +215,10 @@ private struct RecoverableReadingStateDatabase: Decodable {
     let schemaVersion: Int
     let recentDocuments: [Entry<RecentDocumentEntry>]?
     let documents: [String: Entry<DocumentReadingState>]?
+    let archivedDocuments: [String: Entry<DocumentReadingState>]?
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, recentDocuments, documents
+        case schemaVersion, recentDocuments, documents, archivedDocuments
     }
 
     init(from decoder: Decoder) throws {
@@ -188,6 +226,7 @@ private struct RecoverableReadingStateDatabase: Decodable {
         schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
         recentDocuments = try? container.decode([Entry<RecentDocumentEntry>].self, forKey: .recentDocuments)
         documents = try? container.decode([String: Entry<DocumentReadingState>].self, forKey: .documents)
+        archivedDocuments = try? container.decode([String: Entry<DocumentReadingState>].self, forKey: .archivedDocuments)
     }
 }
 
@@ -226,24 +265,66 @@ public actor ReadingStateStore {
         self.maxStoredDocuments = max(1, maxStoredDocuments)
     }
 
-    /// Loads saved state ONLY if the document identity (size + content fingerprint) still matches.
-    /// If another file was placed at the same path, returns `nil` to avoid restoring an invalid locator.
+    /// Loads saved state by matching size + content fingerprint: checks the current path first,
+    /// then archived entries and moved books so replacing or relocating a file preserves bookmarks and notes.
     public func state(for identity: DocumentIdentity) -> DocumentReadingState? {
         let db = loadDatabase()
-        guard let saved = db.documents[identity.stateKey] else { return nil }
-        guard saved.fileSize == identity.fileSize,
-              saved.contentFingerprint == identity.contentFingerprint else {
-            return nil
+        func matches(_ state: DocumentReadingState, legacy: Bool) -> Bool {
+            guard state.fileSize == identity.fileSize else { return false }
+            if legacy {
+                return state.fingerprintVersion == 1 && state.contentFingerprint == identity.legacyContentFingerprint
+            }
+            return state.contentFingerprint == identity.contentFingerprint
         }
-        return saved
+        let candidates = Array(db.documents.values) + Array(db.archivedDocuments.values)
+        func latest(_ states: [DocumentReadingState]) -> DocumentReadingState? {
+            states.max { lhs, rhs in
+                if lhs.lastOpenedAt != rhs.lastOpenedAt { return lhs.lastOpenedAt < rhs.lastOpenedAt }
+                return lhs.canonicalPath < rhs.canonicalPath
+            }
+        }
+        // Prefer the same path even when migrating old fingerprints. A copy can have its own notes.
+        let local = candidates.filter { $0.canonicalPath == identity.canonicalPath }
+        for legacy in [false, true] {
+            if let current = db.documents[identity.stateKey], matches(current, legacy: legacy) {
+                return current
+            }
+            if let archived = latest(local.filter { matches($0, legacy: legacy) }) {
+                return archived
+            }
+        }
+        for legacy in [false, true] {
+            if let moved = latest(candidates.filter { matches($0, legacy: legacy) }) {
+                return moved
+            }
+        }
+        return nil
+    }
+
+    public func savedProgress() -> [String: Double] {
+        loadDatabase().documents.compactMapValues(\.progressFraction)
     }
 
     public func state(forCanonicalPath canonicalPath: String) -> DocumentReadingState? {
         loadDatabase().documents[canonicalPath]
     }
 
-    public func saveState(_ state: DocumentReadingState) throws {
+    public func saveState(_ state: DocumentReadingState, migratingLegacyFingerprint: String? = nil) throws {
         var db = try loadDatabaseForWriting()
+        func isMigrated(_ entry: DocumentReadingState) -> Bool {
+            entry.canonicalPath == state.canonicalPath && entry.fileSize == state.fileSize
+                && entry.fingerprintVersion == 1 && entry.contentFingerprint == migratingLegacyFingerprint
+        }
+        if let existing = db.documents[state.canonicalPath],
+           existing.contentKey != state.contentKey, !isMigrated(existing) {
+            // Different paths can independently carry notes for identical content.
+            let archiveKey = existing.contentKey + ":" + existing.canonicalPath
+            db.archivedDocuments[archiveKey] = existing
+        }
+        db.archivedDocuments = db.archivedDocuments.filter { _, entry in
+            !(entry.canonicalPath == state.canonicalPath && entry.contentKey == state.contentKey)
+                && !isMigrated(entry)
+        }
         db.documents[state.canonicalPath] = state
         db.recentDocuments.removeAll { $0.canonicalPath == state.canonicalPath }
         db.recentDocuments.insert(
@@ -296,22 +377,35 @@ public actor ReadingStateStore {
     }
 
     private func evictDocumentsIfNeeded(in db: inout ReadingStateDatabase, protecting protectedKey: String) {
-        guard db.documents.count > maxStoredDocuments else { return }
         let recentKeys = Set(db.recentDocuments.map(\.canonicalPath))
-        var candidates = db.documents.keys.filter { $0 != protectedKey }
-        candidates.sort { lhsKey, rhsKey in
-            let lhs = db.documents[lhsKey]!
-            let rhs = db.documents[rhsKey]!
-            let lhsProtected = recentKeys.contains(lhsKey) || !lhs.bookmarks.isEmpty || !lhs.annotations.isEmpty
-            let rhsProtected = recentKeys.contains(rhsKey) || !rhs.bookmarks.isEmpty || !rhs.annotations.isEmpty
-            if lhsProtected != rhsProtected {
-                return !lhsProtected
+        // Never silently evict books that carry user bookmarks or annotations.
+        if db.documents.count > maxStoredDocuments {
+            var evictable = db.documents.keys.filter { key in
+                guard key != protectedKey, !recentKeys.contains(key), let entry = db.documents[key] else {
+                    return false
+                }
+                return !entry.hasUserData
             }
-            return lhs.lastOpenedAt < rhs.lastOpenedAt
+            evictable.sort { lhsKey, rhsKey in
+                (db.documents[lhsKey]?.lastOpenedAt ?? .distantPast) < (db.documents[rhsKey]?.lastOpenedAt ?? .distantPast)
+            }
+            let excess = db.documents.count - maxStoredDocuments
+            for key in evictable.prefix(excess) {
+                db.documents.removeValue(forKey: key)
+            }
         }
-        let excess = db.documents.count - maxStoredDocuments
-        for key in candidates.prefix(excess) {
-            db.documents.removeValue(forKey: key)
+        if db.archivedDocuments.count > maxStoredDocuments {
+            var evictableArchived = db.archivedDocuments.keys.filter { key in
+                guard let entry = db.archivedDocuments[key] else { return false }
+                return !entry.hasUserData
+            }
+            evictableArchived.sort { lhsKey, rhsKey in
+                (db.archivedDocuments[lhsKey]?.lastOpenedAt ?? .distantPast) < (db.archivedDocuments[rhsKey]?.lastOpenedAt ?? .distantPast)
+            }
+            let excess = db.archivedDocuments.count - maxStoredDocuments
+            for key in evictableArchived.prefix(excess) {
+                db.archivedDocuments.removeValue(forKey: key)
+            }
         }
     }
 
@@ -349,7 +443,8 @@ public actor ReadingStateStore {
 
         let db = ReadingStateDatabase(
             recentDocuments: recovered?.recentDocuments?.compactMap(\.value) ?? [],
-            documents: recovered?.documents?.compactMapValues(\.value) ?? [:]
+            documents: recovered?.documents?.compactMapValues(\.value) ?? [:],
+            archivedDocuments: recovered?.archivedDocuments?.compactMapValues(\.value) ?? [:]
         )
         recoveryBackup = data
         cache = db
@@ -374,11 +469,32 @@ public actor ReadingStateStore {
                 .appendingPathExtension("recovery-\(UUID().uuidString).json")
             try recoveryBackup.write(to: backupURL, options: .atomic)
             self.recoveryBackup = nil
+            pruneRecoveryBackups(in: parent, keepingMostRecent: 5)
         }
         try data.write(to: fileURL, options: .atomic)
         cache = db
         Task { @MainActor in
             NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
+        }
+    }
+
+    private func pruneRecoveryBackups(in directory: URL, keepingMostRecent limit: Int) {
+        let prefix = fileURL.deletingPathExtension().lastPathComponent + ".recovery-"
+        let fm = FileManager.default
+        guard let children = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let backups = children
+            .filter { $0.lastPathComponent.hasPrefix(prefix) && $0.pathExtension == "json" }
+            .sorted { lhs, rhs in
+                let lm = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let rm = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return lm > rm
+            }
+        for stale in backups.dropFirst(limit) {
+            try? fm.removeItem(at: stale)
         }
     }
 }

@@ -609,4 +609,159 @@ struct EPUBEngineTests {
         let pres = EPUBReaderPresentation(typography: .default, palette: palette, layout: .singlePage, isFixed: false)
         #expect((pres.settings["surface"] as? String) == ReaderTheme.dark.surfaceHex)
     }
+
+    @Test("EPUBSanitizer blocks leading-zero entities, extra URI schemes, SVG scripts, and handles malformed HTML without hanging")
+    func sanitizerHardeningRegressions() {
+        let html = """
+        <html xmlns="http://www.w3.org/1999/xhtml">
+        <body>
+          <a href="&#0000000000000106;avascript:alert(1)">Bad</a>
+          <script type="text/javascript">evil()</script foo="bar">
+          <iframe src="https://evil.example"></iframe>
+          <p data-x="a &gt; b">Safe prose</p>
+        </body>
+        </html>
+        """
+        let clean = EPUBSanitizer.sanitizeHTML(html)
+        #expect(!clean.lowercased().contains("javascript:"))
+        #expect(!clean.lowercased().contains("<script"))
+        #expect(!clean.lowercased().contains("<iframe"))
+        #expect(clean.contains("href=\"#\""))
+        #expect(clean.contains("Safe prose"))
+
+        #expect(EPUBSanitizer.resolvePath("mailto:user@example.com", relativeTo: "OEBPS/ch1.xhtml") == nil)
+        #expect(EPUBSanitizer.resolvePath("ftp://host/file", relativeTo: "OEBPS/ch1.xhtml") == nil)
+        #expect(EPUBSanitizer.resolvePath("a%5cb.xhtml", relativeTo: "OEBPS/ch1.xhtml") == nil)
+
+        // Malformed unclosed quote tag must finish quickly in linear time
+        let malformed = "<span \"" + String(repeating: "a", count: 4000)
+        #expect(EPUBSanitizer.extractPlainText(fromHTML: malformed).isEmpty)
+
+        // SVG script sanitization
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script><rect width=\"10\" height=\"10\"/></svg>"
+        #expect(!EPUBSanitizer.sanitizeHTML(svg).lowercased().contains("<script"))
+    }
+
+    @Test("EPUBParser prefers epub:type=toc nav over earlier landmarks nav, rejects broken encryption.xml, and keeps co-authors")
+    func epubNavPriorityEncryptionAndMetadata() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "EPUBMetaNav")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let opfXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+          <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <dc:title>Main <span>Title</span></dc:title>
+            <dc:creator>Author A</dc:creator>
+            <dc:creator>Author B</dc:creator>
+          </metadata>
+          <manifest>
+            <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+            <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+            <item id="art" href="art.svg" media-type="image/svg+xml"/>
+          </manifest>
+          <spine><itemref idref="ch1"/></spine>
+        </package>
+        """
+        let navXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+        <body>
+          <nav epub:type="landmarks"><ol><li><a href="ch1.xhtml">Cover Landmark</a></li></ol></nav>
+          <nav epub:type="toc"><ol><li><a href="ch1.xhtml">Real Chapter One</a></li></ol></nav>
+        </body>
+        </html>
+        """
+        let ch1 = """
+        <html xmlns="http://www.w3.org/1999/xhtml"><body>
+          <!-- <img src="commented.jpg"/> -->
+          <aside id="n1" data-expr="1 > 0"><p>Footnote body</p></aside>
+        </body></html>
+        """
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>evil()</script></svg>"
+
+        let epubURL = dir.appendingPathComponent("nav_priority.epub")
+        try TestFixtures.buildZIP(items: [
+            .init(path: "META-INF/container.xml", data: Data("<container><rootfiles><rootfile full-path=\"OEBPS/content.opf\"/></rootfiles></container>".utf8)),
+            .init(path: "OEBPS/content.opf", data: Data(opfXML.utf8)),
+            .init(path: "OEBPS/nav.xhtml", data: Data(navXML.utf8)),
+            .init(path: "OEBPS/ch1.xhtml", data: Data(ch1.utf8)),
+            .init(path: "OEBPS/art.svg", data: Data(svg.utf8))
+        ], to: epubURL)
+
+        let engine = try EPUBDocumentEngine(url: epubURL)
+        let pkg = await engine.package
+        #expect(pkg.title == "Main Title")
+        #expect(pkg.author == "Author A, Author B")
+        #expect(engine.toc.first?.title == "Real Chapter One")
+        #expect(await engine.illustrationReferenceCount() == 0)
+        let servedSVG = try await engine.webResource(at: "OEBPS/art.svg")
+        #expect(!String(decoding: servedSVG.data, as: UTF8.self).contains("<script"))
+        let fn = await engine.extractFootnoteText(archivePath: "OEBPS/ch1.xhtml", fragment: "n1")
+        #expect(fn?.text == "Footnote body")
+
+        let brokenEncURL = dir.appendingPathComponent("broken_enc.epub")
+        try TestFixtures.buildZIP(items: [
+            .init(path: "META-INF/encryption.xml", data: Data("<encryption><unclosed".utf8))
+        ], to: brokenEncURL)
+        #expect {
+            _ = try EPUBDocumentEngine(url: brokenEncURL)
+        } throws: { error in
+            if case DocumentError.corruptedDocument = error { return true }
+            return false
+        }
+    }
+
+    @Test("EPUBSanitizer neutralizes semicolon-less numeric entities and entity-encoded meta refresh")
+    func sanitizerSemicolonlessAndMetaRefresh() {
+        let html = """
+        <html>
+        <head>
+          <meta http-equiv="&#x72;efresh" content="0;url=https://evil.example"/>
+        </head>
+        <body>
+          <a href="&#106avascript:alert(1)">NoSemi</a>
+        </body>
+        </html>
+        """
+        let clean = EPUBSanitizer.sanitizeHTML(html)
+        #expect(!clean.lowercased().contains("<meta"))
+        #expect(clean.contains("href=\"#\""))
+        #expect(!clean.lowercased().contains("javascript:"))
+    }
+
+    @Test("EPUBDocumentEngine.extractFootnoteText handles '>' before id and bare '<' with apostrophe in prose")
+    func footnoteTagScanningAndBareAngleBracket() async throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "EPUBFootnoteEdge")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let opfXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+          <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <dc:title>Footnotes</dc:title>
+          </metadata>
+          <manifest>
+            <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+          </manifest>
+          <spine><itemref idref="ch1"/></spine>
+        </package>
+        """
+        let ch1 = """
+        <html xmlns="http://www.w3.org/1999/xhtml"><body>
+          <aside data-expr="a > b" id="n2"><p>1 < 2, it's ok</p></aside>
+          <p>Trailing outside chapter text</p>
+        </body></html>
+        """
+        let epubURL = dir.appendingPathComponent("fn_edge.epub")
+        try TestFixtures.buildZIP(items: [
+            .init(path: "META-INF/container.xml", data: Data("<container><rootfiles><rootfile full-path=\"OEBPS/content.opf\"/></rootfiles></container>".utf8)),
+            .init(path: "OEBPS/content.opf", data: Data(opfXML.utf8)),
+            .init(path: "OEBPS/ch1.xhtml", data: Data(ch1.utf8))
+        ], to: epubURL)
+
+        let engine = try EPUBDocumentEngine(url: epubURL)
+        let fn = await engine.extractFootnoteText(archivePath: "OEBPS/ch1.xhtml", fragment: "n2")
+        #expect(fn?.text == "1 < 2, it's ok")
+    }
 }

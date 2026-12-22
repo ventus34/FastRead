@@ -1,4 +1,5 @@
 import CoreGraphics
+import CryptoKit
 import Foundation
 @preconcurrency import PDFKit
 
@@ -11,14 +12,22 @@ public actor PDFDocumentEngine {
 
     private let document: PDFDocument
     private let password: String?
-    private var cachedIllustrations: [ExtractedPDFImage]?
-    private var illustrationByID: [String: ExtractedPDFImage] = [:]
+    private var cachedIllustrationItems: [IllustrationItem]?
+    private var illustrationItemByID: [String: IllustrationItem] = [:]
+    private let illustrationDataCache = NSCache<NSString, NSData>()
+    private let sourceIdentity: DocumentIdentity
+    private let sourceFileNumber: UInt64?
+    private var extractionTask: Task<[IllustrationItem], Error>?
+    private var extractionID: UUID?
+    private var extractionWaiters: Set<UUID> = []
 
     public init(url: URL, password: String? = nil, cache: ImageCache = ImageCache()) throws {
         let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
         guard FileManager.default.fileExists(atPath: resolved.path) else {
             throw DocumentError.fileNotFound(resolved.path)
         }
+        let identity = try DocumentIdentity.compute(for: resolved)
+        let fileNumber = try Self.fileNumber(at: resolved)
         guard let pdf = PDFDocument(url: resolved) else {
             throw DocumentError.corruptedDocument("Unable to open PDF '\(resolved.lastPathComponent)'")
         }
@@ -33,6 +42,8 @@ public actor PDFDocumentEngine {
             throw DocumentError.corruptedDocument("PDF contains zero pages")
         }
 
+        self.sourceIdentity = identity
+        self.sourceFileNumber = fileNumber
         self.url = resolved
         self.document = pdf
         self.password = password
@@ -58,6 +69,8 @@ public actor PDFDocumentEngine {
         )
 
         self.toc = Self.extractOutline(from: pdf)
+        illustrationDataCache.totalCostLimit = 64 * 1024 * 1024
+        illustrationDataCache.countLimit = 64
     }
 
     public func pageSizePoints(at index: Int) throws -> CGSize {
@@ -203,62 +216,143 @@ public actor PDFDocumentEngine {
     public func illustrations(
         hideSmallOrnaments: Bool = false,
         hideDuplicates: Bool = false
-    ) -> [IllustrationItem] {
-        let extracted = ensureExtractedIllustrations()
+    ) async throws -> [IllustrationItem] {
+        let items = try await ensureExtractedIllustrationItems()
         return EPUBIllustrationExtractor.filter(
-            extracted.map(\.item),
+            items,
             hideSmallOrnaments: hideSmallOrnaments,
             hideDuplicates: hideDuplicates
         )
     }
 
-    public func rawIllustrationData(id: String) throws -> Data {
-        _ = ensureExtractedIllustrations()
-        guard let found = illustrationByID[id] else {
+    public func rawIllustrationData(id: String) async throws -> Data {
+        try Task.checkCancellation()
+        if let cached = illustrationDataCache.object(forKey: id as NSString) {
+            return cached as Data
+        }
+        _ = try await ensureExtractedIllustrationItems()
+        guard let item = illustrationItemByID[id] else {
             throw DocumentError.missingResource(id)
         }
-        return found.data
+        if let cached = illustrationDataCache.object(forKey: id as NSString) {
+            return cached as Data
+        }
+        let pdfURL = url
+        let pdfPassword = password
+        let pageIndex = item.pageIndex
+        let identity = sourceIdentity
+        let fileNumber = sourceFileNumber
+        let extracted = try await ExportService.runCancellable {
+            guard try Self.sourceMatches(url: pdfURL, identity: identity, fileNumber: fileNumber) else {
+                throw DocumentError.exportFailed("The PDF has changed. Reopen the document.")
+            }
+            return PDFImageExtractor.extractImageData(fromPDFAt: pdfURL, password: pdfPassword, pageIndex: pageIndex, id: id)
+        }
+        try Task.checkCancellation()
+        guard let extracted,
+              SHA256.hash(data: extracted).map({ String(format: "%02x", $0) }).joined() == item.sha256 else {
+            throw DocumentError.exportFailed("The PDF illustration has changed or is unavailable. Reopen the document.")
+        }
+        illustrationDataCache.setObject(extracted as NSData, forKey: id as NSString, cost: max(1, extracted.count))
+        return extracted
     }
 
-    public func decodedIllustration(id: String) throws -> CGImage {
+    public func decodedIllustration(id: String) async throws -> CGImage {
         try Task.checkCancellation()
         let key = "pdf-ill-img:\(url.path)#\(id)"
         if let cached = cache.fullImage(forKey: key) {
             return cached
         }
-        let raw = try rawIllustrationData(id: id)
+        let raw = try await rawIllustrationData(id: id)
         let image = try ImageDecoder.decodeImage(data: raw)
         cache.setFullImage(image, forKey: key)
         return image
     }
 
-    public func illustrationThumbnail(id: String, maxPixelSize: Int) throws -> CGImage {
+    public func illustrationThumbnail(id: String, maxPixelSize: Int) async throws -> CGImage {
         try Task.checkCancellation()
         let key = "pdf-ill-thumb:\(url.path)#\(id)@\(maxPixelSize)"
         if let cached = cache.thumbnail(forKey: key) {
             return cached
         }
-        let raw = try rawIllustrationData(id: id)
+        let raw = try await rawIllustrationData(id: id)
         let thumb = try ImageDecoder.decodeThumbnail(data: raw, maxPixelSize: maxPixelSize)
         cache.setThumbnail(thumb, forKey: key)
         return thumb
     }
 
-    private func ensureExtractedIllustrations() -> [ExtractedPDFImage] {
-        if let cachedIllustrations {
-            return cachedIllustrations
-        }
-        let extracted = PDFImageExtractor.extractImages(fromPDFAt: url, password: password)
-        if !Task.isCancelled {
-            cachedIllustrations = extracted
-            var map: [String: ExtractedPDFImage] = [:]
-            map.reserveCapacity(extracted.count)
-            for item in extracted {
-                map[item.item.id] = item
+    private func ensureExtractedIllustrationItems() async throws -> [IllustrationItem] {
+        try Task.checkCancellation()
+        if let cachedIllustrationItems { return cachedIllustrationItems }
+
+        let task: Task<[IllustrationItem], Error>
+        let scanID: UUID
+        if let existing = extractionTask, let id = extractionID {
+            task = existing
+            scanID = id
+        } else {
+            let pdfURL = url
+            let pdfPassword = password
+            let identity = sourceIdentity
+            let fileNumber = sourceFileNumber
+            task = Task.detached(priority: .userInitiated) {
+                guard try Self.sourceMatches(url: pdfURL, identity: identity, fileNumber: fileNumber, verifyFingerprint: true) else {
+                    throw DocumentError.corruptedDocument("The PDF has changed. Reopen the document to browse illustrations.")
+                }
+                let items = PDFImageExtractor.extractIllustrationItems(fromPDFAt: pdfURL, password: pdfPassword)
+                try Task.checkCancellation()
+                guard try Self.sourceMatches(url: pdfURL, identity: identity, fileNumber: fileNumber, verifyFingerprint: true) else {
+                    throw DocumentError.corruptedDocument("The PDF changed while scanning illustrations. Reopen the document.")
+                }
+                return items
             }
-            illustrationByID = map
+            scanID = UUID()
+            extractionTask = task
+            extractionID = scanID
         }
-        return extracted
+
+        let waiter = UUID()
+        extractionWaiters.insert(waiter)
+        defer { removeExtractionWaiter(waiter, scanID: scanID) }
+        let items = try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            Task { await self.removeExtractionWaiter(waiter, scanID: scanID) }
+        }
+        try Task.checkCancellation()
+        if extractionID == scanID, cachedIllustrationItems == nil {
+            cachedIllustrationItems = items
+            illustrationItemByID = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+        }
+        return cachedIllustrationItems ?? items
+    }
+
+    private static func fileNumber(at url: URL) throws -> UInt64? {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        return (attributes[.systemFileNumber] as? NSNumber)?.uint64Value
+    }
+
+    private static func sourceMatches(
+        url: URL, identity: DocumentIdentity, fileNumber: UInt64?, verifyFingerprint: Bool = false
+    ) throws -> Bool {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard (attributes[.size] as? NSNumber)?.uint64Value == identity.fileSize,
+              (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 == identity.modificationTimestamp,
+              (attributes[.systemFileNumber] as? NSNumber)?.uint64Value == fileNumber else { return false }
+        if verifyFingerprint {
+            return identity.matchesContent(of: try DocumentIdentity.compute(for: url))
+        }
+        // On individual image reads the indexed SHA-256 is checked after decoding.
+        return true
+    }
+
+    private func removeExtractionWaiter(_ waiter: UUID, scanID: UUID) {
+        guard extractionID == scanID, extractionWaiters.remove(waiter) != nil else { return }
+        if extractionWaiters.isEmpty {
+            extractionTask?.cancel()
+            extractionTask = nil
+            extractionID = nil
+        }
     }
 
     /// Creates a vector-preserving copy of selected pages at `destinationURL`.
@@ -273,10 +367,10 @@ public actor PDFDocumentEngine {
         guard outDoc.pageCount > 0 else {
             throw DocumentError.exportFailed("No PDF pages available to export")
         }
-        guard let data = outDoc.dataRepresentation() else {
-            throw DocumentError.exportFailed("Unable to serialize subset PDF")
+        try Task.checkCancellation()
+        guard outDoc.write(to: destinationURL) else {
+            throw DocumentError.exportFailed("Unable to write subset PDF")
         }
-        try data.write(to: destinationURL, options: .atomic)
     }
 
     private static func highlightRects(for selection: PDFSelection, on page: PDFPage) -> [CGRect] {
@@ -341,13 +435,24 @@ public actor PDFDocumentEngine {
 
     static func extractOutline(from pdf: PDFDocument) -> [TOCItem] {
         guard let root = pdf.outlineRoot else { return [] }
-        return convertOutlineChildren(root, in: pdf, pathPrefix: "root")
+        var visited: Set<ObjectIdentifier> = [ObjectIdentifier(root)]
+        return convertOutlineChildren(root, in: pdf, pathPrefix: "root", depth: 0, visited: &visited)
     }
 
-    private static func convertOutlineChildren(_ outline: PDFOutline, in pdf: PDFDocument, pathPrefix: String) -> [TOCItem] {
+    private static func convertOutlineChildren(
+        _ outline: PDFOutline,
+        in pdf: PDFDocument,
+        pathPrefix: String,
+        depth: Int,
+        visited: inout Set<ObjectIdentifier>
+    ) -> [TOCItem] {
+        guard depth < 64 else { return [] }
         var items: [TOCItem] = []
         for idx in 0..<outline.numberOfChildren {
             guard let child = outline.child(at: idx) else { continue }
+            let oid = ObjectIdentifier(child)
+            guard visited.insert(oid).inserted else { continue }
+            defer { visited.remove(oid) }
             let label = (child.label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             var pageIdx = 0
             let destPage = child.destination?.page ?? (child.action as? PDFActionGoTo)?.destination.page
@@ -356,7 +461,7 @@ public actor PDFDocumentEngine {
                 if resolved != NSNotFound { pageIdx = resolved }
             }
             let nodePath = "\(pathPrefix)-\(idx)"
-            let children = convertOutlineChildren(child, in: pdf, pathPrefix: nodePath)
+            let children = convertOutlineChildren(child, in: pdf, pathPrefix: nodePath, depth: depth + 1, visited: &visited)
             items.append(
                 TOCItem(
                     id: "pdf-toc-\(nodePath)-\(pageIdx)",

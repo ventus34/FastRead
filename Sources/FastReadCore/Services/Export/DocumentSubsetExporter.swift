@@ -21,10 +21,11 @@ public enum DocumentSubsetExporter {
             withIntermediateDirectories: true
         )
 
+        let tempURL = destinationURL.deletingLastPathComponent()
+            .appendingPathComponent(".fastread-pdf-\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
         if case .pdf(let pdfEngine) = engine {
-            let tempURL = destinationURL.deletingLastPathComponent()
-                .appendingPathComponent(".fastread-pdf-\(UUID().uuidString).pdf")
-            defer { try? FileManager.default.removeItem(at: tempURL) }
             try await pdfEngine.exportSubsetPDF(pageIndices: pageIndices, to: tempURL)
             try Task.checkCancellation()
             try replaceDestinationAtomically(with: tempURL, destinationURL: destinationURL)
@@ -32,8 +33,8 @@ public enum DocumentSubsetExporter {
             return
         }
 
-        let pdfData = NSMutableData()
-        guard let consumer = CGDataConsumer(data: pdfData) else {
+        // Stream directly to a temp PDF file instead of buffering the entire document in RAM.
+        guard let consumer = CGDataConsumer(url: tempURL as CFURL) else {
             throw DocumentError.exportFailed("Unable to allocate PDF output consumer.")
         }
 
@@ -60,7 +61,7 @@ public enum DocumentSubsetExporter {
         ctx.closePDF()
 
         try Task.checkCancellation()
-        try (pdfData as Data).write(to: destinationURL, options: .atomic)
+        try replaceDestinationAtomically(with: tempURL, destinationURL: destinationURL)
     }
 
     public static func exportSubsetCBZ(
@@ -78,14 +79,28 @@ public enum DocumentSubsetExporter {
         guard !pageIndices.isEmpty else {
             throw DocumentError.exportFailed("No pages selected for CBZ export.")
         }
+        guard pageIndices.count < Int(UInt16.max) else {
+            throw DocumentError.exportFailed("Too many pages for standard CBZ archive.")
+        }
         try ExportService.validateDestination(destinationURL, sourceDocumentURL: sourceURL)
-        try FileManager.default.createDirectory(
-            at: destinationURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
+        let parentDir = destinationURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
 
-        var entries: [(filename: String, data: Data)] = []
-        entries.reserveCapacity(pageIndices.count)
+        let tempURL = parentDir.appendingPathComponent(".fastread-cbz-\(UUID().uuidString).cbz")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        guard FileManager.default.createFile(atPath: tempURL.path, contents: nil) else {
+            throw DocumentError.exportFailed("Unable to create temporary CBZ file.")
+        }
+        let handle = try FileHandle(forWritingTo: tempURL)
+        var handleClosed = false
+        defer {
+            if !handleClosed { try? handle.close() }
+        }
+
+        // Stream entries straight to disk, keeping only the central directory headers in memory.
+        var centralDir = Data()
+        var currentOffset: UInt64 = 0
+        let padWidth = max(4, String(pageIndices.count).count)
 
         for (step, pageIdx) in pageIndices.enumerated() {
             try Task.checkCancellation()
@@ -102,31 +117,123 @@ public enum DocumentSubsetExporter {
                 ext = effectiveFormat.fileExtension
             }
 
-            let name = String(format: "%04d.%@", step + 1, ext)
-            entries.append((filename: name, data: itemData))
+            try Task.checkCancellation()
+            let number = String(step + 1)
+            let padded = String(repeating: "0", count: max(0, padWidth - number.count)) + number
+            let name = "\(padded).\(ext)"
+            let nameData = Data(name.utf8)
+
+            guard nameData.count < Int(UInt16.max),
+                  UInt64(itemData.count) < UInt64(UInt32.max),
+                  currentOffset < UInt64(UInt32.max) else {
+                throw DocumentError.exportFailed("Archive entry '\(name)' exceeds CBZ ZIP32 size bounds.")
+            }
+
+            let crc = crc32Value(of: itemData)
+            let size32 = UInt32(itemData.count)
+            let localOffset = UInt32(currentOffset)
+            let entryBytes = UInt64(30) + UInt64(nameData.count) + UInt64(itemData.count)
+            let (nextOffset, overflow) = currentOffset.addingReportingOverflow(entryBytes)
+            guard !overflow, nextOffset < UInt64(UInt32.max) else {
+                throw DocumentError.exportFailed("CBZ archive exceeds 4 GB ZIP32 offset limit.")
+            }
+
+            var localHeader = Data()
+            localHeader.reserveCapacity(30 + nameData.count)
+            localHeader.appendLE(UInt32(0x0403_4B50))
+            localHeader.appendLE(UInt16(20))
+            localHeader.appendLE(UInt16(0x0800)) // UTF-8 filename flag
+            localHeader.appendLE(UInt16(0))      // Stored
+            localHeader.appendLE(UInt16(0))
+            localHeader.appendLE(UInt16(0))
+            localHeader.appendLE(crc)
+            localHeader.appendLE(size32)
+            localHeader.appendLE(size32)
+            localHeader.appendLE(UInt16(nameData.count))
+            localHeader.appendLE(UInt16(0))
+            localHeader.append(nameData)
+
+            try handle.write(contentsOf: localHeader)
+            try handle.write(contentsOf: itemData)
+            currentOffset = nextOffset
+
+            centralDir.appendLE(UInt32(0x0201_4B50))
+            centralDir.appendLE(UInt16((3 << 8) | 20))
+            centralDir.appendLE(UInt16(20))
+            centralDir.appendLE(UInt16(0x0800))
+            centralDir.appendLE(UInt16(0))
+            centralDir.appendLE(UInt16(0))
+            centralDir.appendLE(UInt16(0))
+            centralDir.appendLE(crc)
+            centralDir.appendLE(size32)
+            centralDir.appendLE(size32)
+            centralDir.appendLE(UInt16(nameData.count))
+            centralDir.appendLE(UInt16(0))
+            centralDir.appendLE(UInt16(0))
+            centralDir.appendLE(UInt16(0))
+            centralDir.appendLE(UInt16(0))
+            centralDir.appendLE(UInt32(0o100644 << 16))
+            centralDir.appendLE(localOffset)
+            centralDir.append(nameData)
+
             progress?(step + 1, pageIndices.count)
         }
 
         try Task.checkCancellation()
-        let zipData = try buildStoredZIPData(entries: entries)
+        guard currentOffset < UInt64(UInt32.max),
+              UInt64(centralDir.count) < UInt64(UInt32.max) else {
+            throw DocumentError.exportFailed("CBZ archive exceeds 4 GB ZIP32 offset limit.")
+        }
+
+        var eocd = Data()
+        eocd.reserveCapacity(22)
+        eocd.appendLE(UInt32(0x0605_4B50))
+        eocd.appendLE(UInt16(0))
+        eocd.appendLE(UInt16(0))
+        eocd.appendLE(UInt16(pageIndices.count))
+        eocd.appendLE(UInt16(pageIndices.count))
+        eocd.appendLE(UInt32(centralDir.count))
+        eocd.appendLE(UInt32(currentOffset))
+        eocd.appendLE(UInt16(0))
+
+        try handle.write(contentsOf: centralDir)
+        try handle.write(contentsOf: eocd)
+        try handle.close()
+        handleClosed = true
+
         try Task.checkCancellation()
-        try zipData.write(to: destinationURL, options: .atomic)
+        try replaceDestinationAtomically(with: tempURL, destinationURL: destinationURL)
+    }
+
+    private static func crc32Value(of data: Data) -> UInt32 {
+        data.withUnsafeBytes { raw -> UInt32 in
+            guard let base = raw.bindMemory(to: Bytef.self).baseAddress else { return 0 }
+            var c: uLong = 0
+            var offset = 0
+            let maxChunk = 64 * 1024 * 1024
+            while offset < raw.count {
+                let step = min(maxChunk, raw.count - offset)
+                c = zlib.crc32(c, base.advanced(by: offset), uInt(step))
+                offset += step
+            }
+            return UInt32(truncatingIfNeeded: c)
+        }
     }
 
     public static func buildStoredZIPData(entries: [(filename: String, data: Data)]) throws -> Data {
         var fileBytes = Data()
         var centralDir = Data()
 
-        guard entries.count <= Int(UInt16.max) else {
+        guard entries.count < Int(UInt16.max) else {
             throw DocumentError.exportFailed("Too many pages for standard CBZ archive.")
         }
 
         for entry in entries {
             try Task.checkCancellation()
             let nameData = Data(entry.filename.utf8)
-            guard nameData.count <= Int(UInt16.max),
-                  entry.data.count <= Int(UInt32.max),
-                  fileBytes.count <= Int(UInt32.max) else {
+            guard nameData.count < Int(UInt16.max),
+                  entry.data.count < Int(UInt32.max),
+                  fileBytes.count < Int(UInt32.max) else {
                 throw DocumentError.exportFailed("Archive entry '\(entry.filename)' exceeds CBZ size bounds.")
             }
 

@@ -607,15 +607,15 @@ struct SidebarView: View {
         let canOrig = session.canExportOriginal(forPage: pageIndex)
         let title = session.metadata.title
         let currentSession = session
-        let ext = canOrig ? "jpg" : "png"
+        let ext = canOrig ? (session.originalFileExtension(forPage: pageIndex) ?? "png") : "png"
         let suggested = ExportNaming.singlePageFilename(bookTitle: title, oneBasedPage: pageIndex + 1, fileExtension: ext)
         provider.suggestedName = suggested
         provider.registerFileRepresentation(
-            forTypeIdentifier: UTType.image.identifier,
+            forTypeIdentifier: (UTType(filenameExtension: ext) ?? .image).identifier,
             fileOptions: [],
             visibility: .all
         ) { completion in
-            Task { @MainActor in
+            Task.detached(priority: .userInitiated) {
                 do {
                     let data: Data
                     let actualName: String
@@ -631,9 +631,7 @@ struct SidebarView: View {
                             bookTitle: title, oneBasedPage: pageIndex + 1, fileExtension: "png"
                         )
                     }
-                    let tempURL = URL(fileURLWithPath: NSTemporaryDirectory())
-                        .appendingPathComponent("fastread-page-\(UUID().uuidString)-\(actualName)")
-                    try data.write(to: tempURL, options: .atomic)
+                    let tempURL = try CanvasSupport.writeTempDragFile(data: data, suggestedFilename: actualName)
                     completion(tempURL, false, nil)
                 } catch {
                     completion(nil, false, error)
@@ -645,8 +643,24 @@ struct SidebarView: View {
     }
 
     private func isTOCMatch(_ item: TOCItem, activeTitle: String?) -> Bool {
-        if let p = item.locator.pageIndex, !session.metadata.format.isEPUB {
-            return p == session.currentPageIndex
+        if !session.metadata.format.isEPUB {
+            if let p = item.locator.pageIndex {
+                return p == session.currentPageIndex
+            }
+            return activeTitle == item.title
+        }
+        if case .epub(let itemHref, let itemAnchor, _, _) = item.locator,
+           case .epub(let epub) = session.engine,
+           let currentHref = epub.spineHref(at: session.activePageIndex) {
+            guard itemHref == currentHref else { return false }
+            let currentAnchor = session.currentEPUBAnchor
+            if let itemAnchor, !itemAnchor.isEmpty {
+                if let currentAnchor, !currentAnchor.isEmpty {
+                    return currentAnchor == itemAnchor
+                }
+                return activeTitle == item.title
+            }
+            return currentAnchor == nil || currentAnchor?.isEmpty == true || activeTitle == item.title
         }
         return activeTitle == item.title
     }

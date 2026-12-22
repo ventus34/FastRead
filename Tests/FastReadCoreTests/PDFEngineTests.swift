@@ -224,7 +224,7 @@ struct PDFEngineTests {
         try TestFixtures.makePDFWithEmbeddedImage(to: pdfURL, image: img)
 
         let engine = try PDFDocumentEngine(url: pdfURL)
-        let items = await engine.illustrations()
+        let items = try await engine.illustrations()
         try #require(items.count == 1)
         #expect(items[0].pixelWidth == 240)
         #expect(items[0].pixelHeight == 240)
@@ -234,5 +234,81 @@ struct PDFEngineTests {
         #expect(!raw.isEmpty)
         let decoded = try await engine.decodedIllustration(id: items[0].id)
         #expect(decoded.width == 240 && decoded.height == 240)
+    }
+
+    @Test("PDFImageExtractor distinguishes duplicate resource names across Form XObjects and keeps identity Decode JPEGs")
+    func pdfDuplicateFormResourceNamesAndIdentityDecode() throws {
+        let dir = try TestFixtures.makeTempDir(prefix: "PDFXObjIDs")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let imgA = try TestFixtures.makeSolidCGImage(width: 60, height: 60, red: 220, green: 20, blue: 20)
+        let imgB = try TestFixtures.makeSolidCGImage(width: 60, height: 60, red: 20, green: 20, blue: 220)
+        let jpgA = try TestFixtures.encodeJPEG(imgA)
+        let jpgB = try TestFixtures.encodeJPEG(imgB)
+        #expect(jpgA != jpgB)
+
+        // Build a minimal PDF 1.4 with 2 Form XObjects (/F1, /F2) each containing /Im0, plus identity /Decode on both.
+        var pdf = Data("%PDF-1.4\n".utf8)
+        var offsets: [Int] = [0]
+        func appendObj(_ num: Int, _ body: Data) {
+            offsets.append(pdf.count)
+            pdf.append(Data("\(num) 0 obj\n".utf8))
+            pdf.append(body)
+            pdf.append(Data("\nendobj\n".utf8))
+        }
+        func jpegStreamObj(_ data: Data) -> Data {
+            var d = Data(
+                "<< /Type /XObject /Subtype /Image /Width 60 /Height 60 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Decode [0 1 0 1 0 1] /Length \(data.count) >>\nstream\n".utf8
+            )
+            d.append(data)
+            d.append(Data("\nendstream".utf8))
+            return d
+        }
+        func formObj(imgObjNum: Int) -> Data {
+            let content = Data("q 60 0 0 60 0 0 cm /Im0 Do Q".utf8)
+            var d = Data(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 60 60] /Resources << /XObject << /Im0 \(imgObjNum) 0 R >> >> /Length \(content.count) >>\nstream\n".utf8
+            )
+            d.append(content)
+            d.append(Data("\nendstream".utf8))
+            return d
+        }
+
+        appendObj(1, Data("<< /Type /Catalog /Pages 2 0 R >>".utf8))
+        appendObj(2, Data("<< /Type /Pages /Kids [3 0 R] /Count 1 >>".utf8))
+        appendObj(3, Data("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /XObject << /F1 4 0 R /F2 5 0 R >> >> /Contents 8 0 R >>".utf8))
+        appendObj(4, formObj(imgObjNum: 6))
+        appendObj(5, formObj(imgObjNum: 7))
+        appendObj(6, jpegStreamObj(jpgA))
+        appendObj(7, jpegStreamObj(jpgB))
+        let pageContent = Data("q /F1 Do Q\nq /F2 Do Q".utf8)
+        var cObj = Data("<< /Length \(pageContent.count) >>\nstream\n".utf8)
+        cObj.append(pageContent)
+        cObj.append(Data("\nendstream".utf8))
+        appendObj(8, cObj)
+
+        let xrefOffset = pdf.count
+        pdf.append(Data("xref\n0 \(offsets.count)\n".utf8))
+        pdf.append(Data("0000000000 65535 f \n".utf8))
+        for off in offsets.dropFirst() {
+            pdf.append(Data(String(format: "%010d 00000 n \n", off).utf8))
+        }
+        pdf.append(Data("trailer\n<< /Size \(offsets.count) /Root 1 0 R >>\nstartxref\n\(xrefOffset)\n%%EOF\n".utf8))
+
+        let pdfURL = dir.appendingPathComponent("dup_form_im0.pdf")
+        try pdf.write(to: pdfURL)
+
+        let extracted = PDFImageExtractor.extractImages(fromPDFAt: pdfURL)
+        try #require(extracted.count == 2)
+        #expect(extracted[0].item.id != extracted[1].item.id)
+        #expect(extracted[0].item.fileExtension == "jpg")
+        #expect(extracted[1].item.fileExtension == "jpg")
+        #expect(extracted[0].data == jpgA)
+        #expect(extracted[1].data == jpgB)
+
+        let data0 = PDFImageExtractor.extractImageData(fromPDFAt: pdfURL, pageIndex: 0, id: extracted[0].item.id)
+        let data1 = PDFImageExtractor.extractImageData(fromPDFAt: pdfURL, pageIndex: 0, id: extracted[1].item.id)
+        #expect(data0 == jpgA)
+        #expect(data1 == jpgB)
     }
 }

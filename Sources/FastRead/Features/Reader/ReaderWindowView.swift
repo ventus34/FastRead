@@ -201,8 +201,11 @@ struct ReaderWindowView: View {
                         FootnotePopoverView(
                             footnote: footnote,
                             onGoToSource: {
-                                _ = session.followEPUBLink(to: footnote.targetHref, anchor: footnote.targetAnchor)
-                                session.presentedFootnote = nil
+                                if session.followEPUBLink(to: footnote.targetHref, anchor: footnote.targetAnchor) {
+                                    session.presentedFootnote = nil
+                                } else {
+                                    session.errorBannerMessage = "Unable to open the footnote reference."
+                                }
                             },
                             onDismiss: {
                                 session.presentedFootnote = nil
@@ -212,7 +215,17 @@ struct ReaderWindowView: View {
                         .transition(.opacity.combined(with: .scale(scale: 0.96)))
                     }
 
-                    if let nextBook = nextSiblingBook, session.isAtEndOfDocument && session.presentedFootnote == nil {
+                    if session.isDisplayingSupplementalEPUBPage {
+                        Button {
+                            session.returnFromSupplementalEPUBPage()
+                        } label: {
+                            Label("Back to Reading", systemImage: "chevron.left")
+                                .padding(10)
+                                .background(.regularMaterial, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(18)
+                    } else if let nextBook = nextSiblingBook, session.isAtEndOfDocument && session.presentedFootnote == nil {
                         Button {
                             openSiblingBook(nextBook)
                         } label: {
@@ -335,11 +348,22 @@ struct ReaderWindowView: View {
             syncOverlayFlag()
             installKeyMonitor()
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
+            if let win = note.object as? NSWindow, win === windowBox.window {
+                isLoupeActive = false
+            }
+        }
         .onDisappear {
             ActiveSessionRegistry.shared.unregister(session)
+            windowBox.handleEscape = nil
+            windowBox.handleExtraKey = nil
+            windowBox.toggleLoupe = nil
+            isLoupeActive = false
             searchTask?.cancel()
+            session.cancelSearch()
             hudTask?.cancel()
             removeKeyMonitor()
+            session.flushPreferencesNow()
             Task { await session.persistNow() }
         }
     }
@@ -691,8 +715,7 @@ struct ReaderWindowView: View {
                     triggerSearch()
                 }
                 .onExitCommand {
-                    showSearchBar = false
-                    restoreReaderFocus()
+                    closeSearchBar()
                 }
 
             if session.isSearching {
@@ -718,8 +741,7 @@ struct ReaderWindowView: View {
             .controlSize(.small)
 
             Button {
-                showSearchBar = false
-                restoreReaderFocus()
+                closeSearchBar()
             } label: {
                 Image(systemName: "xmark.circle.fill")
                     .foregroundStyle(.secondary)
@@ -781,6 +803,14 @@ struct ReaderWindowView: View {
         }
     }
 
+    private func closeSearchBar() {
+        searchTask?.cancel()
+        searchTask = nil
+        session.cancelSearch()
+        showSearchBar = false
+        restoreReaderFocus()
+    }
+
     private func triggerSearch() {
         searchTask?.cancel()
         let query = session.searchQuery
@@ -798,6 +828,10 @@ struct ReaderWindowView: View {
     }
 
     private func triggerAddHighlight(withNote: Bool) {
+        guard !session.isDisplayingSupplementalEPUBPage else {
+            showHUD("Return to the book to add an annotation.")
+            return
+        }
         Task { @MainActor in
             if session.metadata.format.isEPUB,
                let selected = await session.captureEPUBSelectionHandler?() {
@@ -839,9 +873,9 @@ struct ReaderWindowView: View {
                     )
                     let leftCG = try await session.renderExportImage(forPage: visual[0], pdfDPI: 300)
                     let rightCG = try await session.renderExportImage(forPage: visual[1], pdfDPI: 300)
-                    image = try await Task.detached(priority: .userInitiated) {
+                    image = try await ExportService.runCancellable {
                         try SpreadCompositor.composite(left: leftCG, right: rightCG, options: options)
-                    }.value
+                    }
                 } else {
                     image = try await session.renderExportImage(forPage: session.activePageIndex, pdfDPI: 300)
                 }
@@ -860,9 +894,8 @@ struct ReaderWindowView: View {
         guard session.canExportOriginal(forPage: pageIdx) else { return }
 
         let targetDir: URL
-        if let dirPath = AppPreferences.shared.data.lastExportDirectoryPath,
-           FileManager.default.fileExists(atPath: dirPath) {
-            targetDir = URL(fileURLWithPath: dirPath, isDirectory: true)
+        if let resolvedDir = CanvasSupport.resolveExportDirectoryURL() {
+            targetDir = resolvedDir
         } else {
             let panel = NSOpenPanel()
             panel.canChooseFiles = false
@@ -885,9 +918,9 @@ struct ReaderWindowView: View {
                 let filename = ExportNaming.singlePageFilename(
                     bookTitle: title, oneBasedPage: pageIdx + 1, fileExtension: payload.fileExtension
                 )
-                let savedURL = try await Task.detached(priority: .userInitiated) {
+                let savedURL = try await ExportService.runCancellable {
                     try ExportService.exportNewFile(payload.data, named: filename, in: targetDir, sourceDocumentURL: sourceURL)
-                }.value
+                }
                 showHUD("Saved \(savedURL.lastPathComponent)")
             } catch {
                 session.errorBannerMessage = error.localizedDescription
@@ -976,10 +1009,10 @@ struct ReaderWindowView: View {
             return true
         }
         if showSearchBar {
-            showSearchBar = false
-            restoreReaderFocus()
+            closeSearchBar()
             return true
         }
+        if session.returnFromSupplementalEPUBPage() { return true }
         if isBrowsingIllustrations {
             setBrowsingIllustrations(false)
             return true
@@ -1207,7 +1240,7 @@ struct ReaderWindowView: View {
         }
 
         keyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak box] event in
-            if event.charactersIgnoringModifiers?.lowercased() == "z" {
+            if event.window === box?.window, event.charactersIgnoringModifiers?.lowercased() == "z" {
                 box?.toggleLoupe?(false)
             }
             return event

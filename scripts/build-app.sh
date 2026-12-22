@@ -5,21 +5,32 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="FastRead"
 BUILD_DIR="${ROOT_DIR}/build"
 APP_BUNDLE="${BUILD_DIR}/${APP_NAME}.app"
-SCRATCH_DIR="/tmp/fastread-release-build"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/fastread-build.XXXXXX")"
+trap 'rm -rf "$WORK_DIR"' EXIT
 
-# Use MacOSX26.5.sdk automatically when running under CommandLineTools without full Xcode
+SCRATCH_DIR="${WORK_DIR}/scratch"
+CLANG_CACHE="${WORK_DIR}/clang-module-cache"
+SWIFTPM_MODULE_CACHE="${WORK_DIR}/swiftpm-module-cache"
+mkdir -p "$SCRATCH_DIR" "$CLANG_CACHE" "$SWIFTPM_MODULE_CACHE"
+
+# Dynamically select a compatible CommandLineTools SDK when full Xcode is not installed.
 SDK_FLAGS=()
-if [[ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ]] && ! xcodebuild -version >/dev/null 2>&1; then
-  export SDKROOT="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
-  SDK_FLAGS=(-Xswiftc -sdk -Xswiftc "$SDKROOT")
+if ! xcodebuild -version >/dev/null 2>&1; then
+  CLT_SDKS_DIR="/Library/Developer/CommandLineTools/SDKs"
+  if [[ -d "${CLT_SDKS_DIR}/MacOSX26.5.sdk" ]]; then
+    export SDKROOT="${CLT_SDKS_DIR}/MacOSX26.5.sdk"
+    SDK_FLAGS=(-Xswiftc -sdk -Xswiftc "$SDKROOT")
+  elif LATEST_SDK="$(find "$CLT_SDKS_DIR" -maxdepth 1 -type d -name 'MacOSX*.sdk' | sort -V | tail -n 1)" && [[ -n "$LATEST_SDK" ]]; then
+    export SDKROOT="$LATEST_SDK"
+    SDK_FLAGS=(-Xswiftc -sdk -Xswiftc "$SDKROOT")
+  fi
 fi
 
-export TMPDIR="/tmp"
-export CLANG_MODULE_CACHE_PATH="/tmp/clang-module-cache"
-export SWIFTPM_MODULECACHE_OVERRIDE="/tmp/swiftpm-module-cache"
+export CLANG_MODULE_CACHE_PATH="$CLANG_CACHE"
+export SWIFTPM_MODULECACHE_OVERRIDE="$SWIFTPM_MODULE_CACHE"
 
 echo "Building ${APP_NAME} (release)..."
-# Note: --build-system native is required on CommandLineTools-only hosts so SwiftPM locates
+# Note: --build-system native is retained for CommandLineTools-only hosts where SwiftPM locates
 # release output at ${SCRATCH_DIR}/release/${APP_NAME} and resolves host macro plugins consistently.
 # Bash 3.2 treats an empty array as unset under set -u.
 swift build \
@@ -28,11 +39,11 @@ swift build \
   --disable-sandbox \
   --build-system native \
   --scratch-path "$SCRATCH_DIR" \
-  --cache-path /tmp/swiftpm-cache \
-  --config-path /tmp/swiftpm-config \
-  --security-path /tmp/swiftpm-security \
+  --cache-path "${WORK_DIR}/swiftpm-cache" \
+  --config-path "${WORK_DIR}/swiftpm-config" \
+  --security-path "${WORK_DIR}/swiftpm-security" \
   ${SDK_FLAGS[@]+"${SDK_FLAGS[@]}"} \
-  -Xswiftc -module-cache-path -Xswiftc /tmp/clang-module-cache
+  -Xswiftc -module-cache-path -Xswiftc "$CLANG_CACHE"
 
 BIN_PATH="${SCRATCH_DIR}/release/${APP_NAME}"
 if [[ ! -x "$BIN_PATH" ]]; then
@@ -48,7 +59,7 @@ cp "$BIN_PATH" "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
 cp "${ROOT_DIR}/Resources/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
 
 echo "Generating AppIcon.icns..."
-swift -module-cache-path /tmp/clang-module-cache "${ROOT_DIR}/scripts/generate-icon.swift" "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
+swift -module-cache-path "$CLANG_CACHE" "${ROOT_DIR}/scripts/generate-icon.swift" "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
 
 echo "Ad-hoc signing ${APP_BUNDLE}..."
 codesign --force --deep --sign - "$APP_BUNDLE"

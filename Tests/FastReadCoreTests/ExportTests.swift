@@ -286,4 +286,41 @@ struct ExportTests {
         #expect(md.contains("My thought"))
         #expect(md.contains("- **Key Spot** (Page 4) — Revisit"))
     }
+
+    @Test("SpreadCompositor rejects huge insets safely, ExportNaming truncates long titles, and runCancellable propagates cancellation")
+    func compositorNamingAndCancellationPropagation() async throws {
+        let img = try TestFixtures.makeSolidCGImage(width: 40, height: 40, red: 100, green: 100, blue: 100)
+        #expect(throws: (any Error).self) {
+            _ = try SpreadCompositor.crop(img, insets: EdgeInsetsPx(top: 0, left: Int.max, bottom: 0, right: 0))
+        }
+        let layout = SpreadCompositor.computeLayout(
+            leftSize: CGSize(width: 100, height: 100),
+            rightSize: CGSize(width: 100, height: 100),
+            options: SpreadCompositionOptions(gutterPixels: Int.max)
+        )
+        #expect(layout.canvasWidth > 0)
+
+        let longTitle = String(repeating: "A", count: 400)
+        let sanitized = ExportNaming.sanitizeBookTitle(longTitle)
+        #expect(sanitized.utf8.count <= 120)
+
+        let nanBM = BookBookmark(title: "Nan", locator: .epub(resourceHref: "ch1.xhtml", anchor: nil, textOffset: nil, progression: .nan))
+        let md = AnnotationExporter.exportMarkdown(
+            metadata: DocumentMetadata(title: "T", format: .epubReflowable),
+            annotations: [],
+            bookmarks: [nanBM]
+        )
+        #expect(md.contains("Nan"))
+
+        let task = Task {
+            try await ExportService.runCancellable {
+                try Task.checkCancellation()
+                return 42
+            }
+        }
+        task.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await task.value
+        }
+    }
 }

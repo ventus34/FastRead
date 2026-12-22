@@ -149,10 +149,14 @@ public enum DocumentLoader {
             )
         }
 
+        let ext = resolved.pathExtension.lowercased()
+        guard let fileKind = FileKind(rawValue: ext) else {
+            throw DocumentError.unsupportedFormat(ext.isEmpty ? resolved.lastPathComponent : ext)
+        }
+
         let identity = try DocumentIdentity.compute(for: url, includeBookmark: includeBookmark)
 
-        let ext = resolved.pathExtension.lowercased()
-        switch FileKind(rawValue: ext) {
+        switch fileKind {
         case .cbz, .zip, .cbr, .rar, .cb7, .sevenZip:
             let engine = try ImageDocumentEngine(url: resolved)
             return LoadedDocument(
@@ -212,9 +216,6 @@ public enum DocumentLoader {
                     illustrationsCount: 0
                 )
             }
-
-        case nil:
-            throw DocumentError.unsupportedFormat(ext.isEmpty ? resolved.lastPathComponent : ext)
         }
     }
 }
